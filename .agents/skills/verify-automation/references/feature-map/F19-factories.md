@@ -6,7 +6,7 @@ automations, and deletes it once no live automation belongs to it. An
 automation joins a factory when it is created (`factory_id` on `POST /v1`,
 `/v1/plugin-spec`, `/v1/preset/prompt` and `/v1/preset/plugin`), and changes or
 leaves one through `PATCH /v1/{id}` with `factory_id`. `GET /v1/capabilities`
-lists `factories` in `features`. And `GET /v1?factory_id=` lists a factory's automations. A fresh
+lists `factories` in `features`. `GET /v1?factory_id=` lists a factory's automations, and `GET /v1?in_factory=true|false` lists only the automations that are in a factory or in none, with `total` matching the rows. A fresh
 install has no factory. The local user holds `manage_automations`, so the
 permission refusals are not reachable here.
 
@@ -28,7 +28,7 @@ Routes: `POST /api/automation/v1/factories`, `GET /api/automation/v1/factories`,
 - `F19.rename`: `PATCH /v1/factories/{factory_id}` changes `name` and bumps `updated_at`; the id stays, and a body that carries `slug` answers 422.
 - `F19.outcome-keys`: `GET /v1/factories/{factory_id}/outcome-keys` reads the key registry, `PUT /v1/factories/{factory_id}/outcome-keys/{key}` creates or retypes a key, and `DELETE /v1/factories/{factory_id}/outcome-keys/{key}` removes an unused key; malformed keys or types answer 422 and in-use keys answer 409.
 - `F19.assign`: `PATCH /v1/{id}` with `factory_id` assigns the automation, a second factory moves it, `null` removes it, and omitting the field leaves it; every automation response carries `factory_id`, and an unknown factory id answers 404 `Factory not found`.
-- `F19.list-filter`: `GET /v1?factory_id=<id>` returns only that factory's live automations, and the factory's `automation_count` counts the same ones.
+- `F19.list-filter`: `GET /v1?factory_id=<id>` returns only that factory's live automations, and the factory's `automation_count` counts the same ones; `in_factory=true` keeps only automations in a factory, `in_factory=false` only those in none, `total` follows the filter, and `in_factory=false` with a `factory_id` is an empty list.
 - `F19.delete`: `DELETE /v1/factories/{factory_id}` answers 409 `Factory has N live automations; remove them from it first` while any live automation belongs to it, and 204 once none does; the factory is then 404 and a new factory with the same name gets a new id.
 - `F19.lookup`: `GET /v1/service/factories?org_id=<org>&id=<id>...` with the service key answers 200 `{"factories": [{"id", "org_id"}]}` holding only the requested ids that exist in that org; a missing or wrong `X-Service-API-Key` answers 401, no configured service key 503, and more than 100 ids 422.
 - `F19.audit`: each `factory_id` change appears in `GET /v1/{id}/changes` with `factory_id` in `changed_fields`.
@@ -111,19 +111,28 @@ Preconditions:
   control-automation api PATCH "/v1/$AID" --json "{\"factory_id\":\"$F1\"}" --expect 200 --check factory_id eq "$F1"
   ```
   Leaves the automation in `qa-factory-one`.
-- **List filter and count (`F19.list-filter`).** The filter and the factory's count agree.
+- **List filter and count (`F19.list-filter`).** The filters and the factory's count agree.
   Requires: `F19.assign`
   ```sh
   control-automation api GET /v1 --query factory_id="$F1" --expect 200 --check total eq 1 --check automations.0.id eq "$AID" --check automations.0.factory_id eq "$F1" --save F19.list-filter/filtered
   control-automation api GET /v1 --query factory_id="$F2" --expect 200 --check total eq 0 --check automations len-eq 0
   control-automation api GET "/v1/factories/$F1" --expect 200 --check automation_count eq 1
   control-automation api GET "/v1/factories/$F2" --expect 200 --check automation_count eq 0
+  control-automation api GET /v1 --query in_factory=true --query factory_id="$F1" --expect 200 --check total eq 1 --check automations.0.id eq "$AID" --save F19.list-filter/in-factory
+  control-automation api GET /v1 --query in_factory=true --query factory_id="$F2" --expect 200 --check total eq 0
+  control-automation api GET /v1 --query in_factory=false --query factory_id="$F1" --expect 200 --check total eq 0 --check automations len-eq 0 --save F19.list-filter/contradiction
+  control-automation api GET /v1 --query in_factory=true --expect 200 --check total ge 1
+  control-automation api GET /v1 --query in_factory=maybe --expect 422
   ```
+  `in_factory=true` counts every automation in any factory, so on a run that
+  already holds other factories its total is higher than the one recipe
+  automation; the checks above pin it with `factory_id` or `ge`.
 - **Delete (`F19.delete`).** Refused while a live automation belongs to the factory, allowed after it is removed from it.
   Requires: `F19.list-filter`
   ```sh
   control-automation api DELETE "/v1/factories/$F1" --expect 409 --check detail eq 'Factory has 1 live automation; remove them from it first' --save F19.delete/refused
   control-automation api PATCH "/v1/$AID" --json '{"factory_id":null}' --expect 200 --check factory_id eq null
+  control-automation api GET /v1 --query in_factory=true --query factory_id="$F1" --expect 200 --check total eq 0
   control-automation api DELETE "/v1/factories/$F1" --expect 204 --save F19.delete/deleted
   control-automation api GET "/v1/factories/$F1" --expect 404 --check detail eq 'Factory not found'
   F1B=$(control-automation api POST /v1/factories --json '{"name":"QA Factory One"}' --expect 201 --check id ne "$F1" --field id)
