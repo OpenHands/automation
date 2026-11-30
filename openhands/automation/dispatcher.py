@@ -1238,12 +1238,8 @@ async def _execute_run(
         logger.warning(
             "Sandbox refused for the run's agent profile: %s",
             exc,
-            extra=_log_ctx(sandbox_id=exc.sandbox_id),
+            extra=_log_ctx(),
         )
-        if exc.sandbox_id:
-            # Left running after a failed delete: keep it on the run so it can
-            # be found and cleaned up.
-            await update_sandbox_id(session_factory, run.id, exc.sandbox_id)
         await _fail(
             str(exc),
             status_detail=make_run_status_detail(

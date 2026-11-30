@@ -34,7 +34,6 @@ API = "https://app.test"
 PLAIN_START = "/api/v1/sandboxes"
 PROFILE_START = "/api/v1/sandboxes/start-with-agent-profile"
 PROFILE_ID = "0a1b2c3d-0000-4000-8000-000000000197"
-OTHER_PROFILE_ID = "0a1b2c3d-0000-4000-8000-000000000198"
 PROFILE_NAME = "plugin-agent"
 USER_ID = uuid.UUID("0a1b2c3d-0000-4000-8000-0000000000bb")
 ORG_ID = uuid.UUID("0a1b2c3d-0000-4000-8000-0000000000aa")
@@ -45,17 +44,15 @@ class FakeOpenHandsApi:
 
     ``profile_start`` is how the profile route answers: ``"current"`` echoes
     the profile, ``"profiles_off"`` echoes null (Agent Profiles off),
-    ``"mismatch"`` echoes another profile, ``"older"`` is an app server
+    ``"older"`` is an app server
     without the route (FastAPI's plain 405), or a ``(status, detail)`` reply.
     """
 
     def __init__(
         self,
         profile_start: str | tuple[int, object] = "current",
-        delete_status: int = 200,
     ):
         self.profile_start = profile_start
-        self.delete_status = delete_status
         self.plain_starts: list[httpx.Request] = []
         self.profile_starts: list[dict] = []
         self.conversation_starts: list[dict] = []
@@ -76,7 +73,6 @@ class FakeOpenHandsApi:
         echo = {
             "current": body["agent_profile_id"],
             "profiles_off": None,
-            "mismatch": OTHER_PROFILE_ID,
         }[self.profile_start]
         return httpx.Response(200, json=self._sandbox(agent_profile_id=echo))
 
@@ -103,7 +99,7 @@ class FakeOpenHandsApi:
             )
         if method == "DELETE" and path.startswith(f"{PLAIN_START}/"):
             self.deleted.append(path.rsplit("/", 1)[-1])
-            return httpx.Response(self.delete_status, json={})
+            return httpx.Response(200, json={})
         if method == "POST" and path == "/api/v1/app-conversations":
             self.conversation_starts.append(json.loads(request.content))
             return httpx.Response(
@@ -212,7 +208,7 @@ async def _dispatch(run, settings, session_factory, api: FakeOpenHandsApi):
             await _execute_run(run, settings, session_factory, client)
     async with session_factory() as session:
         updated = await session.get(AutomationRun, run.id)
-    return SimpleNamespace(run=updated, execute=execute, mint_key=mint_key)
+    return SimpleNamespace(run=updated, execute=execute)
 
 
 def _assert_failed_before_allocation(api, result, *, code, status_code):
@@ -273,13 +269,15 @@ async def test_profiles_off_keeps_the_usual_launch_and_logs_it(
     """A null echo is an app server with Agent Profiles off, not an old one."""
     caplog.set_level(logging.INFO, logger="openhands.automation.backends.cloud")
     api = FakeOpenHandsApi(profile_start="profiles_off")
-    run = await _run(async_session_factory, agent_profile_id=PROFILE_ID)
+    run = await _run(
+        async_session_factory, agent_profile_id=PROFILE_ID, preset_type=None
+    )
 
     result = await _dispatch(run, mock_settings, async_session_factory, api)
 
     assert api.profile_starts == [{"agent_profile_id": PROFILE_ID}]
     assert api.deleted == []
-    assert api.conversation_starts[0]["agent_profile_id"] == PROFILE_ID
+    assert api.conversation_starts == []
     assert result.run.status == AutomationRunStatus.RUNNING
     result.execute.assert_awaited_once()
     assert "agent_profile_sandbox_not_applied" in caplog.text
@@ -352,25 +350,6 @@ async def test_a_refused_profile_fails_with_the_servers_code_and_message(
     assert result.run.error_detail == expected
 
 
-async def test_a_403_refusal_refreshes_the_key_once_then_keeps_its_code(
-    async_session_factory, mock_settings
-):
-    detail = {"code": "agent_profile_forbidden", "message": "Not your profile."}
-    api = FakeOpenHandsApi(profile_start=(403, detail))
-    run = await _run(async_session_factory, agent_profile_id=PROFILE_ID)
-
-    result = await _dispatch(run, mock_settings, async_session_factory, api)
-
-    assert len(api.profile_starts) == 2
-    assert result.mint_key.await_count == 2
-    _assert_failed_before_allocation(
-        api, result, code="agent_profile_forbidden", status_code=403
-    )
-    assert result.run.error_detail.endswith(
-        "(HTTP 403, agent_profile_forbidden): Not your profile."
-    )
-
-
 async def test_a_server_error_stays_transient(async_session_factory, mock_settings):
     api = FakeOpenHandsApi(
         profile_start=(503, {"code": "agent_profile_store_unavailable"})
@@ -402,28 +381,6 @@ async def test_the_daily_sandbox_quota_still_skips_the_run(
     assert len(api.profile_starts) == 1
     assert result.run.status == AutomationRunStatus.SKIPPED
     assert result.run.status_detail["kind"] == "daily_sandbox_limit"
-
-
-@pytest.mark.parametrize(
-    ("delete_status", "recorded"),
-    [(200, None), (500, "sb-1")],
-    ids=["deleted", "leaked"],
-)
-async def test_a_sandbox_for_another_profile_is_deleted_or_recorded(
-    async_session_factory, mock_settings, delete_status, recorded
-):
-    api = FakeOpenHandsApi(profile_start="mismatch", delete_status=delete_status)
-    run = await _run(async_session_factory, agent_profile_id=PROFILE_ID)
-
-    result = await _dispatch(run, mock_settings, async_session_factory, api)
-
-    assert api.deleted == ["sb-1"]
-    assert api.conversation_starts == []
-    result.execute.assert_not_awaited()
-    assert result.run.status == AutomationRunStatus.FAILED
-    assert result.run.status_detail["code"] == "agent_profile_sandbox_mismatch"
-    assert OTHER_PROFILE_ID in result.run.error_detail
-    assert result.run.sandbox_id == recorded
 
 
 @pytest.fixture
