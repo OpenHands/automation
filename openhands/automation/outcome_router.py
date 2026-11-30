@@ -2,11 +2,12 @@
 
 import logging
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, func, select
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.auth import AuthenticatedUser, require_permission
@@ -19,8 +20,9 @@ from openhands.automation.models import (
     AutomationRun,
     Factory,
 )
-from openhands.automation.outcome_aggregation import aggregate_outcome_values
+from openhands.automation.outcome_aggregation import aggregate_buckets, aggregate_total
 from openhands.automation.outcome_parsers import parse_outcome_payload
+from openhands.automation.outcome_periods import resolve_effective_at
 from openhands.automation.outcome_schemas import (
     OutcomeAggregateBucket,
     OutcomeAggregateResponse,
@@ -102,6 +104,7 @@ async def submit_outcome(
     source = "agent" if auth.auth_method == "kv_token" else "user"
     run_id = auth.run_id if source == "agent" else body.run_id
     run_id = await _validated_run_id(session, automation.id, run_id)
+    now = utcnow()
     try:
         if body.values is not None:
             columns_list = normalize_outcome_values(
@@ -122,6 +125,16 @@ async def submit_outcome(
                     f"Outcome key {columns['key']!r} is not registered "
                     f"with type {columns['value_type']!r}"
                 )
+            semantics, grain = factory.outcome_semantics(columns["key"])
+            columns["effective_at"] = resolve_effective_at(
+                columns["key"],
+                semantics,
+                grain,
+                period=body.period,
+                effective_at=body.effective_at,
+                dedupe_key=body.dedupe_key,
+                now=now,
+            )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -136,53 +149,59 @@ async def submit_outcome(
         if (existing or 0) + len(columns_list) > MAX_OUTCOME_ROWS_PER_RUN:
             raise HTTPException(422, "Run outcome row limit exceeded")
 
-    now = utcnow()
-    for columns in columns_list:
-        session.add(
-            AutomationOutcomeValue(
-                org_id=factory.org_id,
-                factory_id=factory.id,
-                automation_id=automation.id,
-                run_id=run_id,
-                source=source,
-                created_at=now,
-                **columns,
-            )
-        )
-    await session.flush()
-    logger.info(
-        "Stored %s outcome values for factory %s", len(columns_list), factory.id
+    insert = (
+        sqlite.insert
+        if session.get_bind().dialect.name == "sqlite"
+        else postgresql.insert
     )
-    return SubmitOutcomeResponse(stored=len(columns_list))
+    stored = 0
+    for columns in columns_list:
+        statement = insert(AutomationOutcomeValue).values(
+            org_id=factory.org_id,
+            factory_id=factory.id,
+            automation_id=automation.id,
+            run_id=run_id,
+            source=source,
+            created_at=now,
+            dedupe_key=body.dedupe_key,
+            dimensions=body.dimensions,
+            **columns,
+        )
+        if body.dedupe_key is not None:
+            statement = statement.on_conflict_do_nothing(
+                index_elements=[
+                    AutomationOutcomeValue.factory_id,
+                    AutomationOutcomeValue.key,
+                    AutomationOutcomeValue.dedupe_key,
+                ],
+                index_where=AutomationOutcomeValue.dedupe_key.is_not(None),
+            )
+        inserted = await session.scalar(statement.returning(AutomationOutcomeValue.id))
+        stored += inserted is not None
+    duplicates = len(columns_list) - stored
+    logger.info(
+        "Stored %s outcome values for factory %s (%s duplicates)",
+        stored,
+        factory.id,
+        duplicates,
+    )
+    return SubmitOutcomeResponse(stored=stored, duplicates=duplicates)
 
 
-@router.get("/factories/{factory_id}/outcomes/values")
-async def list_factory_outcome_values(
+def _fact_conditions(
+    org_id: uuid.UUID,
     factory_id: uuid.UUID,
-    automation_id: uuid.UUID | None = None,
-    key: str | None = Query(default=None, min_length=1, max_length=100),
-    run_id: uuid.UUID | None = None,
-    source: Literal["agent", "user", "platform"] | None = None,
-    since: datetime | None = Query(
-        default=None, description="Inclusive lower bound on the submission time."
-    ),
-    until: datetime | None = Query(
-        default=None,
-        description=(
-            "Exclusive upper bound on the submission time, so adjacent windows "
-            "never count the same row."
-        ),
-    ),
-    limit: int = Query(default=100, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
-    user: AuthenticatedUser = Depends(_require_view_automations),
-    session: AsyncSession = Depends(get_session, scope="function"),
-) -> OutcomeValuesResponse:
-    await get_org_factory(session, user.org_id, factory_id)
-
+    *,
+    key: str | None,
+    automation_id: uuid.UUID | None,
+    run_id: uuid.UUID | None,
+    source: str | None,
+    since: datetime | None,
+    until: datetime | None,
+) -> list[ColumnElement[bool]]:
     conditions = [
         AutomationOutcomeValue.factory_id == factory_id,
-        AutomationOutcomeValue.org_id == user.org_id,
+        AutomationOutcomeValue.org_id == org_id,
     ]
     if key is not None:
         conditions.append(AutomationOutcomeValue.key == key)
@@ -193,9 +212,50 @@ async def list_factory_outcome_values(
     if source is not None:
         conditions.append(AutomationOutcomeValue.source == source)
     if since is not None:
-        conditions.append(AutomationOutcomeValue.created_at >= since)
+        conditions.append(AutomationOutcomeValue.effective_at >= since)
     if until is not None:
-        conditions.append(AutomationOutcomeValue.created_at < until)
+        conditions.append(AutomationOutcomeValue.effective_at < until)
+    return conditions
+
+
+@router.get("/factories/{factory_id}/outcomes/values")
+async def list_factory_outcome_values(
+    factory_id: uuid.UUID,
+    automation_id: uuid.UUID | None = None,
+    key: str | None = Query(default=None, min_length=1, max_length=100),
+    run_id: uuid.UUID | None = None,
+    source: Literal["agent", "user", "platform"] | None = None,
+    since: datetime | None = Query(
+        default=None,
+        description=(
+            "Inclusive lower bound on the time a fact counts at: the start of its "
+            "period, the time it happened, or the time it was received."
+        ),
+    ),
+    until: datetime | None = Query(
+        default=None,
+        description=(
+            "Exclusive upper bound on the time a fact counts at, so adjacent windows "
+            "never count the same row."
+        ),
+    ),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    user: AuthenticatedUser = Depends(_require_view_automations),
+    session: AsyncSession = Depends(get_session, scope="function"),
+) -> OutcomeValuesResponse:
+    await get_org_factory(session, user.org_id, factory_id)
+
+    conditions = _fact_conditions(
+        user.org_id,
+        factory_id,
+        key=key,
+        automation_id=automation_id,
+        run_id=run_id,
+        source=source,
+        since=since,
+        until=until,
+    )
 
     total_result = await session.execute(
         select(func.count()).select_from(AutomationOutcomeValue).where(*conditions)
@@ -219,17 +279,6 @@ async def list_factory_outcome_values(
     )
 
 
-def _outcome_bucket(created_at: datetime, group_by: str) -> str:
-    if group_by == "day":
-        return created_at.date().isoformat()
-    if group_by == "week":
-        start = created_at.date() - timedelta(days=created_at.weekday())
-        return start.isoformat()
-    if group_by == "month":
-        return f"{created_at.year:04d}-{created_at.month:02d}"
-    raise ValueError(f"Unsupported outcome aggregate group_by: {group_by}")
-
-
 @router.get("/factories/{factory_id}/outcomes/aggregate")
 async def aggregate_factory_outcome_values(
     factory_id: uuid.UUID,
@@ -239,12 +288,16 @@ async def aggregate_factory_outcome_values(
     run_id: uuid.UUID | None = None,
     source: Literal["agent", "user", "platform"] | None = None,
     since: datetime | None = Query(
-        default=None, description="Inclusive lower bound on the submission time."
+        default=None,
+        description=(
+            "Inclusive lower bound on the time a fact counts at: the start of its "
+            "period, the time it happened, or the time it was received."
+        ),
     ),
     until: datetime | None = Query(
         default=None,
         description=(
-            "Exclusive upper bound on the submission time, so adjacent windows "
+            "Exclusive upper bound on the time a fact counts at, so adjacent windows "
             "never count the same row."
         ),
     ),
@@ -252,49 +305,32 @@ async def aggregate_factory_outcome_values(
     user: AuthenticatedUser = Depends(_require_view_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> OutcomeAggregateResponse:
-    await get_org_factory(session, user.org_id, factory_id)
+    factory = await get_org_factory(session, user.org_id, factory_id)
+    semantics, _ = factory.outcome_semantics(key)
 
-    conditions = [
-        AutomationOutcomeValue.factory_id == factory_id,
-        AutomationOutcomeValue.org_id == user.org_id,
-        AutomationOutcomeValue.key == key,
-    ]
-    if operation in {"sum", "avg", "min", "max"}:
-        conditions.append(AutomationOutcomeValue.numeric_value.is_not(None))
-    elif operation in {"count_true", "count_false"}:
-        conditions.append(AutomationOutcomeValue.value_type == "boolean")
-    if automation_id is not None:
-        conditions.append(AutomationOutcomeValue.automation_id == automation_id)
-    if run_id is not None:
-        conditions.append(AutomationOutcomeValue.run_id == run_id)
-    if source is not None:
-        conditions.append(AutomationOutcomeValue.source == source)
-    if since is not None:
-        conditions.append(AutomationOutcomeValue.created_at >= since)
-    if until is not None:
-        conditions.append(AutomationOutcomeValue.created_at < until)
-
-    result = await session.execute(
-        select(AutomationOutcomeValue)
-        .where(*conditions)
-        .order_by(AutomationOutcomeValue.created_at.asc())
+    conditions = _fact_conditions(
+        user.org_id,
+        factory_id,
+        key=key,
+        automation_id=automation_id,
+        run_id=run_id,
+        source=source,
+        since=since,
+        until=until,
     )
-    values = list(result.scalars())
     if group_by == "none":
+        total = await aggregate_total(session, conditions, operation, semantics)
         return OutcomeAggregateResponse(
             key=key,
             operation=operation,
-            value=aggregate_outcome_values(values, operation),
-            count=len(values),
+            value=total.value,
+            count=total.count,
             since=since,
             until=until,
         )
-
-    grouped: dict[str, list[AutomationOutcomeValue]] = {}
-    for value in values:
-        grouped.setdefault(_outcome_bucket(value.created_at, group_by), []).append(
-            value
-        )
+    buckets = await aggregate_buckets(
+        session, conditions, operation, group_by, semantics
+    )
     return OutcomeAggregateResponse(
         key=key,
         operation=operation,
@@ -303,10 +339,8 @@ async def aggregate_factory_outcome_values(
         until=until,
         buckets=[
             OutcomeAggregateBucket(
-                bucket=bucket,
-                value=aggregate_outcome_values(bucket_values, operation),
-                count=len(bucket_values),
+                bucket=item.bucket, value=item.value, count=item.count
             )
-            for bucket, bucket_values in sorted(grouped.items())
+            for item in buckets
         ],
     )
