@@ -7,7 +7,11 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from openhands.automation.models import AutomationOutcomeValue, Factory
-from openhands.automation.outcome_shapes import validate_table_value
+from openhands.automation.outcome_shapes import (
+    MAX_TABLE_COLUMNS,
+    MAX_TABLE_ROWS,
+    validate_table_value,
+)
 from tests.test_outcome_api import make_automation, outcome_auth  # noqa: F401
 
 
@@ -93,7 +97,7 @@ def column(**changes):
         key_with(semantics="total", grain="day"),
         key_with(shape="table.v2"),
         key_with(columns=[]),
-        key_with(columns=[column(name=f"c{i}") for i in range(21)]),
+        key_with(columns=[column(name=f"c{i}") for i in range(MAX_TABLE_COLUMNS + 1)]),
         key_with(columns=[column(), column()]),
         key_with(columns=[column(name="has space")]),
         key_with(columns=[column(type="duration")]),
@@ -167,6 +171,22 @@ async def test_a_valid_table_is_stored_and_listed(
     assert listed.json()["values"][0]["value"] == value
 
 
+async def test_a_table_key_with_the_most_columns_is_valid(async_client, factory):
+    columns = [{"name": f"c{i}", "type": "integer"} for i in range(MAX_TABLE_COLUMNS)]
+    url = f"{FACTORIES}/{factory}/outcome-keys/wide"
+    put = await async_client.put(
+        url, json={"type": "json", "shape": "table.v1", "columns": columns}
+    )
+    assert put.status_code == 200, put.text
+
+
+async def test_a_table_with_the_most_rows_is_valid(async_client, automation):
+    response = await submit_table(
+        async_client, automation, table(*[ROW] * MAX_TABLE_ROWS)
+    )
+    assert response.status_code == 201, response.text
+
+
 async def test_an_empty_table_is_valid(async_client, automation):
     response = await submit_table(async_client, automation, table(total_rows=0))
     assert response.status_code == 201, response.text
@@ -195,7 +215,7 @@ async def test_an_empty_table_is_valid(async_client, automation):
         (table(ROW, total_rows=0), "total_rows must be an integer of at least 1"),
         (table(ROW, total_rows=True), "total_rows must be an integer"),
         (table(ROW, total_rows=1.5), "total_rows must be an integer"),
-        (table(*[ROW] * 101), "more than 100 rows"),
+        (table(*[ROW] * (MAX_TABLE_ROWS + 1)), f"more than {MAX_TABLE_ROWS} rows"),
         ({"rows": "none"}, "open_prs.rows must be a list"),
         ({"total_rows": 1}, "open_prs.rows must be a list"),
         (table(ROW, extra=1), "rows and total_rows only"),

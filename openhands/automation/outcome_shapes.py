@@ -23,8 +23,9 @@ from openhands.automation.outcome_values import (
 )
 
 
-MAX_TABLE_COLUMNS = 20
-MAX_TABLE_ROWS = 100
+# Small on purpose: a table must stay readable when it is shown as Markdown.
+MAX_TABLE_COLUMNS = 8
+MAX_TABLE_ROWS = 20
 MAX_TABLE_ENUM_VALUES = 50
 MAX_TABLE_ENUM_VALUE_LENGTH = 100
 MAX_TABLE_HREF_LENGTH = 2048
