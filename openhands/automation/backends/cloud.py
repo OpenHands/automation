@@ -30,6 +30,7 @@ from openhands.automation.backends.base import (
 )
 from openhands.automation.config import get_config
 from openhands.automation.exceptions import (
+    AgentProfileSandboxError,
     ConcurrencyLimitReachedError,
     ConversationStartError,
     ConversationStartUnavailable,
@@ -188,6 +189,27 @@ def _lacks_conversation_start(resp: httpx.Response) -> bool:
     return isinstance(detail, list)
 
 
+def _raise_agent_profile_refusal(resp: httpx.Response, agent_profile_id: str) -> None:
+    """Raise when the API refused the sandbox for the requested agent profile.
+
+    A refusal carries an ``agent_profile_*`` code: the profile is not in the
+    organization, or its sandbox spec is not available to it.
+    """
+    if resp.status_code not in (404, 422):
+        return
+    try:
+        detail = resp.json().get("detail")
+    except Exception:
+        return
+    code = detail.get("code") if isinstance(detail, dict) else None
+    if not isinstance(code, str) or not code.startswith("agent_profile"):
+        return
+    message = detail.get("message") or (
+        f"Agent profile {agent_profile_id} cannot start a sandbox ({code})"
+    )
+    raise AgentProfileSandboxError(message, code=code, status_code=resp.status_code)
+
+
 def _response_detail(resp: httpx.Response) -> str:
     """The ``detail`` of an API error response, else its text, kept short."""
     try:
@@ -294,12 +316,17 @@ class CloudSandboxBackend(ExecutionBackend):
             raise
 
     async def get_execution_context(
-        self, client: httpx.AsyncClient
+        self, client: httpx.AsyncClient, agent_profile_id: str | None = None
     ) -> ExecutionContext:
         """Create a sandbox and wait for it to be ready."""
 
         async def _do_acquire() -> tuple[str, str, str]:
-            return await self._create_and_wait(client, await self._ensure_api_key())
+            api_key = await self._ensure_api_key()
+            if agent_profile_id:
+                return await self._create_and_wait(
+                    client, api_key, agent_profile_id=agent_profile_id
+                )
+            return await self._create_and_wait(client, api_key)
 
         sandbox_id, session_key, agent_url = await self._with_auth_retry(_do_acquire)
 
@@ -582,6 +609,7 @@ class CloudSandboxBackend(ExecutionBackend):
         client: httpx.AsyncClient,
         api_key: str,
         ready_timeout: float | None = None,
+        agent_profile_id: str | None = None,
     ) -> tuple[str, str, str]:
         """Create a sandbox and poll until RUNNING.
 
@@ -592,8 +620,22 @@ class CloudSandboxBackend(ExecutionBackend):
             ready_timeout = self._ready_timeout
 
         headers = {"Authorization": f"Bearer {api_key}"}
-        sandbox_id = await self._create_sandbox(client, headers)
+        sandbox = await (
+            self._create_sandbox(client, headers, agent_profile_id)
+            if agent_profile_id
+            else self._create_sandbox(client, headers)
+        )
+        sandbox_id = sandbox["id"]
         try:
+            if agent_profile_id and "agent_profile_id" not in sandbox:
+                # An app server that predates the parameter ignores it and
+                # starts the sandbox on another spec.
+                raise AgentProfileSandboxError(
+                    "The OpenHands API cannot start a sandbox on the sandbox "
+                    f"spec of agent profile {agent_profile_id}; upgrade "
+                    "OpenHands before this automation service.",
+                    code="agent_profile_sandbox_unsupported",
+                )
             return await self._wait_until_running(
                 client, sandbox_id, headers, ready_timeout
             )
@@ -663,14 +705,23 @@ class CloudSandboxBackend(ExecutionBackend):
         )
 
     async def _create_sandbox(
-        self, client: httpx.AsyncClient, headers: dict[str, str]
-    ) -> str:
-        """Create a sandbox and return its ID."""
+        self,
+        client: httpx.AsyncClient,
+        headers: dict[str, str],
+        agent_profile_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a sandbox and return it as the API reported it."""
+        url = f"{self.api_url}/api/v1/sandboxes"
 
         @self._retry
         async def _do_create():
-            resp = await client.post(
-                f"{self.api_url}/api/v1/sandboxes", headers=headers
+            # Without a profile, the request keeps its original shape.
+            resp = await (
+                client.post(
+                    url, headers=headers, params={"agent_profile_id": agent_profile_id}
+                )
+                if agent_profile_id
+                else client.post(url, headers=headers)
             )
             # A concurrency-limit 429 is not transient: retrying won't free a
             # slot. Raise a non-HTTPStatusError so the retry predicate skips it
@@ -694,8 +745,10 @@ class CloudSandboxBackend(ExecutionBackend):
                 raise LicenseLimitReachedError(
                     detail.get("message") or "License limit reached"
                 )
+            if agent_profile_id:
+                _raise_agent_profile_refusal(resp, agent_profile_id)
             resp.raise_for_status()
-            return resp.json()["id"]
+            return resp.json()
 
         return await _do_create()
 
