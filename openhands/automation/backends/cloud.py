@@ -189,25 +189,59 @@ def _lacks_conversation_start(resp: httpx.Response) -> bool:
     return isinstance(detail, list)
 
 
-def _raise_agent_profile_refusal(resp: httpx.Response, agent_profile_id: str) -> None:
-    """Raise when the API refused the sandbox for the requested agent profile.
+# Starts a sandbox on an agent profile's sandbox spec. A route of its own: an
+# app server without it answers 404/405 before allocating anything.
+AGENT_PROFILE_SANDBOX_START_PATH = "/api/v1/sandboxes/start-with-agent-profile"
+_REFUSAL_CODE = re.compile(r"[a-z][a-z0-9_]{0,79}")
+_REFUSAL_MESSAGE_MAX_CHARS = 500
 
-    A refusal carries an ``agent_profile_*`` code: the profile is not in the
-    organization, or its sandbox spec is not available to it.
+
+def _agent_profile_refusal(
+    resp: httpx.Response, agent_profile_id: str
+) -> AgentProfileSandboxError | None:
+    """The app server's own refusal to start a sandbox for the profile, if any.
+
+    That is a 4xx whose detail is ``{"code": ..., "message": ...}``, as the
+    profile resolution and its spec check raise (profile not found, a
+    reference it cannot resolve, a spec the org may not use, ...). Only the
+    code and message are kept; other detail fields are not surfaced.
     """
-    if resp.status_code not in (404, 422):
-        return
+    if not 400 <= resp.status_code < 500:
+        return None
     try:
-        detail = resp.json().get("detail")
+        body = resp.json()
     except Exception:
-        return
-    code = detail.get("code") if isinstance(detail, dict) else None
-    if not isinstance(code, str) or not code.startswith("agent_profile"):
-        return
-    message = detail.get("message") or (
-        f"Agent profile {agent_profile_id} cannot start a sandbox ({code})"
+        return None
+    detail = body.get("detail") if isinstance(body, dict) else None
+    if not isinstance(detail, dict):
+        return None
+    code = detail.get("code")
+    if not isinstance(code, str) or not _REFUSAL_CODE.fullmatch(code):
+        return None
+    message = detail.get("message")
+    text = (
+        f"OpenHands refused to start a sandbox for agent profile "
+        f"{agent_profile_id} (HTTP {resp.status_code}, {code})"
     )
-    raise AgentProfileSandboxError(message, code=code, status_code=resp.status_code)
+    if isinstance(message, str) and message:
+        text += f": {message[:_REFUSAL_MESSAGE_MAX_CHARS]}"
+    return AgentProfileSandboxError(text, code=code, status_code=resp.status_code)
+
+
+def _raise_for_agent_profile_start(resp: httpx.Response, agent_profile_id: str) -> None:
+    """Fail a profile start that nothing was allocated for and retrying cannot fix."""
+    refusal = _agent_profile_refusal(resp, agent_profile_id)
+    if resp.status_code in (404, 405) and refusal is None:
+        raise AgentProfileSandboxError(
+            "The OpenHands API cannot start a sandbox on the sandbox spec of "
+            f"agent profile {agent_profile_id} (HTTP {resp.status_code}); "
+            "upgrade OpenHands before this automation service.",
+            code="agent_profile_sandbox_unsupported",
+            status_code=resp.status_code,
+        )
+    # 401/403 refresh the key and 408/429 are transient, as for any start.
+    if refusal is not None and resp.status_code not in (401, 403, 408, 429):
+        raise refusal
 
 
 def _response_detail(resp: httpx.Response) -> str:
@@ -321,14 +355,27 @@ class CloudSandboxBackend(ExecutionBackend):
         """Create a sandbox and wait for it to be ready."""
 
         async def _do_acquire() -> tuple[str, str, str]:
-            api_key = await self._ensure_api_key()
-            if agent_profile_id:
-                return await self._create_and_wait(
-                    client, api_key, agent_profile_id=agent_profile_id
-                )
-            return await self._create_and_wait(client, api_key)
+            return await self._create_and_wait(
+                client, await self._ensure_api_key(), agent_profile_id=agent_profile_id
+            )
 
-        sandbox_id, session_key, agent_url = await self._with_auth_retry(_do_acquire)
+        try:
+            sandbox_id, session_key, agent_url = await self._with_auth_retry(
+                _do_acquire
+            )
+        except httpx.HTTPStatusError as exc:
+            # A 403 goes through the key refresh first; one that persists with
+            # the app server's own refusal is about the profile, not the key.
+            refusal = (
+                _agent_profile_refusal(exc.response, agent_profile_id)
+                if agent_profile_id
+                and exc.response.status_code == 403
+                and exc.request.url.path.endswith(AGENT_PROFILE_SANDBOX_START_PATH)
+                else None
+            )
+            if refusal is None:
+                raise
+            raise refusal from exc
 
         return ExecutionContext(
             agent_url=agent_url,
@@ -620,22 +667,13 @@ class CloudSandboxBackend(ExecutionBackend):
             ready_timeout = self._ready_timeout
 
         headers = {"Authorization": f"Bearer {api_key}"}
-        sandbox = await (
-            self._create_sandbox(client, headers, agent_profile_id)
-            if agent_profile_id
-            else self._create_sandbox(client, headers)
-        )
-        sandbox_id = sandbox["id"]
+        sandbox = await self._create_sandbox(client, headers, agent_profile_id)
+        sandbox_id = str(sandbox["id"])
+        if agent_profile_id:
+            await self._check_profile_applied(
+                client, api_key, sandbox, agent_profile_id
+            )
         try:
-            if agent_profile_id and "agent_profile_id" not in sandbox:
-                # An app server that predates the parameter ignores it and
-                # starts the sandbox on another spec.
-                raise AgentProfileSandboxError(
-                    "The OpenHands API cannot start a sandbox on the sandbox "
-                    f"spec of agent profile {agent_profile_id}; upgrade "
-                    "OpenHands before this automation service.",
-                    code="agent_profile_sandbox_unsupported",
-                )
             return await self._wait_until_running(
                 client, sandbox_id, headers, ready_timeout
             )
@@ -710,19 +748,20 @@ class CloudSandboxBackend(ExecutionBackend):
         headers: dict[str, str],
         agent_profile_id: str | None = None,
     ) -> dict[str, Any]:
-        """Create a sandbox and return it as the API reported it."""
-        url = f"{self.api_url}/api/v1/sandboxes"
+        """Create a sandbox, on ``agent_profile_id``'s spec if set; return it."""
 
         @self._retry
         async def _do_create():
-            # Without a profile, the request keeps its original shape.
-            resp = await (
-                client.post(
-                    url, headers=headers, params={"agent_profile_id": agent_profile_id}
+            if agent_profile_id:
+                resp = await client.post(
+                    f"{self.api_url}{AGENT_PROFILE_SANDBOX_START_PATH}",
+                    headers=headers,
+                    json={"agent_profile_id": agent_profile_id},
                 )
-                if agent_profile_id
-                else client.post(url, headers=headers)
-            )
+            else:
+                resp = await client.post(
+                    f"{self.api_url}/api/v1/sandboxes", headers=headers
+                )
             # A concurrency-limit 429 is not transient: retrying won't free a
             # slot. Raise a non-HTTPStatusError so the retry predicate skips it
             # and the dispatcher can mark the run SKIPPED instead of FAILED.
@@ -746,11 +785,46 @@ class CloudSandboxBackend(ExecutionBackend):
                     detail.get("message") or "License limit reached"
                 )
             if agent_profile_id:
-                _raise_agent_profile_refusal(resp, agent_profile_id)
+                _raise_for_agent_profile_start(resp, agent_profile_id)
             resp.raise_for_status()
             return resp.json()
 
         return await _do_create()
+
+    async def _check_profile_applied(
+        self,
+        client: httpx.AsyncClient,
+        api_key: str,
+        sandbox: dict[str, Any],
+        agent_profile_id: str,
+    ) -> None:
+        """Check the profile start's echo of the profile it applied.
+
+        None means Agent Profiles are off: the sandbox is on the usual spec,
+        as before. Another profile deletes the sandbox; if that fails, the
+        error carries its ID so the run records it.
+        """
+        sandbox_id = str(sandbox["id"])
+        applied = sandbox.get("agent_profile_id", "")
+        if applied is None:
+            logger.info(
+                "agent_profile_sandbox_not_applied: the OpenHands API has agent "
+                "profiles off; sandbox %s uses its usual spec, not that of "
+                "agent profile %s",
+                sandbox_id,
+                agent_profile_id,
+            )
+            return
+        if isinstance(applied, str) and applied.lower() == agent_profile_id.lower():
+            return
+        deleted = await delete_sandbox(client, self.api_url, api_key, sandbox_id)
+        raise AgentProfileSandboxError(
+            f"The OpenHands API started sandbox {sandbox_id} for agent profile "
+            f"{applied or 'none'} instead of {agent_profile_id}"
+            + ("" if deleted else "; deleting it failed"),
+            code="agent_profile_sandbox_mismatch",
+            sandbox_id=None if deleted else sandbox_id,
+        )
 
     async def _poll_sandbox(
         self, client: httpx.AsyncClient, sandbox_id: str, headers: dict[str, str]

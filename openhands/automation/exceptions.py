@@ -103,18 +103,26 @@ class SandboxProvisioningError(Exception):
 class AgentProfileSandboxError(Exception):
     """The run's sandbox cannot be started for its selected agent profile.
 
-    The OpenHands API refused the profile (not found in the organization, or
-    its sandbox spec is not available) or cannot start a sandbox for a
-    profile at all. Final for this run: starting the sandbox on another spec
-    would run the profile in the wrong environment.
+    The OpenHands API refused the profile (its code says why: not found in the
+    organization, a reference it cannot resolve, a sandbox spec it may not
+    use, ...), cannot start a sandbox for a profile at all, or started one for
+    another profile. Final for this run: starting the sandbox on another spec
+    would run the profile in the wrong environment. ``sandbox_id`` is set only
+    for a sandbox that was started and could not be deleted.
     """
 
     def __init__(
-        self, message: str, *, code: str, status_code: int | None = None
+        self,
+        message: str,
+        *,
+        code: str,
+        status_code: int | None = None,
+        sandbox_id: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.status_code = status_code
+        self.sandbox_id = sandbox_id
 
 
 class ConversationStartUnavailable(Exception):
