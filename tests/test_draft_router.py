@@ -1095,6 +1095,34 @@ async def test_private_sa_draft_is_not_dispatchable(async_client):
     assert [e["field"] for e in created.json()["validation_errors"]] == ["visibility"]
 
 
+async def test_sa_draft_keeps_all_hands_mode(async_client, enterprise_api):
+    enterprise_api.add_member(SA_ID, TEST_ORG_ID)
+
+    created = await _create_sa_prompt_draft(async_client, all_hands_mode=True)
+
+    assert created.status_code == 201
+    assert created.json()["dispatchable"] is True
+    assert created.json()["draft"]["all_hands_mode"] is True
+
+
+async def test_all_hands_draft_that_runs_as_the_caller_is_not_dispatchable(
+    async_client,
+):
+    created = await async_client.post(
+        "/api/automation/v1/drafts",
+        json={
+            "endpoint": "/v1/preset/prompt",
+            "draft": {**PROMPT_DRAFT, "all_hands_mode": True},
+        },
+    )
+
+    assert created.status_code == 201
+    assert created.json()["dispatchable"] is False
+    assert [e["field"] for e in created.json()["validation_errors"]] == [
+        "all_hands_mode"
+    ]
+
+
 def _profile_draft(profile_id: str, **extra: object) -> dict:
     return {
         "endpoint": "/v1/preset/prompt",

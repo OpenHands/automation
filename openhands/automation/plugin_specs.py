@@ -37,6 +37,7 @@ from openhands.automation.observability_associations import (
     validate_observability_associations as validate_observability_association_exprs,
 )
 from openhands.automation.schemas import (
+    ALL_HANDS_MODE_DESCRIPTION,
     FACTORY_ID_DESCRIPTION,
     RUN_AS_USER_ID_DESCRIPTION,
     VISIBILITY_DESCRIPTION,
@@ -47,6 +48,7 @@ from openhands.automation.schemas import (
     normalize_automation_state_enabled,
     reject_private_service_account,
     reject_public_draft_state,
+    require_service_account_for_all_hands,
     validate_command_string,
 )
 from openhands.automation.utils.timeout import validate_automation_timeout
@@ -425,6 +427,7 @@ class CreatePluginSpecAutomationRequest(BaseModel):
     visibility: AutomationVisibility = Field(
         default=AutomationVisibility.ORGANIZATION, description=VISIBILITY_DESCRIPTION
     )
+    all_hands_mode: bool = Field(default=False, description=ALL_HANDS_MODE_DESCRIPTION)
     name: str = Field(..., min_length=1, max_length=500)
     factory_id: uuid.UUID | None = Field(
         default=None, description=FACTORY_ID_DESCRIPTION
@@ -463,6 +466,11 @@ class CreatePluginSpecAutomationRequest(BaseModel):
         cls, value: AutomationVisibility, info: ValidationInfo
     ) -> AutomationVisibility:
         return reject_private_service_account(value, info)
+
+    @field_validator("all_hands_mode")
+    @classmethod
+    def validate_all_hands_mode(cls, value: bool, info: ValidationInfo) -> bool:
+        return require_service_account_for_all_hands(value, info)
 
     @field_validator("observability_associations")
     @classmethod

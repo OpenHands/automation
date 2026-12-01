@@ -20,6 +20,7 @@ from sqlalchemy import (
     String,
     Text,
     Uuid,
+    false,
     text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -156,6 +157,12 @@ class Automation(Base):
         nullable=False,
         default=AutomationVisibility.ORGANIZATION,
         server_default=AutomationVisibility.ORGANIZATION.name,  # member names
+    )
+    # Every member of the organization may send follow-up messages to the
+    # conversations its runs start. Only for an automation that runs as a
+    # service account, which then stores keep_alive=True.
+    all_hands_mode: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
     )
     org_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     name: Mapped[str] = mapped_column(String(500), nullable=False)

@@ -67,6 +67,9 @@ _require_view_automations = require_permission("view_automations")
 # Features every deployment has: they come from the SDK code the service
 # packages into a run, not from configuration.
 _STATIC_FEATURES = (
+    # An automation that runs as a service account can let every member of the
+    # organization follow up on its conversations (All Hands Mode).
+    "allHandsMode",
     "automationDescription",
     "automationDrafts",
     # An automation that runs as a person can be private, and its visibility
