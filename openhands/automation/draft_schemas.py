@@ -22,6 +22,7 @@ from openhands.automation.preset_router import (
     CreatePromptAutomationRequest,
 )
 from openhands.automation.schemas import (
+    ALL_HANDS_MODE_DESCRIPTION,
     FACTORY_ID_DESCRIPTION,
     RUN_AS_USER_ID_DESCRIPTION,
     TAGS_DESCRIPTION,
@@ -108,6 +109,9 @@ class _BaseDraftBody(BaseModel):
     )
     visibility: AutomationVisibility | None = Field(
         default=None, description=VISIBILITY_DESCRIPTION
+    )
+    all_hands_mode: bool | None = Field(
+        default=None, description=ALL_HANDS_MODE_DESCRIPTION
     )
     agent_profile_id: uuid.UUID | None = None
     name: str | None = Field(default=None, min_length=1, max_length=500)

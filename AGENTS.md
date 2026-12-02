@@ -305,6 +305,28 @@ holders of `manage_automations`, and the person it runs as.
   Git Sync exports them (see Git Sync), and the app server still lets org
   members open a run's conversation by its link.
 
+## All Hands Mode
+
+`automations.all_hands_mode` (default off) lets every member of the
+organization send follow-up messages to the conversations the automation's runs
+start. The app server owns those conversations and enforces it; this service
+only stores the setting and answers the app server's lookup.
+
+- Only an automation that runs as a service account can turn it on. The create
+  schemas refuse it without `run_as_user_id` (422), `PATCH` refuses it on an
+  automation that runs as a person, and `POST /v1/{id}/run-as` to a person
+  turns it off. Only holders of `manage_automations` can change it, as for
+  every other field of such an automation (`_assert_can_manage`).
+- Members follow up after the run ended, so its sandbox must outlive the run:
+  `all_hands_keep_alive` forces `keep_alive` to true on every create and update
+  path, next to `continue_conversation_keep_alive`. Turning the mode off leaves
+  `keep_alive` as it is.
+- `GET /v1/service/all-hands` (service key) tells the app server whether the
+  run of a conversation belongs to such an automation, which service account it
+  runs as, and whether the run is still pending or running.
+- Not covered: a draft's hidden test-run automation never has the mode on, and
+  Git Sync does not carry the setting (see Git Sync).
+
 ## Factories
 
 A factory is a named group of automations: `factories` (`id`, `org_id`, `name`,
@@ -610,6 +632,8 @@ exactly one org, the deterministic local org from `auth.py`'s
 - Known limit: Git Sync ignores `visibility`. A private automation is exported
   to the org's repository like any other, and an automation imported from the
   repository is visible to the organization.
+- Known limit: Git Sync ignores `all_hands_mode`. It is not exported, and an
+  automation imported from the repository has it off.
 - **Encryption**: set the org's encryption key (or, in local mode,
   `AUTOMATION_GIT_SYNC_ENCRYPTION_KEY`) to encrypt file contents (via the
   SDK's Fernet-based `Cipher`, same primitive as the KV store) before they're

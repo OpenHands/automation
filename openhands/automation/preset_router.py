@@ -74,6 +74,7 @@ from openhands.automation.plugin_specs import (
     pin_plugin_refs,
 )
 from openhands.automation.schemas import (
+    ALL_HANDS_MODE_DESCRIPTION,
     FACTORY_ID_DESCRIPTION,
     RUN_AS_USER_ID_DESCRIPTION,
     VISIBILITY_DESCRIPTION,
@@ -81,10 +82,12 @@ from openhands.automation.schemas import (
     PublicAutomationState,
     TemplateProvenance,
     Trigger,
+    all_hands_keep_alive,
     continue_conversation_keep_alive,
     normalize_automation_state_enabled,
     reject_private_service_account,
     reject_public_draft_state,
+    require_service_account_for_all_hands,
 )
 from openhands.automation.storage import FileStore, ObjectNotFoundError, get_file_store
 from openhands.automation.telemetry import (
@@ -211,6 +214,7 @@ class CreatePromptAutomationRequest(BaseModel):
     visibility: AutomationVisibility = Field(
         default=AutomationVisibility.ORGANIZATION, description=VISIBILITY_DESCRIPTION
     )
+    all_hands_mode: bool = Field(default=False, description=ALL_HANDS_MODE_DESCRIPTION)
     agent_profile_id: uuid.UUID | None = Field(
         default=None,
         description=(
@@ -328,6 +332,11 @@ class CreatePromptAutomationRequest(BaseModel):
     ) -> AutomationVisibility:
         return reject_private_service_account(v, info)
 
+    @field_validator("all_hands_mode")
+    @classmethod
+    def validate_all_hands_mode(cls, v: bool, info: ValidationInfo) -> bool:
+        return require_service_account_for_all_hands(v, info)
+
     @model_validator(mode="before")
     @classmethod
     def normalize_repos(cls, data: Any) -> Any:
@@ -343,8 +352,9 @@ class CreatePromptAutomationRequest(BaseModel):
     def keep_alive_for_continued_conversations(
         self,
     ) -> "CreatePromptAutomationRequest":
-        self.keep_alive = continue_conversation_keep_alive(
-            self.trigger, self.keep_alive
+        self.keep_alive = all_hands_keep_alive(
+            self.all_hands_mode,
+            continue_conversation_keep_alive(self.trigger, self.keep_alive),
         )
         return self
 
@@ -776,6 +786,7 @@ async def create_automation_from_prompt(
             run_as_kind=run_as.kind,
             created_by_user_id=user.user_id,
             visibility=body.visibility,
+            all_hands_mode=body.all_hands_mode,
             org_id=user.org_id,
             name=body.name,
             description=body.description,
@@ -878,6 +889,7 @@ class CreatePluginAutomationRequest(BaseModel):
     visibility: AutomationVisibility = Field(
         default=AutomationVisibility.ORGANIZATION, description=VISIBILITY_DESCRIPTION
     )
+    all_hands_mode: bool = Field(default=False, description=ALL_HANDS_MODE_DESCRIPTION)
     agent_profile_id: uuid.UUID | None = Field(
         default=None,
         description=(
@@ -1016,6 +1028,11 @@ class CreatePluginAutomationRequest(BaseModel):
     ) -> AutomationVisibility:
         return reject_private_service_account(v, info)
 
+    @field_validator("all_hands_mode")
+    @classmethod
+    def validate_all_hands_mode(cls, v: bool, info: ValidationInfo) -> bool:
+        return require_service_account_for_all_hands(v, info)
+
     @model_validator(mode="before")
     @classmethod
     def normalize_plugins_and_repos(cls, data: dict) -> dict:  # type: ignore[type-arg]
@@ -1066,8 +1083,9 @@ class CreatePluginAutomationRequest(BaseModel):
     def keep_alive_for_continued_conversations(
         self,
     ) -> "CreatePluginAutomationRequest":
-        self.keep_alive = continue_conversation_keep_alive(
-            self.trigger, self.keep_alive
+        self.keep_alive = all_hands_keep_alive(
+            self.all_hands_mode,
+            continue_conversation_keep_alive(self.trigger, self.keep_alive),
         )
         return self
 
@@ -1361,6 +1379,7 @@ async def create_automation_from_plugin(
             run_as_kind=run_as.kind,
             created_by_user_id=user.user_id,
             visibility=body.visibility,
+            all_hands_mode=body.all_hands_mode,
             org_id=user.org_id,
             name=body.name,
             description=body.description,

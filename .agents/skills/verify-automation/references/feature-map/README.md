@@ -10,7 +10,7 @@ recipe.
 
 Maintenance baseline: `7cda26ab0f60158a2a6dc74964e9aaf84008e04a` (first pass, 2026-10-12).
 
-The map has **286 sub-features**.
+The map has **290 sub-features**.
 
 ## Baseline preconditions
 
@@ -96,6 +96,7 @@ them honest: [../maintenance.md](../maintenance.md).
 | F18 | [Usage totals for the OpenHands server](F18-usage-report.md) | instance-wide automation count behind the service key, unconfigured and wrong-key refusals | `GET /v1/usage` | baseline | 3 |
 | F19 | [Factories](F19-factories.md) | factory create, rename, outcome-key registry, create or assign an automation, list filters (`factory_id`, `in_factory`), delete, factory lookup, change audit | `/v1/factories`, `/v1/factories/{factory_id}/outcome-keys`, `factory_id` and `in_factory` on `GET /v1`, `factory_id` on `/v1/{id}`, `GET /v1/service/factories` | baseline | 9 |
 | F20 | [Outcome values](F20-outcomes.md) | factory-scoped typed submissions, provenance, values and aggregates | `POST /v1/outcomes`, `GET /v1/factories/{factory_id}/outcomes/values`, `GET /v1/factories/{factory_id}/outcomes/aggregate` | baseline | 7 |
+| F21 | [All Hands Mode](F21-all-hands-mode.md) | the `all_hands_mode` setting, its service-account rule, the lookup the OpenHands server reads | `all_hands_mode` on the create endpoints and `PATCH /v1/{id}`, `GET /v1/service/all-hands` | baseline; a service account for one blocked bullet | 4 |
 
 ## Not mapped
 

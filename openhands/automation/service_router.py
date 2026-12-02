@@ -1,4 +1,5 @@
-"""Service-to-service routes for services that store a factory id.
+"""Service-to-service routes for services that store a factory id, or own the
+conversation an automation run started.
 
 The OpenHands server is the first caller.
 
@@ -15,8 +16,18 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.db import get_session
-from openhands.automation.models import Factory
-from openhands.automation.schemas import FactoryLookupItem, FactoryLookupResponse
+from openhands.automation.models import (
+    Automation,
+    AutomationRun,
+    AutomationRunAsKind,
+    AutomationRunStatus,
+    Factory,
+)
+from openhands.automation.schemas import (
+    AllHandsLookupResponse,
+    FactoryLookupItem,
+    FactoryLookupResponse,
+)
 from openhands.automation.usage_router import require_service_key
 
 
@@ -47,4 +58,44 @@ async def lookup_factories(
     )
     return FactoryLookupResponse(
         factories=[FactoryLookupItem(id=row.id, org_id=row.org_id) for row in rows]
+    )
+
+
+@router.get("/all-hands", dependencies=[Depends(require_service_key)])
+async def lookup_all_hands(
+    org_id: uuid.UUID,
+    automation_id: uuid.UUID,
+    run_id: uuid.UUID,
+    session: AsyncSession = Depends(get_session, scope="function"),
+) -> AllHandsLookupResponse:
+    """Whether members may follow up on the conversation a run started.
+
+    It is for the service that owns the conversation, which reads the
+    automation and run ids from the conversation's tags. ``enabled`` is false
+    unless the run belongs to a live automation of ``org_id`` that runs as a
+    service account and has All Hands Mode on. The caller compares
+    ``run_as_user_id`` with the conversation's owner, and waits while
+    ``run_active`` is true: the run's own runner still drives the conversation.
+    """
+    row = (
+        await session.execute(
+            select(Automation.user_id, AutomationRun.status)
+            .join(AutomationRun, AutomationRun.automation_id == Automation.id)
+            .where(
+                Automation.id == automation_id,
+                Automation.org_id == org_id,
+                Automation.deleted_at.is_(None),
+                Automation.run_as_kind == AutomationRunAsKind.SERVICE,
+                Automation.all_hands_mode.is_(True),
+                AutomationRun.id == run_id,
+            )
+        )
+    ).one_or_none()
+    if row is None:
+        return AllHandsLookupResponse(enabled=False)
+    return AllHandsLookupResponse(
+        enabled=True,
+        run_as_user_id=row.user_id,
+        run_active=row.status
+        in (AutomationRunStatus.PENDING, AutomationRunStatus.RUNNING),
     )

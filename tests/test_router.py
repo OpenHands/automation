@@ -877,6 +877,131 @@ class TestAutomationVisibility:
         assert response.json()["visibility"] == "private"
 
 
+class TestAllHandsMode:
+    """All Hands Mode on an automation: only one that runs as a service account
+    can have it on, and it then keeps the sandbox of each run.
+
+    ``async_client`` holds ``manage_automations`` and acts as TEST_USER_ID;
+    ``enterprise_api`` answers the service account lookup a create makes.
+    """
+
+    _SA_ID = uuid.UUID("99999999-9999-9999-9999-999999999998")
+
+    def _body(self, **extra) -> dict:
+        return {
+            "name": "Nightly triage",
+            "trigger": {"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+            "tarball_path": "s3://bucket/code.tar.gz",
+            "entrypoint": "uv run script.py",
+            **extra,
+        }
+
+    async def _automation(
+        self, async_session, run_as_kind=AutomationRunAsKind.SERVICE, **fields
+    ) -> Automation:
+        automation = Automation(
+            user_id=(
+                self._SA_ID
+                if run_as_kind == AutomationRunAsKind.SERVICE
+                else TEST_USER_ID
+            ),
+            run_as_kind=run_as_kind,
+            org_id=TEST_ORG_ID,
+            name="Nightly triage",
+            trigger={"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+            tarball_path="s3://bucket/code.tar.gz",
+            entrypoint="uv run script.py",
+            **fields,
+        )
+        async_session.add(automation)
+        await async_session.commit()
+        return automation
+
+    @pytest.mark.parametrize(
+        ("requested", "all_hands_mode", "keep_alive"),
+        [({}, False, None), ({"all_hands_mode": True}, True, True)],
+        ids=["default", "on"],
+    )
+    async def test_create_for_a_service_account_stores_the_requested_mode(
+        self, async_client, enterprise_api, requested, all_hands_mode, keep_alive
+    ):
+        enterprise_api.add_member(self._SA_ID, TEST_ORG_ID)
+
+        response = await async_client.post(
+            "/api/automation/v1",
+            json=self._body(run_as_user_id=str(self._SA_ID), **requested),
+        )
+
+        assert response.status_code == 201
+        assert response.json()["all_hands_mode"] is all_hands_mode
+        # Members follow up after the run ended, so its sandbox is kept.
+        assert response.json()["keep_alive"] is keep_alive
+
+    async def test_create_for_an_automation_that_runs_as_the_caller_returns_422(
+        self, async_client, async_session
+    ):
+        response = await async_client.post(
+            "/api/automation/v1", json=self._body(all_hands_mode=True)
+        )
+
+        assert response.status_code == 422
+        assert await async_session.scalar(select(func.count(Automation.id))) == 0
+
+    async def test_create_that_also_gives_up_the_sandbox_returns_422(
+        self, async_client, async_session
+    ):
+        response = await async_client.post(
+            "/api/automation/v1",
+            json=self._body(
+                run_as_user_id=str(self._SA_ID), all_hands_mode=True, keep_alive=False
+            ),
+        )
+
+        assert response.status_code == 422
+        assert await async_session.scalar(select(func.count(Automation.id))) == 0
+
+    async def test_patch_turns_it_on_and_keeps_the_sandbox(
+        self, async_client, async_session
+    ):
+        automation = await self._automation(async_session, keep_alive=False)
+
+        response = await async_client.patch(
+            f"/api/automation/v1/{automation.id}", json={"all_hands_mode": True}
+        )
+
+        assert response.status_code == 200
+        assert response.json()["all_hands_mode"] is True
+        assert response.json()["keep_alive"] is True
+
+    async def test_patch_on_an_automation_that_runs_as_a_person_returns_422(
+        self, async_client, async_session
+    ):
+        automation = await self._automation(async_session, AutomationRunAsKind.USER)
+
+        response = await async_client.patch(
+            f"/api/automation/v1/{automation.id}", json={"all_hands_mode": True}
+        )
+
+        assert response.status_code == 422
+        await async_session.refresh(automation)
+        assert automation.all_hands_mode is False
+
+    async def test_patch_cannot_give_up_the_sandbox_while_it_is_on(
+        self, async_client, async_session
+    ):
+        automation = await self._automation(
+            async_session, all_hands_mode=True, keep_alive=True
+        )
+
+        response = await async_client.patch(
+            f"/api/automation/v1/{automation.id}", json={"keep_alive": False}
+        )
+
+        assert response.status_code == 400
+        await async_session.refresh(automation)
+        assert automation.keep_alive is True
+
+
 class TestCreateAutomation:
     """Tests for POST /v1 endpoint."""
 
@@ -6381,6 +6506,21 @@ class TestChangeRunAs:
         assert response.json()["user_id"] == str(TEST_USER_ID)
         assert response.json()["run_as_kind"] == "user"
         assert response.json()["enabled"] is False
+
+    async def test_change_to_self_turns_all_hands_mode_off(
+        self, async_client, async_session
+    ):
+        automation = await self._owned_by(
+            async_session,
+            self.SA_ID,
+            run_as_kind=AutomationRunAsKind.SERVICE,
+            all_hands_mode=True,
+        )
+
+        response = await async_client.post(self._url(automation), json={"to": "self"})
+
+        assert response.status_code == 200
+        assert response.json()["all_hands_mode"] is False
 
     @pytest.mark.parametrize(
         "run_status", [AutomationRunStatus.PENDING, AutomationRunStatus.RUNNING]

@@ -556,6 +556,29 @@ def reject_private_service_account(
     return value
 
 
+ALL_HANDS_MODE_DESCRIPTION = (
+    "All Hands Mode: every member of the organization can send follow-up "
+    "messages to the conversations this automation's runs start. Only an "
+    "automation that runs as a service account can turn it on, and it then "
+    "keeps the sandbox of each run (keep_alive)."
+)
+
+ALL_HANDS_NEEDS_SERVICE_ACCOUNT_ERROR = (
+    "Only an automation that runs as a service account can turn on All Hands Mode"
+)
+
+
+def require_service_account_for_all_hands(value: bool, info: ValidationInfo) -> bool:
+    """Refuse All Hands Mode for an automation created to run as its creator.
+
+    ``run_as_user_id`` is read from the fields validated so far, so each create
+    schema declares it before ``all_hands_mode``.
+    """
+    if value and not info.data.get("run_as_user_id"):
+        raise ValueError(ALL_HANDS_NEEDS_SERVICE_ACCOUNT_ERROR)
+    return value
+
+
 FACTORY_ID_DESCRIPTION = (
     "Factory to create the automation in. Requires manage_automations "
     "(members get 403); an unknown or other-org factory returns 404."
@@ -594,6 +617,27 @@ def continue_conversation_keep_alive(
     return True
 
 
+ALL_HANDS_KEEP_ALIVE_ERROR = (
+    "keep_alive cannot be false while All Hands Mode is on: deleting the "
+    "sandbox would end the conversation members follow up on"
+)
+
+
+def all_hands_keep_alive(all_hands_mode: bool, keep_alive: bool | None) -> bool | None:
+    """Return the `keep_alive` an automation with `all_hands_mode` must store.
+
+    Members follow up on a conversation after its run ended, so its sandbox
+    must outlive the run: All Hands Mode forces `keep_alive` to true and
+    refuses false with `ValueError`. Applied on every create and update path
+    after `continue_conversation_keep_alive`, for the same reason.
+    """
+    if not all_hands_mode:
+        return keep_alive
+    if keep_alive is False:
+        raise ValueError(ALL_HANDS_KEEP_ALIVE_ERROR)
+    return True
+
+
 class CreateAutomationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -603,6 +647,7 @@ class CreateAutomationRequest(BaseModel):
     visibility: AutomationVisibility = Field(
         default=AutomationVisibility.ORGANIZATION, description=VISIBILITY_DESCRIPTION
     )
+    all_hands_mode: bool = Field(default=False, description=ALL_HANDS_MODE_DESCRIPTION)
 
     agent_profile_id: uuid.UUID | None = Field(
         default=None,
@@ -706,6 +751,11 @@ class CreateAutomationRequest(BaseModel):
     ) -> AutomationVisibility:
         return reject_private_service_account(v, info)
 
+    @field_validator("all_hands_mode")
+    @classmethod
+    def validate_all_hands_mode(cls, v: bool, info: ValidationInfo) -> bool:
+        return require_service_account_for_all_hands(v, info)
+
     @field_validator("tarball_path")
     @classmethod
     def validate_tarball_path(cls, v: str) -> str:
@@ -759,8 +809,9 @@ class CreateAutomationRequest(BaseModel):
         alone, rather than every deletion site re-deriving that a run holding a
         subject is implicitly kept.
         """
-        self.keep_alive = continue_conversation_keep_alive(
-            self.trigger, self.keep_alive
+        self.keep_alive = all_hands_keep_alive(
+            self.all_hands_mode,
+            continue_conversation_keep_alive(self.trigger, self.keep_alive),
         )
         return self
 
@@ -814,6 +865,9 @@ class UpdateAutomationRequest(BaseModel):
     )
     visibility: AutomationVisibility | None = Field(
         default=None, description=VISIBILITY_DESCRIPTION
+    )
+    all_hands_mode: bool | None = Field(
+        default=None, description=ALL_HANDS_MODE_DESCRIPTION
     )
 
     name: str | None = Field(default=None, min_length=1, max_length=500)
@@ -893,7 +947,13 @@ class UpdateAutomationRequest(BaseModel):
     # state is NOT NULL too, but an explicit null there has always been a
     # no-op (the handler skips it), so it is left out on purpose.
     @field_validator(
-        "name", "trigger", "tarball_path", "entrypoint", "enabled", "visibility"
+        "name",
+        "trigger",
+        "tarball_path",
+        "entrypoint",
+        "enabled",
+        "visibility",
+        "all_hands_mode",
     )
     @classmethod
     def validate_not_null(cls, v: Any, info: ValidationInfo) -> Any:
@@ -1357,6 +1417,7 @@ class AutomationResponse(BaseModel):
     run_as_kind: AutomationRunAsKind = AutomationRunAsKind.USER
     created_by_user_id: uuid.UUID
     visibility: AutomationVisibility = AutomationVisibility.ORGANIZATION
+    all_hands_mode: bool = False
     org_id: uuid.UUID
     model: str | None
 
@@ -1498,6 +1559,28 @@ class FactoryLookupResponse(BaseModel):
     """The factory ids that exist, for Enterprise's service-key lookup."""
 
     factories: list[FactoryLookupItem]
+
+
+class AllHandsLookupResponse(BaseModel):
+    """Whether members may follow up on a run's conversation, for Enterprise."""
+
+    enabled: bool = Field(
+        description=(
+            "The run belongs to a live automation of the org that runs as a "
+            "service account and has All Hands Mode on."
+        )
+    )
+    run_as_user_id: uuid.UUID | None = Field(
+        default=None,
+        description="The service account the automation runs as, when enabled.",
+    )
+    run_active: bool = Field(
+        default=False,
+        description=(
+            "The run is still pending or running, so its runner still drives "
+            "the conversation."
+        ),
+    )
 
 
 class AutomationTagCount(BaseModel):
