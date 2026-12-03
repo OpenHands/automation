@@ -801,6 +801,35 @@ class TestPruneIntegrationEvents:
         assert await prune_integration_events(async_session_factory, settings) == 1
         assert await prune_integration_events(async_session_factory, settings) == 0
 
+    @pytest.mark.asyncio
+    async def test_skips_rows_another_prune_holds(self, async_session_factory):
+        """Prunes that overlap don't wait on each other's rows: waiting deadlocks."""
+        settings = Settings(integration_event_retention_days=1)
+
+        async with async_session_factory() as session:
+            session.add(_make_event(timedelta(days=2), index=1))
+            session.add(_make_event(timedelta(days=2), index=2))
+            await session.commit()
+
+        async with async_session_factory() as other_prune:
+            locked_id = (
+                await other_prune.execute(
+                    select(IntegrationEvent.id)
+                    .where(IntegrationEvent.provider_event_id == "delivery-1")
+                    .with_for_update()
+                )
+            ).scalar_one()
+
+            pruned = await asyncio.wait_for(
+                prune_integration_events(async_session_factory, settings), timeout=5
+            )
+            await other_prune.rollback()
+
+        assert pruned == 1
+        async with async_session_factory() as session:
+            surviving = (await session.execute(select(IntegrationEvent.id))).scalars()
+            assert list(surviving) == [locked_id]
+
     def test_batch_size_is_bounded(self):
         """An unbounded default is the bug this guards."""
         assert 0 < PRUNE_BATCH_SIZE <= 10_000
