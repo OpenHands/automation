@@ -803,7 +803,7 @@ class TestPruneIntegrationEvents:
 
     @pytest.mark.asyncio
     async def test_skips_rows_another_prune_holds(self, async_session_factory):
-        """Prunes that overlap don't wait on each other's rows: waiting deadlocks."""
+        """A prune skips rows another prune holds instead of waiting on them."""
         settings = Settings(integration_event_retention_days=1)
 
         async with async_session_factory() as session:
