@@ -802,7 +802,13 @@ class TestPruneIntegrationEvents:
         assert await prune_integration_events(async_session_factory, settings) == 0
 
     @pytest.mark.asyncio
-    async def test_skips_rows_another_prune_holds(self, async_session_factory):
+    # A row held in share mode blocks the DELETE too, so the prune must skip it.
+    @pytest.mark.parametrize(
+        "other_lock", [{}, {"read": True}], ids=["for_update", "for_share"]
+    )
+    async def test_skips_rows_another_prune_holds(
+        self, async_session_factory, other_lock
+    ):
         """A prune skips rows another prune holds instead of waiting on them."""
         settings = Settings(integration_event_retention_days=1)
 
@@ -816,7 +822,7 @@ class TestPruneIntegrationEvents:
                 await other_prune.execute(
                     select(IntegrationEvent.id)
                     .where(IntegrationEvent.provider_event_id == "delivery-1")
-                    .with_for_update()
+                    .with_for_update(**other_lock)
                 )
             ).scalar_one()
 
