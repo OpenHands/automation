@@ -43,6 +43,7 @@ from openhands.automation.config import ServiceSettings, get_config
 from openhands.automation.conversations import COALESCED_TURNS_KEY
 from openhands.automation.db import using_sqlite
 from openhands.automation.exceptions import (
+    AgentProfileSandboxError,
     ConcurrencyLimitReachedError,
     ConversationStartError,
     ConversationStartUnavailable,
@@ -242,6 +243,16 @@ def _conversation_tags(automation: Automation, run: AutomationRun) -> dict[str, 
     }
 
 
+def _run_agent_profile_id(
+    automation: Automation, resolved_runtime: dict[str, Any] | None
+) -> str | None:
+    """The agent profile a run selects, for its sandbox and its conversation."""
+    agent_profile_id = (resolved_runtime or {}).get(
+        "agent_profile_id"
+    ) or automation.agent_profile_id
+    return str(agent_profile_id) if agent_profile_id else None
+
+
 def _conversation_start(
     automation: Automation,
     run: AutomationRun,
@@ -267,9 +278,6 @@ def _conversation_start(
     if resolved_runtime is not None:
         if resolved_runtime.get("runner") != "conversation":
             return None
-        agent_profile_id = (
-            resolved_runtime.get("agent_profile_id") or automation.agent_profile_id
-        )
         # The agent profile owns the model for plugin-spec runs.
         llm_profile = None
         plugins = [
@@ -288,7 +296,6 @@ def _conversation_start(
         # The presets require the finish tool; the app server's start request
         # takes that requirement as a plugin (see utils/finish_plugin.py).
         plugins = [{"source": finish_plugin_dir(str(run.id))}, *preset_plugins]
-        agent_profile_id = automation.agent_profile_id
         llm_profile = automation.model
         repositories = (
             [
@@ -305,7 +312,7 @@ def _conversation_start(
     else:
         return None
     return ConversationStart(
-        agent_profile_id=str(agent_profile_id) if agent_profile_id else None,
+        agent_profile_id=_run_agent_profile_id(automation, resolved_runtime),
         llm_profile=llm_profile or None,
         conversation_id=env_vars.get("AUTOMATION_CONVERSATION_ID"),
         plugins=plugins,
@@ -727,6 +734,7 @@ async def _acquire_execution_context(
     session_factory: async_sessionmaker[AsyncSession],
     run_timeout_seconds: int,
     log_ctx: dict[str, Any],
+    agent_profile_id: str | None = None,
 ) -> ExecutionContext | None:
     """Get an execution context, retrying sandboxes that fail to start.
 
@@ -741,7 +749,12 @@ async def _acquire_execution_context(
     attempt = 1
     while True:
         try:
-            ctx = await backend.get_execution_context(client)
+            # Without a profile, the call keeps its original shape.
+            ctx = await (
+                backend.get_execution_context(client, agent_profile_id=agent_profile_id)
+                if agent_profile_id
+                else backend.get_execution_context(client)
+            )
             break
         except SandboxProvisioningError as exc:
             exc.attempts = attempt
@@ -1150,7 +1163,13 @@ async def _execute_run(
     # Note: This also initializes backend state (e.g., API key for cloud mode)
     try:
         ctx = await _acquire_execution_context(
-            run, backend, client, session_factory, effective_timeout, _log_ctx()
+            run,
+            backend,
+            client,
+            session_factory,
+            effective_timeout,
+            _log_ctx(),
+            agent_profile_id=_run_agent_profile_id(automation, resolved_runtime),
         )
     except ConcurrencyLimitReachedError as exc:
         logger.warning(
@@ -1213,6 +1232,26 @@ async def _execute_run(
                 "trigger_source": "dispatcher",
                 "skip_reason": "license_limit",
             },
+        )
+        return
+    except AgentProfileSandboxError as exc:
+        logger.warning(
+            "Sandbox refused for the run's agent profile: %s",
+            exc,
+            extra=_log_ctx(),
+        )
+        await _fail(
+            str(exc),
+            status_detail=make_run_status_detail(
+                phase=RunStatusPhase.DISPATCH,
+                kind=RunStatusDetailKind.UNKNOWN,
+                detail=str(exc),
+                transient=False,
+                source="sandbox_api",
+                operation="get_execution_context",
+                code=exc.code,
+                status_code=exc.status_code,
+            ),
         )
         return
     except SandboxProvisioningError as exc:
