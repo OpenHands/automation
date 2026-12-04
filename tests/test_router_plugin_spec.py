@@ -324,6 +324,49 @@ async def test_create_plugin_spec_rejects_keep_alive_false_for_continue_conversa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trigger", "status_code"),
+    [
+        ({"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"}, 201),
+        (
+            {
+                "type": "event",
+                "source": "github",
+                "on": "issue_comment.created",
+                "destination": "continue_conversation",
+                "subject_key_expr": "repository.full_name",
+            },
+            400,
+        ),
+    ],
+    ids=["cron", "continued-conversation"],
+)
+async def test_create_plugin_spec_allows_sandbox_reuse_unless_sandboxes_are_kept_alive(
+    async_client, tmp_path, agent_profiles_api, trigger, status_code
+):
+    # Arrange
+    plugin = write_suggested_trigger_plugin(tmp_path, trigger)
+
+    # Act
+    response = await async_client.post(
+        "/api/automation/v1/plugin-spec",
+        json={
+            "name": "Hello Plugin",
+            "plugin": {"source": str(plugin)},
+            "sandbox_policy": "reuse",
+        },
+        headers=agent_profiles_api.caller_auth,
+    )
+
+    # Assert
+    assert response.status_code == status_code
+    if status_code == 201:
+        assert response.json()["sandbox_policy"] == "reuse"
+    else:
+        assert "sandbox_policy cannot be 'reuse'" in response.text
+
+
+@pytest.mark.asyncio
 async def test_create_plugin_spec_rejects_unconfigured_suggested_event_source(
     async_client, tmp_path, agent_profiles_api
 ):

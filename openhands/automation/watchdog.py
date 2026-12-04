@@ -45,7 +45,10 @@ from openhands.automation.models import (
 )
 from openhands.automation.telemetry import capture_automation_event
 from openhands.automation.utils import log_extra
-from openhands.automation.utils.agent_server import VerificationOutcome
+from openhands.automation.utils.agent_server import (
+    VerificationOutcome,
+    VerificationResult,
+)
 from openhands.automation.utils.change_events import SYSTEM_ACTOR, set_audit_actor
 from openhands.automation.utils.run import record_first_run_outcome
 from openhands.automation.utils.run_status_detail import (
@@ -56,6 +59,11 @@ from openhands.automation.utils.run_status_detail import (
     run_status_detail_from_transient_error,
 )
 from openhands.automation.utils.sandbox import pause_sandbox
+from openhands.automation.utils.sandbox_reuse import (
+    RunSandbox,
+    is_reusable_sandbox,
+    release_reusable_sandbox,
+)
 from openhands.automation.utils.time import ensure_utc, utcnow
 from openhands.automation.utils.timeout import resolve_automation_timeout_seconds
 from openhands.automation.utils.unhealthy import (
@@ -242,10 +250,23 @@ async def _verify_and_mark_run(
     # Get backend for this run (mode-specific logic encapsulated)
     backend = get_backend(run)
 
+    # Without its command id the verifier reads the sandbox's latest command.
+    # In the sandbox a reuse automation's runs share (utils/sandbox_reuse.py)
+    # an earlier run may have left that one.
+    unverifiable = not run.bash_command_id and await is_reusable_sandbox(
+        session, run.automation_id, sandbox_id, lock=False
+    )
+
     # Verify run status via backend
     try:
         logger.info("Verifying run status via backend", extra=extra)
-        verification = await backend.verify_run(run_id)
+        if unverifiable:
+            verification = VerificationResult(
+                outcome=VerificationOutcome.VERIFICATION_ERROR,
+                detail="No command was recorded for this run",
+            )
+        else:
+            verification = await backend.verify_run(run_id)
     except Exception as e:
         logger.warning("Failed to verify run: %s", e, extra=extra)
         error_detail = f"Timed out: verification failed: {e}"
@@ -286,6 +307,10 @@ async def _verify_and_mark_run(
             )
             await record_first_run_outcome(
                 run, AutomationRunStatus.FAILED, "watchdog", session=session
+            )
+            # The command may still be alive in a sandbox later runs share.
+            await release_reusable_sandbox(
+                session, run, sandbox_id, backend.get_api_key
             )
         return result.rowcount > 0
 
@@ -421,7 +446,13 @@ async def _verify_and_mark_run(
             )
         if result.rowcount > 0:
             keep_alive = await _get_automation_keep_alive(session, run)
-            if _should_cleanup_after_terminal(run, keep_alive, backend):
+            # The command finished, so a reusable sandbox stays for the next
+            # run. Read again: a reset may have landed during verification.
+            if _should_cleanup_after_terminal(
+                run, keep_alive, backend
+            ) and not await is_reusable_sandbox(
+                session, run.automation_id, sandbox_id, lock=False
+            ):
                 if settings.sandbox_cleanup_delay_seconds > 0 and run.sandbox_id:
                     await _defer_sandbox_cleanup(session, run, backend, settings, now)
                 else:
@@ -495,8 +526,15 @@ async def _verify_and_mark_run(
         backend.is_local_mode
         and verification.outcome == VerificationOutcome.STILL_RUNNING
     )
-    if not skip_local_cleanup and _should_cleanup_after_terminal(
-        run, keep_alive, backend
+    # A reusable sandbox is settled below, once this run is known to be the
+    # one that timed out: a callback may land first and the next run claim it.
+    reusable = await is_reusable_sandbox(
+        session, run.automation_id, sandbox_id, lock=False
+    )
+    if (
+        not reusable
+        and not skip_local_cleanup
+        and _should_cleanup_after_terminal(run, keep_alive, backend)
     ):
         if settings.sandbox_cleanup_delay_seconds > 0 and run.sandbox_id:
             await _defer_sandbox_cleanup(session, run, backend, settings, now)
@@ -567,6 +605,18 @@ async def _verify_and_mark_run(
         await record_first_run_outcome(
             run, AutomationRunStatus.FAILED, "watchdog", session=session
         )
+        if (
+            reusable
+            and await release_reusable_sandbox(
+                session, run, sandbox_id, backend.get_api_key
+            )
+            is RunSandbox.ORDINARY
+        ):
+            # A reset set it aside meanwhile, so it is this run's to delete.
+            try:
+                await backend.cleanup_after_verification(run_id)
+            except Exception as e:
+                logger.warning("Cleanup after verification failed: %s", e, extra=extra)
     return result.rowcount > 0
 
 

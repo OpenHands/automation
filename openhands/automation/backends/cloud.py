@@ -36,6 +36,7 @@ from openhands.automation.exceptions import (
     ConversationStartUnavailable,
     DailySandboxLimitReachedError,
     LicenseLimitReachedError,
+    SandboxGoneError,
     SandboxProvisioningError,
 )
 from openhands.automation.models import AutomationRun
@@ -48,6 +49,7 @@ from openhands.automation.utils.sandbox import (
     cleanup_sandbox,
     delete_sandbox,
     find_agent_server_url,
+    request_sandbox_resume,
     verify_run_status,
 )
 
@@ -334,11 +336,18 @@ class CloudSandboxBackend(ExecutionBackend):
             raise
 
     async def get_execution_context(
-        self, client: httpx.AsyncClient, agent_profile_id: str | None = None
+        self,
+        client: httpx.AsyncClient,
+        agent_profile_id: str | None = None,
+        sandbox_id: str | None = None,
     ) -> ExecutionContext:
-        """Create a sandbox and wait for it to be ready."""
+        """Create a sandbox, or resume ``sandbox_id``, and wait for it to be ready."""
 
         async def _do_acquire() -> tuple[str, str, str]:
+            if sandbox_id:
+                return await self._resume_and_wait(
+                    client, await self._ensure_api_key(), sandbox_id
+                )
             return await self._create_and_wait(
                 client, await self._ensure_api_key(), agent_profile_id=agent_profile_id
             )
@@ -645,6 +654,44 @@ class CloudSandboxBackend(ExecutionBackend):
             # user's sandbox limit. delete_sandbox never raises.
             await delete_sandbox(client, self.api_url, api_key, sandbox_id)
             raise
+
+    async def _resume_and_wait(
+        self,
+        client: httpx.AsyncClient,
+        api_key: str,
+        sandbox_id: str,
+    ) -> tuple[str, str, str]:
+        """Resume an existing sandbox and poll until RUNNING.
+
+        Returns (sandbox_id, session_api_key, agent_server_url); a resume
+        issues a new session key. Unlike ``_create_and_wait`` a sandbox that
+        does not come up is left alone: it holds state from earlier runs, and
+        the caller decides when to give up on it. Raises SandboxGoneError when
+        it no longer exists.
+        """
+
+        @self._retry
+        async def _do_resume() -> bool:
+            return await request_sandbox_resume(
+                client, self.api_url, api_key, sandbox_id
+            )
+
+        try:
+            exists = await _do_resume()
+        except httpx.HTTPError as exc:
+            if _is_auth_error(exc):
+                raise
+            raise self._provisioning_error(
+                sandbox_id, {}, f"resume failed: {type(exc).__name__}"
+            ) from exc
+        if not exists:
+            raise SandboxGoneError(f"Sandbox {sandbox_id} no longer exists")
+        return await self._wait_until_running(
+            client,
+            sandbox_id,
+            {"Authorization": f"Bearer {api_key}"},
+            self._ready_timeout,
+        )
 
     async def _wait_until_running(
         self,

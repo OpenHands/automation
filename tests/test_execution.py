@@ -24,6 +24,7 @@ from openhands.automation.execution import (
     DispatchResult,
     _env_command_prefix,
     _is_windows_path,
+    _replace_previous_tarball,
     _serialize_env_vars,
     _setup_step,
     _shell_quote,
@@ -337,6 +338,81 @@ class TestSetupStep:
         result = self._run(tmp_path, weird)
         assert result.returncode == 0
         assert result.stdout.split() == ["QUOTED_SETUP", "ENTRYPOINT"]
+
+
+class TestReplacePreviousTarball:
+    """A sandbox reused across runs keeps its work directory, but not the files
+    the automation no longer ships."""
+
+    @staticmethod
+    def _extract(tmp_path, files: dict[str, str | bytes]) -> Path:
+        """Extract a tarball over the work directory, as a run's command does."""
+        work_dir = tmp_path / "project"
+        tarball = tmp_path / "automation.tar.gz"
+        tarball.write_bytes(build_tarball(files))
+        state_dir = tmp_path / ".automation"
+        with (
+            patch("openhands.automation.execution.FINISH_PLUGIN_BASE_DIR", state_dir),
+            patch(
+                "openhands.automation.execution.TARBALL_MANIFEST_PATH",
+                state_dir / "tarball-files",
+            ),
+        ):
+            replace_step = _replace_previous_tarball(str(work_dir), str(tarball))
+        subprocess.run(
+            [
+                "bash",
+                "-c",
+                f"mkdir -p {work_dir} && {replace_step}"
+                f" && tar xzf {tarball} -C {work_dir}",
+            ],
+            check=True,
+        )
+        return work_dir
+
+    @pytest.mark.skipif(os.name == "nt", reason="runs the command with bash")
+    def test_next_run_drops_files_the_tarball_no_longer_ships(self, tmp_path):
+        # Arrange: the first run ships a repository list and leaves a clone.
+        work_dir = self._extract(
+            tmp_path, {"main.py": "print(1)\n", "repos_config.json": "[]"}
+        )
+        (work_dir / "repo").mkdir()
+        (work_dir / "repo" / "README.md").write_text("cloned by the first run")
+
+        # Act
+        self._extract(tmp_path, {"main.py": "print(2)\n"})
+
+        # Assert
+        assert not (work_dir / "repos_config.json").exists()
+        assert (work_dir / "main.py").read_text() == "print(2)\n"
+        assert (work_dir / "repo" / "README.md").exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("replace_previous_tarball", [True, False])
+    @patch("openhands.automation.execution._upload", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._start_bash", new_callable=AsyncMock)
+    async def test_only_a_reused_sandbox_clears_the_previous_tarball_before_extracting(
+        self, mock_start_bash, mock_upload, replace_previous_tarball
+    ):
+        # Arrange
+        mock_start_bash.return_value = "cmd-1"
+        replace_step = _replace_previous_tarball(DEFAULT_WORK_DIR, TARBALL_PATH)
+
+        # Act
+        await execute_in_context(
+            agent_url="https://agent.example.com",
+            session_key="key",
+            entrypoint="python3 main.py",
+            tarball_source=b"fake bytes",
+            work_dir=DEFAULT_WORK_DIR,
+            replace_previous_tarball=replace_previous_tarball,
+        )
+
+        # Assert
+        command = mock_start_bash.await_args.args[1]
+        assert (
+            f"{replace_step} && tar xzf {TARBALL_PATH}" in command
+        ) is replace_previous_tarball
 
 
 class TestSetupScriptPathWiring:

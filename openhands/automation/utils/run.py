@@ -348,6 +348,30 @@ async def update_sandbox_id(
         logger.exception("Failed to update sandbox_id for run %s", run_id)
 
 
+async def record_sandbox_id_if_running(
+    session_factory: async_sessionmaker[AsyncSession],
+    run_id: uuid.UUID,
+    sandbox_id: str,
+) -> bool:
+    """Store the sandbox ID on a run that is still RUNNING; False otherwise.
+
+    For a sandbox the run shares with later runs, written before the run's
+    command starts: a run cancelled or reaped by then must not start it, and
+    one cancelled afterwards has a recorded sandbox for the cancel to settle.
+    """
+    async with session_factory() as session:
+        result: CursorResult = await session.execute(  # type: ignore[assignment]
+            update(AutomationRun)
+            .where(
+                AutomationRun.id == run_id,
+                AutomationRun.status == AutomationRunStatus.RUNNING,
+            )
+            .values(sandbox_id=sandbox_id)
+        )
+        await session.commit()
+        return result.rowcount != 0
+
+
 async def update_bash_command_id(
     session_factory: async_sessionmaker[AsyncSession],
     run_id: uuid.UUID,

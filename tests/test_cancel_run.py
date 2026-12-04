@@ -1,5 +1,6 @@
 """Tests for the cancel run endpoint."""
 
+import asyncio
 import os
 import re
 import signal
@@ -9,7 +10,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from sqlalchemy import select, update
@@ -23,9 +24,10 @@ from openhands.automation.models import (
     Automation,
     AutomationRun,
     AutomationRunStatus,
+    AutomationSandboxPolicy,
     Base,
 )
-from openhands.automation.utils import utcnow
+from openhands.automation.utils import sandbox_reuse, utcnow
 
 
 TEST_USER_ID = uuid.UUID("12345678-1234-5678-1234-567812345678")
@@ -178,6 +180,73 @@ async def test_cancel_same_org_other_users_run(async_client, async_session):
     resp = await async_client.post(f"/api/automation/v1/runs/{run.id}/cancel")
     assert resp.status_code == 200
     assert resp.json()["status"] == "CANCELLED"
+
+
+# --- Sandbox reuse: the automation's sandbox outlives its runs ---
+
+
+async def _reuse_automation_with_run(session, run_sandbox_id, holds_shared_sandbox):
+    """A ``reuse`` automation that shares ``sb-shared``, with a RUNNING run."""
+    automation, run = await _create_automation_with_run(
+        session, status=AutomationRunStatus.RUNNING, sandbox_id=run_sandbox_id
+    )
+    automation.sandbox_policy = AutomationSandboxPolicy.REUSE
+    automation.reusable_sandbox_id = "sb-shared"
+    automation.reusable_sandbox_run_id = run.id if holds_shared_sandbox else None
+    await session.commit()
+    return automation, run
+
+
+async def test_cancel_run_discards_the_reusable_sandbox_it_holds(
+    async_client, async_session
+):
+    # Arrange
+    automation, run = await _reuse_automation_with_run(
+        async_session, "sb-shared", holds_shared_sandbox=True
+    )
+
+    # Act
+    with (
+        patch(
+            "openhands.automation.router.get_api_key_for_automation_run",
+            new_callable=AsyncMock,
+            return_value="run-as-key",
+        ),
+        patch.object(
+            sandbox_reuse, "get_sandbox_status", AsyncMock(return_value="RUNNING")
+        ),
+        patch.object(sandbox_reuse, "cleanup_sandbox", AsyncMock()) as delete_sandbox,
+    ):
+        resp = await async_client.post(f"/api/automation/v1/runs/{run.id}/cancel")
+
+    # Assert: the run's processes may still be alive, so the next run starts a
+    # new sandbox. Deleted as the identity that owns it, not as the caller.
+    assert resp.status_code == 200
+    assert delete_sandbox.await_args_list[0].args[1:3] == ("run-as-key", "sb-shared")
+    await async_session.refresh(automation)
+    assert automation.reusable_sandbox_id is None
+
+
+async def test_cancel_overlapping_run_deletes_only_its_own_sandbox(
+    async_client, async_session
+):
+    # Arrange
+    automation, run = await _reuse_automation_with_run(
+        async_session, "sb-temp", holds_shared_sandbox=False
+    )
+
+    # Act
+    with patch(
+        "openhands.automation.router.cleanup_sandbox", new_callable=AsyncMock
+    ) as delete_sandbox:
+        resp = await async_client.post(f"/api/automation/v1/runs/{run.id}/cancel")
+        await asyncio.sleep(0)
+
+    # Assert
+    assert resp.status_code == 200
+    assert delete_sandbox.await_args_list[0].kwargs["sandbox_id"] == "sb-temp"
+    await async_session.refresh(automation)
+    assert automation.reusable_sandbox_id == "sb-shared"
 
 
 # --- Local mode: cancel stops the run's entrypoint BashCommand (#514) ---

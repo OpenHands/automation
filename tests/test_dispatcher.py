@@ -11,7 +11,7 @@ import uuid
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import httpx
 import pytest
@@ -36,6 +36,7 @@ from openhands.automation.exceptions import (
     ConcurrencyLimitReachedError,
     DailySandboxLimitReachedError,
     LicenseLimitReachedError,
+    SandboxGoneError,
     SandboxProvisioningError,
 )
 from openhands.automation.models import (
@@ -44,17 +45,19 @@ from openhands.automation.models import (
     AutomationRun,
     AutomationRunAsKind,
     AutomationRunStatus,
+    AutomationSandboxPolicy,
     AutomationState,
     Factory,
 )
 from openhands.automation.subjects import conversation_id_for
-from openhands.automation.utils import utcnow
+from openhands.automation.utils import sandbox_reuse, utcnow
 from openhands.automation.utils.run import (
     DeferredRunRequeueError,
     count_running_runs,
     expire_aged_deferred_runs,
     mark_run_status,
     mark_run_terminal,
+    record_sandbox_id_if_running,
     requeue_deferred_run,
     update_run_current_phase,
     update_run_timeout_at,
@@ -642,6 +645,44 @@ class TestUpdateRunCurrentPhase:
             "Failed to update current_phase" in record.message
             for record in caplog.records
         )
+
+
+class TestRecordSandboxIdIfRunning:
+    """The write made before a run's command starts in a shared sandbox."""
+
+    @pytest.mark.parametrize(
+        ("status", "recorded"),
+        [(AutomationRunStatus.RUNNING, True), (AutomationRunStatus.CANCELLED, False)],
+    )
+    async def test_only_a_run_that_is_still_running_records_its_sandbox(
+        self, async_session_factory, status, recorded
+    ):
+        # Arrange
+        async with async_session_factory() as session:
+            automation = Automation(
+                user_id=TEST_USER_ID,
+                org_id=TEST_ORG_ID,
+                name="Test",
+                trigger={"type": "cron", "schedule": "* * * * *", "timezone": "UTC"},
+                tarball_path="s3://bucket/code.tar.gz",
+                entrypoint="uv run main.py",
+            )
+            session.add(automation)
+            await session.commit()
+            run = AutomationRun(automation_id=automation.id, status=status)
+            session.add(run)
+            await session.commit()
+
+        # Act
+        result = await record_sandbox_id_if_running(
+            async_session_factory, run.id, "sbx-shared"
+        )
+
+        # Assert: a cancelled run must not start in the sandbox.
+        assert result is recorded
+        async with async_session_factory() as session:
+            updated = await session.get(AutomationRun, run.id)
+            assert updated.sandbox_id == ("sbx-shared" if recorded else None)
 
 
 class TestMarkRunTerminalFirstRunOutcome:
@@ -3812,3 +3853,270 @@ class TestExecuteRunDerivedConversationId:
         )
 
         assert env_vars["AUTOMATION_AGENT_PROFILE_ID"] == str(selected)
+
+
+class TestExecuteRunSandboxReuse:
+    """Runs of a ``reuse`` automation share one sandbox; a run that overlaps
+    another gets a sandbox of its own."""
+
+    @pytest.fixture(autouse=True)
+    def _fast_retries(self, monkeypatch):
+        sandbox_cfg = get_config().sandbox
+        monkeypatch.setattr(sandbox_cfg, "sandbox_provision_retry_delay", 0)
+        monkeypatch.setattr(sandbox_cfg, "sandbox_provision_max_attempts", 2)
+
+    @staticmethod
+    async def _automation(async_session_factory, reusable_sandbox_id=None):
+        async with async_session_factory() as session:
+            automation = Automation(
+                user_id=TEST_USER_ID,
+                org_id=TEST_ORG_ID,
+                name="Nightly build",
+                trigger={"type": "cron", "schedule": "0 2 * * *", "timezone": "UTC"},
+                tarball_path="https://example.com/code.tar.gz",
+                entrypoint="uv run main.py",
+                enabled=True,
+                sandbox_policy=AutomationSandboxPolicy.REUSE,
+                reusable_sandbox_id=reusable_sandbox_id,
+            )
+            session.add(automation)
+            await session.commit()
+            return automation.id
+
+    @staticmethod
+    async def _running_run(async_session_factory, automation_id) -> AutomationRun:
+        async with async_session_factory() as session:
+            run = AutomationRun(
+                automation_id=automation_id,
+                status=AutomationRunStatus.RUNNING,
+                started_at=utcnow(),
+                timeout_at=utcnow() + timedelta(seconds=60),
+            )
+            session.add(run)
+            await session.commit()
+            return (
+                await session.execute(
+                    select(AutomationRun)
+                    .options(selectinload(AutomationRun.automation))
+                    .where(AutomationRun.id == run.id)
+                )
+            ).scalar_one()
+
+    @staticmethod
+    async def _set_status(async_session_factory, run_id, status) -> None:
+        async with async_session_factory() as session:
+            await session.execute(
+                update(AutomationRun)
+                .where(AutomationRun.id == run_id)
+                .values(status=status)
+            )
+            await session.commit()
+
+    @staticmethod
+    async def _reusable_sandbox(async_session_factory, automation_id) -> str | None:
+        async with async_session_factory() as session:
+            return await session.scalar(
+                select(Automation.reusable_sandbox_id).where(
+                    Automation.id == automation_id
+                )
+            )
+
+    @staticmethod
+    def _backend(side_effect) -> MagicMock:
+        backend = MagicMock()
+        backend.is_local_mode = False
+        backend.get_execution_context = AsyncMock(side_effect=side_effect)
+        backend.get_api_key = AsyncMock(return_value="run-as-key")
+        backend.release_context = AsyncMock()
+        backend.build_env_vars = MagicMock(return_value={})
+        backend.get_work_dir = MagicMock(return_value="/workspace/project")
+        return backend
+
+    @staticmethod
+    def _ctx(sandbox_id: str) -> MagicMock:
+        return MagicMock(
+            agent_url="http://agent.test",
+            sandbox_id=sandbox_id,
+            session_key="sk-1",
+            api_key=None,
+        )
+
+    @staticmethod
+    def _started() -> MagicMock:
+        return MagicMock(success=True, bash_command_id="cmd-1", error=None)
+
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_next_run_resumes_the_sandbox_the_first_run_started(
+        self, mock_execute, async_session_factory, mock_settings, mock_client
+    ):
+        # Arrange
+        automation_id = await self._automation(async_session_factory)
+        first = await self._running_run(async_session_factory, automation_id)
+        backend = self._backend([self._ctx("sbx-1"), self._ctx("sbx-1")])
+        mock_execute.return_value = self._started()
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(first, mock_settings, async_session_factory, mock_client)
+            await self._set_status(
+                async_session_factory, first.id, AutomationRunStatus.COMPLETED
+            )
+            second = await self._running_run(async_session_factory, automation_id)
+
+            # Act
+            await _execute_run(
+                second, mock_settings, async_session_factory, mock_client
+            )
+
+        # Assert: the second run also clears the first run's tarball files.
+        assert backend.get_execution_context.await_args_list == [
+            call(mock_client),
+            call(mock_client, sandbox_id="sbx-1"),
+        ]
+        assert mock_execute.await_args.kwargs["replace_previous_tarball"] is True
+
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_run_that_overlaps_another_takes_a_sandbox_of_its_own(
+        self, mock_execute, async_session_factory, mock_settings, mock_client
+    ):
+        # Arrange
+        automation_id = await self._automation(async_session_factory)
+        holder = await self._running_run(async_session_factory, automation_id)
+        backend = self._backend([self._ctx("sbx-shared"), self._ctx("sbx-temp")])
+        mock_execute.return_value = self._started()
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(
+                holder, mock_settings, async_session_factory, mock_client
+            )
+            overlapping = await self._running_run(async_session_factory, automation_id)
+
+            # Act
+            await _execute_run(
+                overlapping, mock_settings, async_session_factory, mock_client
+            )
+
+        # Assert
+        assert backend.get_execution_context.await_args_list[1] == call(mock_client)
+        assert "replace_previous_tarball" not in mock_execute.await_args.kwargs
+        assert (
+            await self._reusable_sandbox(async_session_factory, automation_id)
+            == "sbx-shared"
+        )
+
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_sandbox_that_no_longer_exists_is_replaced_by_a_new_one(
+        self, mock_execute, async_session_factory, mock_settings, mock_client
+    ):
+        # Arrange
+        automation_id = await self._automation(async_session_factory, "sbx-gone")
+        run = await self._running_run(async_session_factory, automation_id)
+        backend = self._backend([SandboxGoneError("gone"), self._ctx("sbx-new")])
+        mock_execute.return_value = self._started()
+
+        # Act
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        # Assert
+        assert backend.get_execution_context.await_args_list == [
+            call(mock_client, sandbox_id="sbx-gone"),
+            call(mock_client),
+        ]
+        assert (
+            await self._reusable_sandbox(async_session_factory, automation_id)
+            == "sbx-new"
+        )
+
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_sandbox_that_stays_down_is_replaced_after_the_last_attempt(
+        self, mock_execute, async_session_factory, mock_settings, mock_client
+    ):
+        # Arrange
+        automation_id = await self._automation(async_session_factory, "sbx-down")
+        run = await self._running_run(async_session_factory, automation_id)
+        down = SandboxProvisioningError(
+            "Sandbox failed to start: status=ERROR",
+            sandbox_id="sbx-down",
+            status="ERROR",
+        )
+        backend = self._backend([down, down, self._ctx("sbx-new")])
+        mock_execute.return_value = self._started()
+
+        # Act
+        with (
+            patch("openhands.automation.dispatcher.get_backend", return_value=backend),
+            patch(
+                "openhands.automation.dispatcher.delete_sandbox", new_callable=AsyncMock
+            ) as mock_delete,
+        ):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        # Assert: every attempt goes to the sandbox that holds the state.
+        assert backend.get_execution_context.await_args_list == [
+            call(mock_client, sandbox_id="sbx-down"),
+            call(mock_client, sandbox_id="sbx-down"),
+            call(mock_client),
+        ]
+        mock_delete.assert_awaited_once()
+        assert mock_delete.await_args_list[0].args[2:] == ("run-as-key", "sbx-down")
+        assert (
+            await self._reusable_sandbox(async_session_factory, automation_id)
+            == "sbx-new"
+        )
+
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_run_cancelled_while_the_sandbox_resumes_never_starts_in_it(
+        self, mock_execute, async_session_factory, mock_settings, mock_client
+    ):
+        # Arrange
+        automation_id = await self._automation(async_session_factory, "sbx-shared")
+        run = await self._running_run(async_session_factory, automation_id)
+
+        async def resume(_client, sandbox_id):
+            await self._set_status(
+                async_session_factory, run.id, AutomationRunStatus.CANCELLED
+            )
+            return self._ctx(sandbox_id)
+
+        backend = self._backend(resume)
+
+        # Act
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        # Assert: later runs still need the sandbox, so it is not deleted.
+        mock_execute.assert_not_called()
+        backend.release_context.assert_not_called()
+        assert (
+            await self._reusable_sandbox(async_session_factory, automation_id)
+            == "sbx-shared"
+        )
+
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_run_that_fails_to_start_discards_the_sandbox_it_holds(
+        self, mock_execute, async_session_factory, mock_settings, mock_client
+    ):
+        # Arrange
+        automation_id = await self._automation(async_session_factory, "sbx-shared")
+        run = await self._running_run(async_session_factory, automation_id)
+        backend = self._backend([self._ctx("sbx-shared")])
+        mock_execute.return_value = MagicMock(
+            success=False, bash_command_id=None, error="tar: unexpected end of file"
+        )
+
+        # Act
+        with (
+            patch("openhands.automation.dispatcher.get_backend", return_value=backend),
+            patch.object(
+                sandbox_reuse, "get_sandbox_status", AsyncMock(return_value="RUNNING")
+            ),
+            patch.object(
+                sandbox_reuse, "cleanup_sandbox", AsyncMock(return_value=True)
+            ) as mock_cleanup,
+        ):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        # Assert: the next run starts a new sandbox.
+        mock_cleanup.assert_awaited_once()
+        assert mock_cleanup.await_args_list[0].args[2] == "sbx-shared"
+        assert (
+            await self._reusable_sandbox(async_session_factory, automation_id) is None
+        )

@@ -141,6 +141,9 @@ async def get_capabilities(
         features.append("webhookDelivery")
     if config.kv.enabled:
         features.extend(["kvStore", "outcomes"])
+    if not config.service.is_local_mode:
+        # Runs of an automation can share one sandbox. Local mode has none.
+        features.append("sandboxReuse")
 
     return CapabilitiesResponse(
         ready=True,

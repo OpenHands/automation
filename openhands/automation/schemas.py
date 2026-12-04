@@ -23,6 +23,7 @@ from openhands.automation.acknowledgements import DEFAULT_ACKNOWLEDGEMENT
 from openhands.automation.constants import MODEL_PROFILE_PATTERN
 from openhands.automation.models import (
     AutomationRunAsKind,
+    AutomationSandboxPolicy,
     AutomationState,
     AutomationVisibility,
 )
@@ -596,6 +597,35 @@ def continue_conversation_keep_alive(
     return True
 
 
+SANDBOX_POLICY_DESCRIPTION = (
+    "'new' (the default) gives every run a new sandbox. 'reuse' lets runs of "
+    "this automation, and only of it, share one sandbox: a run resumes it, or "
+    "starts a new one when it is gone, and a run that starts while another "
+    "holds it gets a temporary sandbox. Not allowed with keep_alive true. "
+    "Cloud only."
+)
+
+REUSE_SANDBOX_KEEP_ALIVE_ERROR = (
+    "sandbox_policy cannot be 'reuse' when keep_alive is true (an event "
+    "trigger with destination 'continue_conversation' forces it): those "
+    "sandboxes are left to the runtime, not to the automation"
+)
+
+
+def require_reusable_sandbox_policy(
+    sandbox_policy: AutomationSandboxPolicy | None, keep_alive: bool | None
+) -> None:
+    """Refuse `reuse` for an automation that keeps its run sandboxes alive.
+
+    `keep_alive` leaves each run's sandbox to the runtime, and a continued
+    conversation (which forces it) keeps one per subject. Neither fits one
+    sandbox the automation owns, so every create and update path applies this
+    rule to the settled `keep_alive`, raising `ValueError`.
+    """
+    if sandbox_policy == AutomationSandboxPolicy.REUSE and keep_alive is True:
+        raise ValueError(REUSE_SANDBOX_KEEP_ALIVE_ERROR)
+
+
 class CreateAutomationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -666,6 +696,9 @@ class CreateAutomationRequest(BaseModel):
             "finishes. If false or null, explicitly clean it up after "
             "completion (or after post-run callbacks, when configured)."
         ),
+    )
+    sandbox_policy: AutomationSandboxPolicy = Field(
+        default=AutomationSandboxPolicy.NEW, description=SANDBOX_POLICY_DESCRIPTION
     )
     enabled: bool = Field(
         default=True,
@@ -764,6 +797,7 @@ class CreateAutomationRequest(BaseModel):
         self.keep_alive = continue_conversation_keep_alive(
             self.trigger, self.keep_alive
         )
+        require_reusable_sandbox_policy(self.sandbox_policy, self.keep_alive)
         return self
 
 
@@ -873,6 +907,13 @@ class UpdateAutomationRequest(BaseModel):
         description=build_automation_timeout_description(include_default=False),
     )
     keep_alive: bool | None = Field(default=None)
+    sandbox_policy: AutomationSandboxPolicy | None = Field(
+        default=None,
+        description=(
+            f"{SANDBOX_POLICY_DESCRIPTION} Changing 'reuse' to 'new' discards "
+            "the automation's sandbox."
+        ),
+    )
     enabled: bool | None = Field(
         default=None,
         deprecated=True,
@@ -895,7 +936,13 @@ class UpdateAutomationRequest(BaseModel):
     # state is NOT NULL too, but an explicit null there has always been a
     # no-op (the handler skips it), so it is left out on purpose.
     @field_validator(
-        "name", "trigger", "tarball_path", "entrypoint", "enabled", "visibility"
+        "name",
+        "trigger",
+        "tarball_path",
+        "entrypoint",
+        "enabled",
+        "visibility",
+        "sandbox_policy",
     )
     @classmethod
     def validate_not_null(cls, v: Any, info: ValidationInfo) -> Any:
@@ -1377,6 +1424,7 @@ class AutomationResponse(BaseModel):
     entrypoint: str
     timeout: int | None
     keep_alive: bool | None
+    sandbox_policy: AutomationSandboxPolicy = AutomationSandboxPolicy.NEW
     enabled: bool = Field(
         deprecated=True,
         description=(

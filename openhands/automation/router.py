@@ -50,6 +50,7 @@ from openhands.automation.models import (
     AutomationRun,
     AutomationRunAsKind,
     AutomationRunStatus,
+    AutomationSandboxPolicy,
     AutomationState as ModelAutomationState,
     AutomationVisibility,
 )
@@ -99,6 +100,7 @@ from openhands.automation.schemas import (
     RunPhaseRequest,
     UpdateAutomationRequest,
     continue_conversation_keep_alive,
+    require_reusable_sandbox_policy,
 )
 from openhands.automation.storage import FileStore, get_file_store
 from openhands.automation.tags import normalize_tag
@@ -112,6 +114,7 @@ from openhands.automation.utils import utcnow
 from openhands.automation.utils.api_key import (
     APIKeyError,
     get_api_key_for_automation_run,
+    get_api_key_for_run_as,
 )
 from openhands.automation.utils.callback_error import format_callback_error
 from openhands.automation.utils.change_events import AuditActor, set_audit_actor
@@ -143,6 +146,12 @@ from openhands.automation.utils.run_status_detail import (
     run_status_detail_from_callback_error,
 )
 from openhands.automation.utils.sandbox import cleanup_sandbox, pause_sandbox
+from openhands.automation.utils.sandbox_reuse import (
+    RunSandbox,
+    clear_reusable_sandbox,
+    is_reusable_sandbox,
+    release_reusable_sandbox,
+)
 from openhands.automation.utils.state import (
     automation_state_enabled,
     model_automation_state,
@@ -340,6 +349,7 @@ async def create_automation(
         entrypoint=body.entrypoint,
         timeout=default_automation_timeout(body.timeout),
         keep_alive=body.keep_alive,
+        sandbox_policy=body.sandbox_policy,
         enabled=automation_state_enabled(state),
         state=state,
         telemetry_distinct_id=get_request_telemetry_context(
@@ -416,6 +426,7 @@ async def create_automation_from_plugin_spec(
     # rather than on the request model.
     try:
         keep_alive = continue_conversation_keep_alive(trigger, body.keep_alive)
+        require_reusable_sandbox_policy(body.sandbox_policy, keep_alive)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -444,6 +455,7 @@ async def create_automation_from_plugin_spec(
         entrypoint=runtime_fields["entrypoint"],
         timeout=default_automation_timeout(body.timeout),
         keep_alive=keep_alive,
+        sandbox_policy=body.sandbox_policy,
         enabled=automation_state_enabled(state),
         state=state,
         telemetry_distinct_id=get_request_telemetry_context(
@@ -1141,6 +1153,13 @@ async def update_automation(
     keep_alive = update_data.get("keep_alive", auto.keep_alive)
     try:
         settled_keep_alive = continue_conversation_keep_alive(trigger, keep_alive)
+        # Checked only when the update touches the pair, so an automation that
+        # Git sync left in conflict can still be edited.
+        if update_data.keys() & {"sandbox_policy", "keep_alive", "trigger"}:
+            require_reusable_sandbox_policy(
+                update_data.get("sandbox_policy", auto.sandbox_policy),
+                settled_keep_alive,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if settled_keep_alive is not keep_alive:
@@ -1206,6 +1225,13 @@ async def update_automation(
         await lock_factory_for_assignment(
             session, user.org_id, update_data["factory_id"]
         )
+
+    if (
+        update_data.get("sandbox_policy") == AutomationSandboxPolicy.NEW
+        and auto.sandbox_policy == AutomationSandboxPolicy.REUSE
+    ):
+        # Nothing carries into the runs that now each get a new sandbox.
+        await _discard_reusable_sandbox(session, auto)
 
     original_prompt = auto.prompt
     for field, value in update_data.items():
@@ -1329,6 +1355,7 @@ async def delete_automation(
         completed_at=deleted_at,
         include_manual=True,
     )
+    await _discard_reusable_sandbox(session, auto)
     await session.flush()
     await mark_git_sync_dirty(session, auto)
     await capture_automation_event(
@@ -1337,6 +1364,63 @@ async def delete_automation(
         user=user,
         automation=auto,
     )
+
+
+async def _discard_reusable_sandbox(session: AsyncSession, auto: Automation) -> None:
+    """Forget the automation's reusable sandbox, and delete it unless in use.
+
+    A run still using it finds it is no longer the reusable sandbox and
+    deletes it when the run ends. Deleted with the key of the identity the
+    automation runs as: the API shows a sandbox only to its owner.
+    """
+    sandbox_id = await clear_reusable_sandbox(session, auto.id)
+    if sandbox_id is not None:
+        # Off the request: the key is minted over HTTP, and the automation row
+        # stays locked until this request commits.
+        _spawn_teardown(
+            _delete_discarded_sandbox(auto.id, auto.user_id, auto.org_id, sandbox_id)
+        )
+
+
+async def _delete_discarded_sandbox(
+    automation_id: uuid.UUID, user_id: uuid.UUID, org_id: uuid.UUID, sandbox_id: str
+) -> None:
+    """Delete a sandbox as the identity that owned it when it was discarded."""
+    try:
+        api_key = await get_api_key_for_run_as(
+            user_id, org_id, f"automation {automation_id}"
+        )
+    except APIKeyError:
+        logger.warning(
+            "Could not mint API key to delete sandbox %s of automation %s; "
+            "leaving it to the runtime",
+            sandbox_id,
+            automation_id,
+        )
+        return
+    from openhands.automation.config import get_settings
+
+    await cleanup_sandbox(
+        api_url=get_settings().openhands_api_base_url,
+        api_key=api_key,
+        sandbox_id=sandbox_id,
+    )
+
+
+@router.post("/{automation_id}/reset-sandbox", status_code=status.HTTP_204_NO_CONTENT)
+async def reset_automation_sandbox(
+    automation_id: uuid.UUID,
+    user: AuthenticatedUser = Depends(_require_view_automations),
+    session: AsyncSession = Depends(get_session, scope="function"),
+) -> None:
+    """Discard the automation's reusable sandbox, so its next run starts clean.
+
+    Does nothing for an automation that has none. A run that is using the
+    sandbox finishes in it and deletes it when it ends.
+    """
+    auto = await _get_org_automation(session, automation_id, user)
+    await _assert_can_manage(auto, user)
+    await _discard_reusable_sandbox(session, auto)
 
 
 async def _pin_plugins_for_run_as_change(
@@ -1526,6 +1610,9 @@ async def change_run_as(
     await assign_upload_to_run_as(
         session, auto.tarball_path, user.org_id, new_run_as, automation_id=auto.id
     )
+
+    # The sandbox belongs to the old identity; the new one cannot even see it.
+    await _discard_reusable_sandbox(session, auto)
 
     now = utcnow()
     disabled_detail = {"reason": "run_as_changed", "source": "run_as_change"}
@@ -1850,8 +1937,6 @@ async def complete_run(
     settings = get_settings()
     cleanup_delay = settings.sandbox_cleanup_delay_seconds
     flush_grace = settings.sandbox_event_flush_grace_seconds
-    tear_down = bool(run.sandbox_id) and automation.keep_alive is not True
-    defer_cleanup = tear_down and (cleanup_delay > 0 or flush_grace > 0)
     new_status = (
         AutomationRunStatus.COMPLETED
         if body.status == "COMPLETED"
@@ -1861,10 +1946,6 @@ async def complete_run(
         "status": new_status,
         "completed_at": now,
     }
-    if defer_cleanup:
-        values["sandbox_cleanup_due_at"] = now + timedelta(
-            seconds=max(cleanup_delay, flush_grace)
-        )
     if body.conversation_id:
         values["conversation_id"] = body.conversation_id
     if body.cost is not None:
@@ -1894,6 +1975,22 @@ async def complete_run(
                 **(run.run_metadata or {}),
                 "finish_tool_response": finish_tool_response,
             }
+
+    # A reuse automation's sandbox stays for its next run. Read last, as the
+    # read locks the automation row until this request commits.
+    tear_down = (
+        bool(run.sandbox_id)
+        and automation.keep_alive is not True
+        and not (
+            automation.sandbox_policy == AutomationSandboxPolicy.REUSE
+            and await is_reusable_sandbox(session, automation.id, run.sandbox_id)
+        )
+    )
+    defer_cleanup = tear_down and (cleanup_delay > 0 or flush_grace > 0)
+    if defer_cleanup:
+        values["sandbox_cleanup_due_at"] = now + timedelta(
+            seconds=max(cleanup_delay, flush_grace)
+        )
 
     stmt = (
         update(AutomationRun)
@@ -2189,6 +2286,21 @@ async def cancel_run(
         if run.subject_key and run.subject_released_at is None:
             run.subject_released_at = utcnow()
             await session.commit()
+
+        # A reuse automation's sandbox outlives its runs: it is settled as the
+        # identity the automation runs as, and only an ordinary sandbox (an
+        # overlapping run's, or one a reset set aside) is deleted below.
+        if (
+            automation.sandbox_policy == AutomationSandboxPolicy.REUSE
+            and await release_reusable_sandbox(
+                session,
+                run,
+                run.sandbox_id,
+                lambda: get_api_key_for_automation_run(run),
+            )
+            is not RunSandbox.ORDINARY
+        ):
+            return AutomationRunResponse.model_validate(run)
 
         from openhands.automation.config import get_settings
 
