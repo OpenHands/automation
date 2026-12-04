@@ -228,7 +228,7 @@ class TestReleaseReusableSandbox:
         assert outcome is RunSandbox.DISCARDED
         assert await _reusable_sandbox(session_factory, automation) is None
         cleanup.assert_awaited_once()
-        assert cleanup.await_args.args[1:3] == ("run-as-key", "sb-1")
+        assert cleanup.await_args_list[0].args[1:3] == ("run-as-key", "sb-1")
 
     async def test_holder_keeps_a_sandbox_the_platform_has_paused(
         self, session_factory
