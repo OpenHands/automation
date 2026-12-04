@@ -32,13 +32,14 @@ from pydantic import (
     model_validator,
 )
 
-from openhands.automation.models import AutomationVisibility
+from openhands.automation.models import AutomationSandboxPolicy, AutomationVisibility
 from openhands.automation.observability_associations import (
     validate_observability_associations as validate_observability_association_exprs,
 )
 from openhands.automation.schemas import (
     FACTORY_ID_DESCRIPTION,
     RUN_AS_USER_ID_DESCRIPTION,
+    SANDBOX_POLICY_DESCRIPTION,
     VISIBILITY_DESCRIPTION,
     CronTrigger,
     PublicAutomationState,
@@ -443,6 +444,9 @@ class CreatePluginSpecAutomationRequest(BaseModel):
     observability_associations: dict[str, str] | None = None
     timeout: int | None = None
     keep_alive: bool | None = None
+    sandbox_policy: AutomationSandboxPolicy = Field(
+        default=AutomationSandboxPolicy.NEW, description=SANDBOX_POLICY_DESCRIPTION
+    )
     template: TemplateProvenance | None = None
     enabled: bool = True
     state: PublicAutomationState | None = None

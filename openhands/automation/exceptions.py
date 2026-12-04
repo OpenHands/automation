@@ -100,6 +100,14 @@ class SandboxProvisioningError(Exception):
         return f"sandbox_{self.status.lower()}"
 
 
+class SandboxGoneError(Exception):
+    """The sandbox a run meant to resume no longer exists.
+
+    Unlike ``SandboxProvisioningError`` there is nothing to retry: the caller
+    starts a new sandbox in its place.
+    """
+
+
 class AgentProfileSandboxError(Exception):
     """The API refused the profile or does not support starting its sandbox."""
 

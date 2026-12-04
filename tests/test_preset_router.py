@@ -30,7 +30,10 @@ from openhands.automation.preset_router import (
     _replace_files_in_tarball,
     _resolve_experiment_variant_models,
 )
-from openhands.automation.schemas import CONTINUE_CONVERSATION_KEEP_ALIVE_ERROR
+from openhands.automation.schemas import (
+    CONTINUE_CONVERSATION_KEEP_ALIVE_ERROR,
+    REUSE_SANDBOX_KEEP_ALIVE_ERROR,
+)
 from openhands.sdk.mcp.config import coerce_mcp_config, dump_mcp_config
 from openhands.sdk.plugin import PluginSource
 from openhands.workspace import RepoSource
@@ -748,6 +751,52 @@ class TestPresetEntrypoint:
                 "[setup] ERROR: OpenHands SDK is not importable from .venv"
                 in result.stderr
             )
+
+    @pytest.mark.skipif(os.name == "nt", reason="runs setup.sh with bash")
+    @pytest.mark.parametrize("preset_name", ["prompt", "plugin", "plugin_spec"])
+    def test_setup_succeeds_over_the_venv_a_previous_run_left(
+        self, tmp_path, preset_name
+    ):
+        """A sandbox reused across runs still holds the last run's venv."""
+        # Arrange: like uv, the stand-in refuses to create a venv over one.
+        self._fake_run_venv(tmp_path, None)
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        for name, script in {
+            "uv": (
+                "#!/bin/sh\n"
+                'if [ "$1" = "venv" ]; then\n'
+                '    case " $* " in\n'
+                '        *" --allow-existing "*) ;;\n'
+                '        *) echo "error: .venv already exists" >&2; exit 2 ;;\n'
+                "    esac\n"
+                "fi\n"
+            ),
+            "curl": '#!/bin/sh\ncat <<\'JSON\'\n{"version":"1.0"}\nJSON\n',
+        }.items():
+            command = bin_dir / name
+            command.write_text(script)
+            command.chmod(0o755)
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "AUTOMATION_API_URL": "https://automation.invalid",
+        }
+
+        # Act
+        result = subprocess.run(
+            ["bash", str(PRESETS_DIR / preset_name / "setup.sh")],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+        # Assert
+        assert result.returncode == 0, result.stderr
+        assert "[setup] Done" in result.stdout
 
     @pytest.mark.parametrize(
         "missing_distribution",
@@ -3945,6 +3994,43 @@ class TestPresetContinueConversationKeepAlive:
         )
         assert automation is not None
         assert automation.keep_alive is keep_alive
+
+
+@pytest.mark.parametrize("endpoint", sorted(PRESET_BODIES))
+class TestPresetSandboxPolicy:
+    """Presets take the sandbox policy and apply the rule `POST /v1` does."""
+
+    async def test_reuse_is_stored(self, async_client, preset_file_store, endpoint):
+        # Act
+        response = await async_client.post(
+            f"/api/automation{endpoint}",
+            json={
+                **PRESET_BODIES[endpoint],
+                "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+                "sandbox_policy": "reuse",
+            },
+        )
+
+        # Assert
+        assert response.status_code == 201, response.text
+        assert response.json()["sandbox_policy"] == "reuse"
+
+    async def test_reuse_for_a_continued_conversation_answers_422(
+        self, async_client, preset_file_store, endpoint
+    ):
+        # Act
+        response = await async_client.post(
+            f"/api/automation{endpoint}",
+            json={
+                **PRESET_BODIES[endpoint],
+                "trigger": CONTINUING_TRIGGER,
+                "sandbox_policy": "reuse",
+            },
+        )
+
+        # Assert
+        assert response.status_code == 422
+        assert REUSE_SANDBOX_KEEP_ALIVE_ERROR in response.json()["detail"][0]["msg"]
 
 
 @pytest.fixture

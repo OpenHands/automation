@@ -15,7 +15,7 @@ from pydantic import (
 )
 
 from openhands.automation.constants import MODEL_PROFILE_PATTERN
-from openhands.automation.models import AutomationVisibility
+from openhands.automation.models import AutomationSandboxPolicy, AutomationVisibility
 from openhands.automation.preset_router import (
     MAX_VARIANTS,
     CreatePluginAutomationRequest,
@@ -124,6 +124,7 @@ class _BaseDraftBody(BaseModel):
     trigger: DraftTrigger | None = None
     timeout: int | None = None
     keep_alive: bool | None = None
+    sandbox_policy: AutomationSandboxPolicy | None = None
     enabled: bool | None = None
     state: AutomationState | None = None
     template: TemplateProvenance | None = None
