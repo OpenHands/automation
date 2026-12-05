@@ -914,6 +914,8 @@ async def prune_integration_events(
                     select(IntegrationEvent.id)
                     .where(IntegrationEvent.received_at < cutoff)
                     .limit(PRUNE_BATCH_SIZE)
+                    # Overlapping prunes that wait on each other's rows deadlock.
+                    .with_for_update(skip_locked=True)
                 )
             )
         )
