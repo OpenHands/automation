@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from openhands.automation.config import ServiceSettings, get_config
+from openhands.automation.utils.change_events import bind_request, register_audit_hook
 
 
 logger = logging.getLogger("automation.db")
@@ -148,6 +149,7 @@ async def create_engine(settings: ServiceSettings | None = None) -> EngineResult
         # PostgreSQL URL provided directly
         engine = create_async_engine(
             settings.db_url,
+            hide_parameters=True,
             pool_size=settings.db_pool_size,
             max_overflow=settings.db_max_overflow,
             pool_recycle=settings.db_pool_recycle,
@@ -170,6 +172,7 @@ async def create_engine(settings: ServiceSettings | None = None) -> EngineResult
     )
     engine = create_async_engine(
         url,
+        hide_parameters=True,
         connect_args=_build_asyncpg_connect_args(settings.db_ssl_mode),
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
@@ -197,6 +200,7 @@ def _create_sqlite_engine(db_url: str) -> EngineResult:
 
     engine = create_async_engine(
         db_url,
+        hide_parameters=True,
         # SQLite-specific settings
         connect_args={
             "check_same_thread": False,
@@ -246,6 +250,7 @@ async def _create_gcp_engine(settings: ServiceSettings) -> EngineResult:
 
     engine = create_async_engine(
         "postgresql+asyncpg://",
+        hide_parameters=True,
         async_creator=getconn,
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
@@ -261,6 +266,9 @@ def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSessi
     """Create a session factory for the given engine."""
     return async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
+
+# Every ORM session records changes to automations (utils/change_events.py).
+register_audit_hook()
 
 # Module-level flag set after engine creation to indicate SQLite usage.
 # Used by scheduler/dispatcher to skip PostgreSQL-specific features like
@@ -285,11 +293,22 @@ def using_sqlite() -> bool:
 
 
 async def get_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
-    """FastAPI dependency that yields a database session from app.state."""
+    """FastAPI dependency that yields a database session from app.state.
+
+    Declare it as ``Depends(get_session, scope="function")``. Function scope
+    commits when the handler returns, before the response is sent and before
+    its background tasks run. With the default request scope the commit lands
+    after the client already has the response: on SQLite in WAL mode a
+    dependent request sent at once reads the pre-commit snapshot (an upload
+    that is then "not found"), and a deferred side effect such as a tarball
+    delete would run before the commit that justifies it.
+    """
     session_factory: async_sessionmaker[AsyncSession] = (
         request.app.state.session_factory
     )
     async with session_factory() as session:
+        # The audit hook takes its actor from the request's authenticated user.
+        bind_request(session, request)
         try:
             yield session
             await session.commit()

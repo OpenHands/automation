@@ -58,7 +58,7 @@ def _get_auth_cache() -> TTLCache[str, "AuthenticatedUser"]:
     global _auth_cache
     if _auth_cache is None:
         http_config = get_config().http
-        _auth_cache = TTLCache(
+        _auth_cache = TTLCache[str, AuthenticatedUser](
             maxsize=http_config.auth_cache_size,
             ttl=http_config.auth_cache_ttl,
         )
@@ -318,8 +318,12 @@ def require_permission(permission: str):
     """
 
     async def _check(
+        request: Request,
         user: "AuthenticatedUser" = Depends(authenticate_request),
     ) -> "AuthenticatedUser":
+        # The audit hook reads the actor from here. authenticate_request stores
+        # it too, but a caller may override that dependency.
+        _store_authenticated_user(request, user)
         if permission not in user.permissions:
             logger.warning(
                 "Permission denied: user %s missing permission %s",

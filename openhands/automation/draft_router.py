@@ -7,6 +7,7 @@ run.
 
 import logging
 import uuid
+from datetime import datetime
 from typing import Any, cast
 
 from fastapi import (
@@ -19,16 +20,21 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, and_, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openhands.automation.auth import AuthenticatedUser, require_permission
+from openhands.automation.auth import (
+    AuthenticatedUser,
+    get_http_client,
+    require_permission,
+)
 from openhands.automation.capabilities_router import (
     _cron_errors,
     _event_type_errors,
     _schema_errors,
+    factory_id_errors,
 )
-from openhands.automation.db import get_session
+from openhands.automation.db import get_session, using_sqlite
 from openhands.automation.draft_schemas import (
     FINAL_DRAFT_MODELS,
     DraftModel,
@@ -39,6 +45,7 @@ from openhands.automation.models import (
     Automation,
     AutomationDraft,
     AutomationState,
+    AutomationVisibility,
     TarballUpload,
     UploadStatus,
 )
@@ -77,13 +84,22 @@ from openhands.automation.telemetry import (
     get_request_telemetry_context,
 )
 from openhands.automation.utils import utcnow
+from openhands.automation.utils.event_sources import get_event_source_delivery
 from openhands.automation.utils.model_profiles import (
+    ensure_agent_profile_exists,
     resolve_model_profile_for_user,
+    validate_agent_profile_combination,
     validate_model_profile_for_user,
 )
 from openhands.automation.utils.run import (
     create_pending_run,
     skip_pending_runs_for_disabled_automation,
+)
+from openhands.automation.utils.run_as import (
+    ResolvedRunAs,
+    assign_upload_to_run_as,
+    require_automation_creator,
+    resolve_run_as,
 )
 from openhands.automation.utils.tarball_validation import (
     build_internal_url,
@@ -91,7 +107,8 @@ from openhands.automation.utils.tarball_validation import (
     validate_tarball_path,
 )
 from openhands.automation.utils.timeout import default_automation_timeout
-from openhands.automation.utils.webhook import get_webhook_config
+from openhands.automation.utils.visibility import visible_to
+from openhands.automation.webhook_policy import trigger_webhook_validation_errors
 
 
 logger = logging.getLogger(__name__)
@@ -105,12 +122,12 @@ _require_view_automations = require_permission("view_automations")
 
 
 async def _assert_org_automation_exists(
-    session: AsyncSession, automation_id: uuid.UUID, org_id: uuid.UUID
+    session: AsyncSession, automation_id: uuid.UUID, user: AuthenticatedUser
 ) -> None:
     result = await session.execute(
         select(Automation.id).where(
             Automation.id == automation_id,
-            Automation.org_id == org_id,
+            visible_to(user),
             Automation.deleted_at.is_(None),
         )
     )
@@ -118,13 +135,41 @@ async def _assert_org_automation_exists(
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Automation not found")
 
 
+def _draft_visible_to(user: AuthenticatedUser) -> ColumnElement[bool]:
+    """Filter for the drafts of the user's org that the user may see.
+
+    The draft of a private automation is hidden like the automation itself
+    (``visible_to``): from everyone but its creator and holders of
+    ``manage_automations``.
+
+    JSON extraction mirrors ``find_existing_template_automation``. A draft
+    that does not set ``visibility`` yields NULL on both databases and is not
+    private.
+    """
+    in_org = AutomationDraft.org_id == user.org_id
+    if "manage_automations" in user.permissions:
+        return in_org
+    if using_sqlite():
+        visibility = func.json_extract(AutomationDraft.draft_body, "$.visibility")
+    else:
+        visibility = AutomationDraft.draft_body.op("->>")("visibility")
+    return and_(
+        in_org,
+        or_(
+            AutomationDraft.user_id == user.user_id,
+            visibility.is_(None),
+            visibility != literal(AutomationVisibility.PRIVATE.value),
+        ),
+    )
+
+
 async def _get_org_draft(
-    session: AsyncSession, draft_id: uuid.UUID, org_id: uuid.UUID
+    session: AsyncSession, draft_id: uuid.UUID, user: AuthenticatedUser
 ) -> AutomationDraft:
     result = await session.execute(
         select(AutomationDraft).where(
             AutomationDraft.id == draft_id,
-            AutomationDraft.org_id == org_id,
+            _draft_visible_to(user),
             AutomationDraft.deleted_at.is_(None),
         )
     )
@@ -145,9 +190,32 @@ def _assert_draft_creator(draft: AutomationDraft, user: AuthenticatedUser) -> No
     )
 
 
+def _draft_run_as_user_id(draft: AutomationDraft) -> uuid.UUID:
+    """The user the draft's automation runs as: its service account, if any."""
+    run_as = draft.draft_body.get("run_as_user_id")
+    return uuid.UUID(run_as) if run_as else draft.user_id
+
+
+def _draft_visibility(draft: AutomationDraft) -> AutomationVisibility:
+    """The visibility the draft's automation is stored with: private only when
+    the draft asks for it and runs as a person."""
+    body = draft.draft_body
+    if body.get("visibility") == AutomationVisibility.PRIVATE and not body.get(
+        "run_as_user_id"
+    ):
+        return AutomationVisibility.PRIVATE
+    return AutomationVisibility.ORGANIZATION
+
+
 async def _get_live_materialized_draft_automation(
-    session: AsyncSession, draft: AutomationDraft
+    session: AsyncSession, draft: AutomationDraft, run_as_user_id: uuid.UUID
 ) -> Automation | None:
+    """The draft's materialized automation, if it is still the draft's own.
+
+    ``run_as_user_id`` is the identity the automation is materialized under
+    (the caller, or the draft's service account): an automation that runs as
+    someone else is not reused.
+    """
     if draft.materialized_automation_id is None:
         return None
     automation = await session.get(Automation, draft.materialized_automation_id)
@@ -155,11 +223,40 @@ async def _get_live_materialized_draft_automation(
         automation is None
         or automation.org_id != draft.org_id
         or automation.deleted_at is not None
-        or automation.user_id != draft.user_id
+        or automation.user_id != run_as_user_id
         or automation.state != AutomationState.DRAFT
     ):
         return None
     return automation
+
+
+async def _delete_materialized_draft_automation(
+    session: AsyncSession,
+    draft: AutomationDraft,
+    run_as_user_id: uuid.UUID,
+    *,
+    deleted_at: datetime,
+    reason: str,
+) -> None:
+    """Soft-delete the draft's materialized automation and skip its runs.
+
+    Used when the draft is deleted, or when its run-as identity changes.
+    """
+    automation = await _get_live_materialized_draft_automation(
+        session, draft, run_as_user_id
+    )
+    if automation is None:
+        return
+    automation.enabled = False
+    automation.deleted_at = deleted_at
+    await skip_pending_runs_for_disabled_automation(
+        session,
+        automation.id,
+        reason=reason,
+        completed_at=deleted_at,
+        include_manual=True,
+    )
+    await mark_git_sync_dirty(session, automation)
 
 
 def _draft_name(name: str | None, draft_body: dict[str, Any]) -> str | None:
@@ -191,16 +288,53 @@ def _normalize_draft_body_or_422(
 async def _validate_draft_body(
     endpoint: DraftEndpoint,
     draft_body: dict[str, Any],
+    request: Request,
     user: AuthenticatedUser,
     session: AsyncSession,
-) -> tuple[DraftModel | None, list[DraftValidationError]]:
+) -> tuple[DraftModel | None, ResolvedRunAs | None, list[DraftValidationError]]:
+    """Validate a draft body; returns the parsed body, its resolved run-as
+    identity (None when it does not resolve) and the validation errors."""
     try:
         normalized_draft = normalize_draft_body(endpoint, draft_body)
         draft = FINAL_DRAFT_MODELS[endpoint].model_validate(normalized_draft)
     except ValidationError as e:
-        return None, _schema_errors(e)
+        return None, None, _schema_errors(e)
 
     errors: list[DraftValidationError] = []
+    run_as: ResolvedRunAs | None = None
+    try:
+        run_as = await resolve_run_as(
+            draft.run_as_user_id, user, get_http_client(request)
+        )
+    except HTTPException as e:
+        errors.append(
+            DraftValidationError(
+                field="run_as_user_id",
+                code=f"run_as_user_id_{e.status_code}",
+                message=str(e.detail),
+            )
+        )
+
+    try:
+        validate_agent_profile_combination(draft.agent_profile_id, draft.model)
+        await ensure_agent_profile_exists(
+            draft.agent_profile_id,
+            request,
+            user,
+            runs_as_user_id=draft.run_as_user_id,
+        )
+    except HTTPException as e:
+        if e.status_code == 422:
+            errors.append(
+                DraftValidationError(
+                    field="agent_profile_id",
+                    code="invalid_agent_profile",
+                    message=str(e.detail),
+                )
+            )
+        else:
+            logger.warning("Draft validation could not check the agent profile: %s", e)
+
     try:
         validate_model_profile_for_user(draft.model, user)
     except HTTPException as e:
@@ -211,6 +345,8 @@ async def _validate_draft_body(
                 message=str(e.detail),
             )
         )
+
+    errors.extend(await factory_id_errors(draft.factory_id, user, session))
 
     if isinstance(draft, CreatePluginAutomationRequest):
         try:
@@ -248,35 +384,45 @@ async def _validate_draft_body(
     if isinstance(trigger, CronTrigger):
         errors.extend(_cron_errors(trigger))
     elif isinstance(trigger, EventTrigger):
-        webhook = await get_webhook_config(trigger.source, user.org_id, session)
-        if webhook is None:
+        errors.extend(
+            await trigger_webhook_validation_errors(
+                user.org_id, trigger.model_dump(), session
+            )
+        )
+        delivery = await get_event_source_delivery(trigger.source, user.org_id, session)
+        if delivery is None:
             errors.append(
                 DraftValidationError(
                     field="trigger.source",
                     code="event_source_not_configured",
                     message=(
-                        f"No webhook is configured to deliver '{trigger.source}' "
-                        "events to this deployment."
+                        f"No event delivery is configured for '{trigger.source}' "
+                        "events in this deployment."
                     ),
                 )
             )
         else:
             errors.extend(_event_type_errors(trigger))
 
-    return draft, errors
+    return draft, run_as, errors
 
 
 async def _refresh_validation(
     draft: AutomationDraft,
+    request: Request,
     user: AuthenticatedUser,
     session: AsyncSession,
-) -> DraftModel | None:
-    parsed, errors = await _validate_draft_body(
-        cast(DraftEndpoint, draft.endpoint), draft.draft_body, user, session
+) -> tuple[DraftModel, ResolvedRunAs] | None:
+    """Store the draft's validation result; returns the parsed body and its
+    run-as identity when the draft is dispatchable."""
+    parsed, run_as, errors = await _validate_draft_body(
+        cast(DraftEndpoint, draft.endpoint), draft.draft_body, request, user, session
     )
     draft.validation_errors = _errors_to_json(errors) if errors else None
     draft.dispatchable = not errors
-    return parsed if not errors else None
+    if errors or parsed is None or run_as is None:
+        return None
+    return parsed, run_as
 
 
 async def _write_generated_tarball(
@@ -284,16 +430,17 @@ async def _write_generated_tarball(
     session: AsyncSession,
     file_store: FileStore,
     user: AuthenticatedUser,
+    run_as: ResolvedRunAs,
     name: str,
     prefix: str,
     description: str,
     tarball_content: bytes,
 ) -> str:
     upload_id = uuid.uuid4()
-    storage_path = build_upload_storage_path(user.org_id, user.user_id, upload_id)
+    storage_path = build_upload_storage_path(user.org_id, run_as.user_id, upload_id)
     upload = TarballUpload(
         id=upload_id,
-        user_id=user.user_id,
+        user_id=run_as.user_id,
         org_id=user.org_id,
         name=f"{prefix}-{_safe_truncate(name, 50)}",
         description=_safe_truncate(description, 200),
@@ -323,25 +470,39 @@ async def _write_generated_tarball(
     return build_internal_url(upload_id)
 
 
+def _profile_and_model(body: DraftModel, user: AuthenticatedUser) -> dict[str, Any]:
+    if body.agent_profile_id:
+        return {"agent_profile_id": body.agent_profile_id, "model": None}
+    return {
+        "agent_profile_id": None,
+        "model": resolve_model_profile_for_user(body.model, user),
+    }
+
+
 async def _materialize_raw_draft(
     body: CreateAutomationRequest,
     user: AuthenticatedUser,
+    run_as: ResolvedRunAs,
     session: AsyncSession,
 ) -> dict[str, Any]:
+    # Validated against the caller; the upload then moves to the run-as identity.
     await validate_tarball_path(
         tarball_path=body.tarball_path,
         user_id=user.user_id,
         org_id=user.org_id,
         session=session,
     )
+    await assign_upload_to_run_as(session, body.tarball_path, user.org_id, run_as)
     preset_metadata = None
     if body.template is not None:
         preset_metadata = {"template": body.template.model_dump(exclude_none=True)}
     return {
         "name": body.name,
+        "tags": body.tags,
+        "description": body.description,
         "prompt": None,
         "preset_metadata": preset_metadata,
-        "model": resolve_model_profile_for_user(body.model, user),
+        **_profile_and_model(body, user),
         "trigger": body.trigger.model_dump(),
         "observability_associations": body.observability_associations,
         "tarball_path": body.tarball_path,
@@ -355,6 +516,7 @@ async def _materialize_raw_draft(
 async def _materialize_prompt_draft(
     body: CreatePromptAutomationRequest,
     user: AuthenticatedUser,
+    run_as: ResolvedRunAs,
     session: AsyncSession,
     file_store: FileStore,
 ) -> dict[str, Any]:
@@ -363,6 +525,7 @@ async def _materialize_prompt_draft(
         session=session,
         file_store=file_store,
         user=user,
+        run_as=run_as,
         name=body.name,
         prefix="draft-prompt-automation",
         description=(
@@ -377,9 +540,10 @@ async def _materialize_prompt_draft(
         preset_metadata["template"] = body.template.model_dump(exclude_none=True)
     return {
         "name": body.name,
+        "description": body.description,
         "prompt": body.prompt,
         "preset_metadata": preset_metadata,
-        "model": resolve_model_profile_for_user(body.model, user),
+        **_profile_and_model(body, user),
         "trigger": body.trigger.model_dump(),
         "observability_associations": body.observability_associations,
         "tarball_path": tarball_path,
@@ -393,12 +557,13 @@ async def _materialize_prompt_draft(
 async def _materialize_plugin_draft(
     body: CreatePluginAutomationRequest,
     user: AuthenticatedUser,
+    run_as: ResolvedRunAs,
     session: AsyncSession,
     file_store: FileStore,
 ) -> dict[str, Any]:
-    model = resolve_model_profile_for_user(body.model, user)
+    profile_and_model = _profile_and_model(body, user)
     variants = _resolve_experiment_variant_models(
-        body.variants, user, default_model=model
+        body.variants, user, default_model=profile_and_model["model"]
     )
     tarball_content = _generate_plugin_tarball(
         body.plugins,
@@ -411,6 +576,7 @@ async def _materialize_plugin_draft(
         session=session,
         file_store=file_store,
         user=user,
+        run_as=run_as,
         name=body.name,
         prefix="draft-plugin-automation",
         description=f"Draft plugin automation test: {_safe_truncate(body.name, 100)}",
@@ -427,9 +593,10 @@ async def _materialize_plugin_draft(
         preset_metadata["template"] = body.template.model_dump(exclude_none=True)
     return {
         "name": body.name,
+        "description": body.description,
         "prompt": body.prompt,
         "preset_metadata": preset_metadata,
-        "model": model,
+        **profile_and_model,
         "trigger": body.trigger.model_dump(),
         "observability_associations": body.observability_associations,
         "tarball_path": tarball_path,
@@ -443,24 +610,35 @@ async def _materialize_plugin_draft(
 async def _materialize_draft(
     draft: AutomationDraft,
     parsed: BaseModel,
+    run_as: ResolvedRunAs,
     user: AuthenticatedUser,
     request: Request,
     session: AsyncSession,
     file_store: FileStore,
 ) -> Automation:
+    """Create or overwrite the draft's DRAFT-state automation.
+
+    ``run_as`` is the identity ``_refresh_validation`` resolved for ``parsed``.
+    """
     if isinstance(parsed, CreateAutomationRequest):
-        values = await _materialize_raw_draft(parsed, user, session)
+        values = await _materialize_raw_draft(parsed, user, run_as, session)
     elif isinstance(parsed, CreatePromptAutomationRequest):
-        values = await _materialize_prompt_draft(parsed, user, session, file_store)
+        values = await _materialize_prompt_draft(
+            parsed, user, run_as, session, file_store
+        )
     elif isinstance(parsed, CreatePluginAutomationRequest):
-        values = await _materialize_plugin_draft(parsed, user, session, file_store)
+        values = await _materialize_plugin_draft(
+            parsed, user, run_as, session, file_store
+        )
     else:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Unsupported draft endpoint",
         )
 
-    automation = await _get_live_materialized_draft_automation(session, draft)
+    automation = await _get_live_materialized_draft_automation(
+        session, draft, run_as.user_id
+    )
 
     values.update(
         {
@@ -469,12 +647,16 @@ async def _materialize_draft(
             "disabled_reason": None,
             "disabled_detail": None,
             "disabled_at": None,
+            # A private automation's test run is as hidden as the automation.
+            "visibility": parsed.visibility,
         }
     )
     if automation is None:
         automation = Automation(
             id=uuid.uuid4(),
-            user_id=user.user_id,
+            user_id=run_as.user_id,
+            run_as_kind=run_as.kind,
+            created_by_user_id=user.user_id,
             org_id=user.org_id,
             telemetry_distinct_id=get_request_telemetry_context(
                 request
@@ -494,13 +676,12 @@ async def _materialize_draft(
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_draft(
     body: CreateAutomationDraftRequest,
+    request: Request,
     user: AuthenticatedUser = Depends(_require_view_automations),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> AutomationDraftResponse:
     if body.source_automation_id is not None:
-        await _assert_org_automation_exists(
-            session, body.source_automation_id, user.org_id
-        )
+        await _assert_org_automation_exists(session, body.source_automation_id, user)
     draft_body = _normalize_draft_body_or_422(body.endpoint, body.draft)
     draft = AutomationDraft(
         user_id=user.user_id,
@@ -512,7 +693,7 @@ async def create_draft(
     )
     session.add(draft)
     await session.flush()
-    await _refresh_validation(draft, user, session)
+    await _refresh_validation(draft, request, user, session)
     await session.flush()
     await session.refresh(draft)
     return AutomationDraftResponse.model_validate(draft)
@@ -523,10 +704,10 @@ async def list_drafts(
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     user: AuthenticatedUser = Depends(_require_view_automations),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> AutomationDraftListResponse:
     base_query = select(AutomationDraft).where(
-        AutomationDraft.org_id == user.org_id,
+        _draft_visible_to(user),
         AutomationDraft.deleted_at.is_(None),
     )
     total = (
@@ -549,9 +730,9 @@ async def list_drafts(
 async def get_draft(
     draft_id: uuid.UUID,
     user: AuthenticatedUser = Depends(_require_view_automations),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> AutomationDraftResponse:
-    draft = await _get_org_draft(session, draft_id, user.org_id)
+    draft = await _get_org_draft(session, draft_id, user)
     return AutomationDraftResponse.model_validate(draft)
 
 
@@ -559,21 +740,42 @@ async def get_draft(
 async def update_draft(
     draft_id: uuid.UUID,
     body: UpdateAutomationDraftRequest,
+    request: Request,
     user: AuthenticatedUser = Depends(_require_view_automations),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> AutomationDraftResponse:
-    draft = await _get_org_draft(session, draft_id, user.org_id)
+    draft = await _get_org_draft(session, draft_id, user)
     _assert_draft_creator(draft, user)
     endpoint = cast(DraftEndpoint, body.endpoint or draft.endpoint)
     draft_body = body.draft if body.draft is not None else draft.draft_body
     draft_body = _normalize_draft_body_or_422(endpoint, draft_body)
+    old_run_as_user_id = _draft_run_as_user_id(draft)
     if body.endpoint is not None:
         draft.endpoint = body.endpoint
     if body.draft is not None or body.endpoint is not None:
         draft.draft_body = draft_body
+    if _draft_run_as_user_id(draft) != old_run_as_user_id:
+        # The materialized automation runs as the old identity, so the next
+        # dispatch would not reuse it (``_get_live_materialized_draft_automation``).
+        await _delete_materialized_draft_automation(
+            session,
+            draft,
+            old_run_as_user_id,
+            deleted_at=utcnow(),
+            reason="Automation draft run-as identity changed",
+        )
+        draft.materialized_automation_id = None
+    if body.draft is not None:
+        # The next test run copies the whole draft; until then, keep its last
+        # test run's automation as hidden as the draft now says.
+        materialized = await _get_live_materialized_draft_automation(
+            session, draft, _draft_run_as_user_id(draft)
+        )
+        if materialized is not None:
+            materialized.visibility = _draft_visibility(draft)
     if body.name is not None or body.draft is not None:
         draft.name = _draft_name(body.name, draft_body)
-    await _refresh_validation(draft, user, session)
+    await _refresh_validation(draft, request, user, session)
     await session.flush()
     await session.refresh(draft)
     return AutomationDraftResponse.model_validate(draft)
@@ -583,26 +785,19 @@ async def update_draft(
 async def delete_draft(
     draft_id: uuid.UUID,
     user: AuthenticatedUser = Depends(_require_view_automations),
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> None:
-    draft = await _get_org_draft(session, draft_id, user.org_id)
+    draft = await _get_org_draft(session, draft_id, user)
     _assert_draft_creator(draft, user)
     deleted_at = utcnow()
     draft.deleted_at = deleted_at
-
-    automation = await _get_live_materialized_draft_automation(session, draft)
-    if automation is not None:
-        automation.enabled = False
-        automation.deleted_at = deleted_at
-        await skip_pending_runs_for_disabled_automation(
-            session,
-            automation.id,
-            reason="Automation draft deleted by user",
-            completed_at=deleted_at,
-            include_manual=True,
-        )
-        await mark_git_sync_dirty(session, automation)
-
+    await _delete_materialized_draft_automation(
+        session,
+        draft,
+        _draft_run_as_user_id(draft),
+        deleted_at=deleted_at,
+        reason="Automation draft deleted by user",
+    )
     await session.flush()
 
 
@@ -612,15 +807,15 @@ async def dispatch_draft(
     request: Request,
     background_tasks: BackgroundTasks,
     body: DraftDispatchRequest | None = None,
-    user: AuthenticatedUser = Depends(_require_view_automations),
-    session: AsyncSession = Depends(get_session),
+    user: AuthenticatedUser = Depends(require_automation_creator),
+    session: AsyncSession = Depends(get_session, scope="function"),
     file_store: FileStore = Depends(get_file_store),
 ) -> AutomationRunResponse:
     del background_tasks
-    draft = await _get_org_draft(session, draft_id, user.org_id)
+    draft = await _get_org_draft(session, draft_id, user)
     _assert_draft_creator(draft, user)
-    parsed = await _refresh_validation(draft, user, session)
-    if parsed is None:
+    validated = await _refresh_validation(draft, request, user, session)
+    if validated is None:
         await session.flush()
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -630,6 +825,7 @@ async def dispatch_draft(
             },
         )
 
+    parsed, run_as = validated
     event_payload = body.event_payload if body is not None else None
     if event_payload is not None and not isinstance(parsed.trigger, EventTrigger):
         raise HTTPException(
@@ -638,7 +834,7 @@ async def dispatch_draft(
         )
 
     automation = await _materialize_draft(
-        draft, parsed, user, request, session, file_store
+        draft, parsed, run_as, user, request, session, file_store
     )
     telemetry_context = get_request_telemetry_context(request)
     with span(
@@ -657,6 +853,7 @@ async def dispatch_draft(
             automation,
             telemetry_distinct_id=telemetry_context.frontend_distinct_id,
             trigger_source="manual",
+            triggered_by_user_id=user.user_id,
             event_payload=event_payload,
             observability_parent_span_context=current_span_context(),
         )

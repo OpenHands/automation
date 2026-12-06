@@ -92,7 +92,9 @@ from openhands.automation.kv_schemas import (
     KVSetResponse,
 )
 from openhands.automation.models import Automation, AutomationKV, AutomationKVMeta
+from openhands.automation.router import _assert_can_manage
 from openhands.automation.utils.kv import KVTokenClaims, KVTokenError, verify_kv_token
+from openhands.automation.utils.visibility import visible_to
 
 
 logger = logging.getLogger(__name__)
@@ -120,12 +122,14 @@ class KVAuthContext:
 
     2. User authentication (API key / X-Session-API-Key / cookie) — used by
        humans and spawned conversations acting on a user's behalf.  Requires
-       an ``automation_id`` query parameter; the user must be a member of the
-       automation's org.
+       an ``automation_id`` query parameter; ``_verify_automation_access``
+       decides what the user may do with that automation's data.
     """
 
     automation_id: uuid.UUID
     auth_method: str  # "kv_token" | "user"
+    run_id: uuid.UUID | None = None
+    scope: str | None = None
 
 
 async def _try_kv_token_auth(
@@ -162,32 +166,54 @@ async def _try_kv_token_auth(
         )
 
 
+def _automation_not_found() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail="Automation not found",
+    )
+
+
+async def _require_automation_exists(
+    session: AsyncSession,
+    automation_id: uuid.UUID,
+) -> None:
+    """Raise 404 unless an automation row (soft-deleted or not) has this id."""
+    result = await session.execute(
+        select(Automation.id).where(Automation.id == automation_id)
+    )
+    if result.first() is None:
+        raise _automation_not_found()
+
+
 async def _verify_automation_access(
     session: AsyncSession,
     user: AuthenticatedUser,
     automation_id: uuid.UUID,
+    *,
+    write: bool,
 ) -> None:
-    """Verify that the user has access to the given automation's KV data.
+    """Verify that the user may read, or also write, the automation's KV data.
 
-    The user must be a member of the automation's org (view_automations).
-    Unlike management endpoints, we do not require manage_automations for KV
-    reads — a member who can see the automation can inspect its state.
+    Every request needs ``view_automations`` and an automation the user may
+    see (``visible_to``): a member who can see the automation can inspect its
+    state.  A write must also pass ``_assert_can_manage``, the rule for
+    modifying the automation itself.  A run needs neither: it uses its KV token.
     """
+    if "view_automations" not in user.permissions:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Requires view_automations permission",
+        )
+    # An automation of another org, or one hidden from the user, is a 404
+    # rather than a 403: don't leak existence.
     result = await session.execute(
-        select(Automation).where(Automation.id == automation_id)
+        select(Automation).where(Automation.id == automation_id, visible_to(user))
     )
     automation = result.scalars().first()
     if automation is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Automation not found",
-        )
-    if automation.org_id != user.org_id:
-        # Don't leak existence — return 404 rather than 403
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Automation not found",
-        )
+        raise _automation_not_found()
+    if write:
+        await _assert_can_manage(automation, user)
 
 
 async def _try_resolve_user(
@@ -218,6 +244,7 @@ async def _try_resolve_user(
 
 
 async def get_kv_auth_context(
+    request: Request,
     authorization: Annotated[str | None, Header()] = None,
     user: Annotated[AuthenticatedUser | None, Depends(_try_resolve_user)] = None,
     automation_id: Annotated[
@@ -228,7 +255,7 @@ async def get_kv_auth_context(
             )
         ),
     ] = None,
-    session: AsyncSession = Depends(get_session),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> KVAuthContext:
     """Unified auth dependency for KV endpoints.
 
@@ -241,8 +268,8 @@ async def get_kv_auth_context(
 
     2. **User auth** (humans / spawned conversations): Standard OpenHands
        authentication (API key, X-Session-API-Key, or cookie).  Requires an
-       ``automation_id`` query parameter; the user must be in the automation's
-       org.
+       ``automation_id`` query parameter; reads need ``view_automations``,
+       and writes also the right to modify that automation.
 
     The KV JWT path is checked first so existing automation scripts continue
     to work without changes.  If the Bearer token is not a JWT (or is absent),
@@ -260,9 +287,19 @@ async def get_kv_auth_context(
     if authorization:
         claims = await _try_kv_token_auth(authorization, kv_config.kv_secret)
         if claims is not None:
+            # The signature proves the service issued the token, not that its
+            # automation still exists (it may have been hard-deleted, or the
+            # claim may name an id that never existed). Answer the same 404 as
+            # user auth for an unknown automation_id instead of letting reads
+            # come back empty and the first write fail the foreign key (500).
+            # Soft-deleted automations keep their row, so their KV stays
+            # reachable here exactly as it does through user auth.
+            await _require_automation_exists(session, claims.automation_id)
             return KVAuthContext(
                 automation_id=claims.automation_id,
                 auth_method="kv_token",
+                run_id=claims.run_id,
+                scope=claims.scope,
             )
 
     # --- Path 2: User auth ---
@@ -281,12 +318,26 @@ async def get_kv_auth_context(
             ),
         )
 
-    await _verify_automation_access(session, user, automation_id)
+    # Every KV route that changes data uses a method other than GET.
+    await _verify_automation_access(
+        session, user, automation_id, write=request.method != "GET"
+    )
 
     return KVAuthContext(
         automation_id=automation_id,
         auth_method="user",
     )
+
+
+async def get_kv_store_auth_context(
+    ctx: Annotated[KVAuthContext, Depends(get_kv_auth_context, scope="function")],
+) -> KVAuthContext:
+    if ctx.auth_method == "kv_token" and ctx.scope is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"KV token scope {ctx.scope!r} does not permit KV store access",
+        )
+    return ctx
 
 
 # Backward-compatible alias — tests override this to bypass auth.
@@ -682,8 +733,8 @@ async def list_keys(
         description="Maximum number of keys to return (paginated)",
     ),
     offset: int = Query(default=0, ge=0, description="Number of keys to skip"),
-    ctx: KVAuthContext = Depends(get_kv_auth_context),
-    session: AsyncSession = Depends(get_session),
+    ctx: KVAuthContext = Depends(get_kv_store_auth_context, scope="function"),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> KVListKeysResponse:
     """List keys for this automation, paginated.
 
@@ -724,8 +775,8 @@ async def get_value(
     key: ValidatedKey,
     path: str | None = Query(default=None, description="Nested path (dot notation)"),
     meta: bool = Query(default=False, description="Include metadata and version"),
-    ctx: KVAuthContext = Depends(get_kv_auth_context),
-    session: AsyncSession = Depends(get_session),
+    ctx: KVAuthContext = Depends(get_kv_store_auth_context, scope="function"),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> KVKeyResponse | KVKeyPathResponse | KVKeyMetaResponse:
     """Get a value by key, optionally at a nested path.
 
@@ -762,6 +813,12 @@ async def get_value(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="invalid_path",
             )
+        except ValueError as e:
+            # Malformed path syntax (e.g. an unclosed bracket): same 400 as PATCH.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"invalid_path: {e}",
+            )
         return KVKeyPathResponse(key=key, path=path, value=value)
 
     if meta:
@@ -787,8 +844,8 @@ async def set_value(
         default=None,
         description="Only set if current state version matches (optimistic lock)",
     ),
-    ctx: KVAuthContext = Depends(get_kv_auth_context),
-    session: AsyncSession = Depends(get_session),
+    ctx: KVAuthContext = Depends(get_kv_store_auth_context, scope="function"),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> KVSetResponse | KVConflictResponse:
     """Set a value for a key.
 
@@ -864,8 +921,8 @@ async def patch_value(
         default=None,
         description="Only patch if current state version matches (optimistic lock)",
     ),
-    ctx: KVAuthContext = Depends(get_kv_auth_context),
-    session: AsyncSession = Depends(get_session),
+    ctx: KVAuthContext = Depends(get_kv_store_auth_context, scope="function"),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> KVKeyPathResponse:
     """Update a nested path within an existing value.
 
@@ -918,8 +975,8 @@ async def delete_key(
         default=None,
         description="Only delete if current state version matches (optimistic lock)",
     ),
-    ctx: KVAuthContext = Depends(get_kv_auth_context),
-    session: AsyncSession = Depends(get_session),
+    ctx: KVAuthContext = Depends(get_kv_store_auth_context, scope="function"),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> KVDeleteResponse:
     """Delete a key.
 
@@ -955,8 +1012,8 @@ async def delete_key(
 async def increment(
     key: ValidatedKey,
     body: KVIncrRequest | None = None,
-    ctx: KVAuthContext = Depends(get_kv_auth_context),
-    session: AsyncSession = Depends(get_session),
+    ctx: KVAuthContext = Depends(get_kv_store_auth_context, scope="function"),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> KVIncrResponse:
     """Atomically increment an integer value.
 
@@ -996,8 +1053,8 @@ async def increment(
 async def decrement(
     key: ValidatedKey,
     body: KVIncrRequest | None = None,
-    ctx: KVAuthContext = Depends(get_kv_auth_context),
-    session: AsyncSession = Depends(get_session),
+    ctx: KVAuthContext = Depends(get_kv_store_auth_context, scope="function"),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> KVIncrResponse:
     """Atomically decrement an integer value.
 
@@ -1037,8 +1094,8 @@ async def decrement(
 async def lpush(
     key: ValidatedKey,
     body: KVListPushRequest,
-    ctx: KVAuthContext = Depends(get_kv_auth_context),
-    session: AsyncSession = Depends(get_session),
+    ctx: KVAuthContext = Depends(get_kv_store_auth_context, scope="function"),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> KVListLengthResponse:
     """Push a value to the left (front) of a list.
 
@@ -1074,8 +1131,8 @@ async def lpush(
 async def rpush(
     key: ValidatedKey,
     body: KVListPushRequest,
-    ctx: KVAuthContext = Depends(get_kv_auth_context),
-    session: AsyncSession = Depends(get_session),
+    ctx: KVAuthContext = Depends(get_kv_store_auth_context, scope="function"),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> KVListLengthResponse:
     """Push a value to the right (back) of a list.
 
@@ -1110,8 +1167,8 @@ async def rpush(
 @router.post("/{key}/lpop")
 async def lpop(
     key: ValidatedKey,
-    ctx: KVAuthContext = Depends(get_kv_auth_context),
-    session: AsyncSession = Depends(get_session),
+    ctx: KVAuthContext = Depends(get_kv_store_auth_context, scope="function"),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> KVKeyResponse:
     """Pop a value from the left (front) of a list.
 
@@ -1144,8 +1201,8 @@ async def lpop(
 @router.post("/{key}/rpop")
 async def rpop(
     key: ValidatedKey,
-    ctx: KVAuthContext = Depends(get_kv_auth_context),
-    session: AsyncSession = Depends(get_session),
+    ctx: KVAuthContext = Depends(get_kv_store_auth_context, scope="function"),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> KVKeyResponse:
     """Pop a value from the right (back) of a list.
 
@@ -1178,8 +1235,8 @@ async def rpop(
 @router.get("/{key}/len")
 async def list_length(
     key: ValidatedKey,
-    ctx: KVAuthContext = Depends(get_kv_auth_context),
-    session: AsyncSession = Depends(get_session),
+    ctx: KVAuthContext = Depends(get_kv_store_auth_context, scope="function"),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> KVListLengthResponse:
     """Get the length of a list."""
     kv_config = get_config().kv
@@ -1355,8 +1412,8 @@ def _execute_batch_operation(
 @router.post("/batch")
 async def batch(
     body: KVBatchRequest,
-    ctx: KVAuthContext = Depends(get_kv_auth_context),
-    session: AsyncSession = Depends(get_session),
+    ctx: KVAuthContext = Depends(get_kv_store_auth_context, scope="function"),
+    session: AsyncSession = Depends(get_session, scope="function"),
 ) -> KVBatchResponse:
     """Execute multiple KV operations atomically in a single transaction.
 
