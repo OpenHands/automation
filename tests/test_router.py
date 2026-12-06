@@ -23,6 +23,7 @@ from openhands.automation.models import (
     AutomationRunAsKind,
     AutomationRunStatus,
     AutomationState,
+    AutomationVisibility,
     TarballUpload,
     UploadStatus,
 )
@@ -725,6 +726,156 @@ class TestServiceOwnedAutomations:
 
         assert response.status_code == 422
 
+    async def test_patch_private_visibility_returns_422(
+        self, async_client, async_session
+    ):
+        automation = await self._sa_automation(async_session)
+
+        response = await async_client.patch(
+            f"/api/automation/v1/{automation.id}", json={"visibility": "private"}
+        )
+
+        assert response.status_code == 422
+        await async_session.refresh(automation)
+        assert automation.visibility == AutomationVisibility.ORGANIZATION
+
+
+@pytest.mark.usefixtures("local_file_store")
+class TestAutomationVisibility:
+    """Who can see a private automation: the person it runs as, and managers.
+
+    ``readonly_client`` is a member with ``view_automations`` only;
+    ``async_client`` holds ``manage_automations``. Both act as TEST_USER_ID, so
+    a teammate's automation runs as ``_TEAMMATE_ID``.
+    """
+
+    _TEAMMATE_ID = uuid.UUID("99999999-9999-9999-9999-999999999999")
+    _SA_ID = uuid.UUID("99999999-9999-9999-9999-999999999998")
+
+    def _body(self, **extra) -> dict:
+        return {
+            "name": "Daily digest",
+            "trigger": {"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+            "tarball_path": "s3://bucket/code.tar.gz",
+            "entrypoint": "uv run script.py",
+            **extra,
+        }
+
+    async def _automation(
+        self, async_session, user_id, visibility=AutomationVisibility.PRIVATE
+    ) -> Automation:
+        automation = Automation(
+            user_id=user_id,
+            org_id=TEST_ORG_ID,
+            name=f"{visibility.value} automation",
+            visibility=visibility,
+            trigger={"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+            tarball_path="s3://bucket/code.tar.gz",
+            entrypoint="uv run script.py",
+        )
+        async_session.add(automation)
+        await async_session.commit()
+        return automation
+
+    @pytest.mark.parametrize(
+        ("requested", "stored"),
+        [({}, "organization"), ({"visibility": "private"}, "private")],
+        ids=["default", "private"],
+    )
+    async def test_create_stores_the_requested_visibility(
+        self, readonly_client, requested, stored
+    ):
+        response = await readonly_client.post(
+            "/api/automation/v1", json=self._body(**requested)
+        )
+
+        assert response.status_code == 201
+        assert response.json()["visibility"] == stored
+
+    async def test_create_private_for_a_service_account_returns_422(
+        self, async_client, async_session
+    ):
+        response = await async_client.post(
+            "/api/automation/v1",
+            json=self._body(visibility="private", run_as_user_id=str(self._SA_ID)),
+        )
+
+        assert response.status_code == 422
+        assert await async_session.scalar(select(func.count(Automation.id))) == 0
+
+    async def test_list_leaves_out_a_teammates_private_automation(
+        self, readonly_client, async_session
+    ):
+        await self._automation(async_session, self._TEAMMATE_ID)
+        shared = await self._automation(
+            async_session, self._TEAMMATE_ID, AutomationVisibility.ORGANIZATION
+        )
+
+        response = await readonly_client.get("/api/automation/v1")
+
+        assert response.json()["total"] == 1
+        assert [a["id"] for a in response.json()["automations"]] == [str(shared.id)]
+
+    @pytest.mark.parametrize(
+        ("method", "suffix", "body"),
+        [
+            ("GET", "", None),
+            ("PATCH", "", {"name": "Renamed"}),
+            ("DELETE", "", None),
+            ("POST", "/dispatch", None),
+            ("POST", "/run-as", {"to": "self"}),
+            ("GET", "/runs", None),
+            ("GET", "/changes", None),
+            ("GET", "/tarball", None),
+        ],
+    )
+    async def test_a_teammates_private_automation_is_not_found(
+        self, readonly_client, async_session, method, suffix, body
+    ):
+        private = await self._automation(async_session, self._TEAMMATE_ID)
+
+        response = await readonly_client.request(
+            method, f"/api/automation/v1/{private.id}{suffix}", json=body
+        )
+
+        assert response.status_code == 404
+        await async_session.refresh(private)
+        assert private.name == "private automation"
+        assert private.deleted_at is None
+
+    async def test_member_sees_their_own_private_automation(
+        self, readonly_client, async_session
+    ):
+        private = await self._automation(async_session, TEST_USER_ID)
+
+        response = await readonly_client.get(f"/api/automation/v1/{private.id}")
+
+        assert response.status_code == 200
+        assert response.json()["visibility"] == "private"
+
+    async def test_manager_sees_a_teammates_private_automation(
+        self, async_client, async_session
+    ):
+        private = await self._automation(async_session, self._TEAMMATE_ID)
+
+        response = await async_client.get("/api/automation/v1")
+
+        assert [a["id"] for a in response.json()["automations"]] == [str(private.id)]
+
+    async def test_owner_can_make_their_automation_private(
+        self, readonly_client, async_session
+    ):
+        automation = await self._automation(
+            async_session, TEST_USER_ID, AutomationVisibility.ORGANIZATION
+        )
+
+        response = await readonly_client.patch(
+            f"/api/automation/v1/{automation.id}", json={"visibility": "private"}
+        )
+
+        assert response.status_code == 200
+        assert response.json()["visibility"] == "private"
+
 
 class TestCreateAutomation:
     """Tests for POST /v1 endpoint."""
@@ -962,6 +1113,78 @@ class TestCreateAutomation:
 
         assert second.status_code == 201
         assert second.json()["id"] != first.json()["id"]
+
+    @staticmethod
+    def _template_row(state: AutomationState) -> Automation:
+        return Automation(
+            user_id=TEST_USER_ID,
+            org_id=TEST_ORG_ID,
+            name="From template",
+            trigger={"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+            tarball_path="s3://bucket/code.tar.gz",
+            entrypoint="uv run script.py",
+            state=state,
+            enabled=state == AutomationState.ACTIVE,
+            preset_metadata={"template": {"id": "tpl-drafted", "version": "1"}},
+        )
+
+    @pytest.mark.parametrize(
+        ("path", "payload"),
+        [
+            (
+                "/api/automation/v1",
+                {
+                    "tarball_path": "s3://bucket/path/to/bundle.tar.gz",
+                    "entrypoint": "uv run main.py",
+                },
+            ),
+            ("/api/automation/v1/preset/prompt", {"prompt": "Review PRs."}),
+        ],
+        ids=["bundle", "preset-prompt"],
+    )
+    async def test_draft_test_artifact_does_not_count_as_template_install(
+        self, async_client, async_session, path, payload
+    ):
+        """A DRAFT row from a draft test dispatch does not block the real create."""
+        draft_artifact = self._template_row(AutomationState.DRAFT)
+        async_session.add(draft_artifact)
+        await async_session.commit()
+
+        response = await async_client.post(
+            path,
+            json={
+                **payload,
+                "name": "Real",
+                "trigger": {"type": "cron", "schedule": "*/5 * * * *"},
+                "template": {"id": "tpl-drafted", "version": "1"},
+            },
+        )
+
+        assert response.status_code == 201
+        assert response.json()["id"] != str(draft_artifact.id)
+        assert response.json()["state"] == "ACTIVE"
+
+    async def test_inactive_template_install_still_returns_existing(
+        self, async_client, async_session
+    ):
+        """A disabled install is still an install: the create replays it, 200."""
+        installed = self._template_row(AutomationState.INACTIVE)
+        async_session.add(installed)
+        await async_session.commit()
+
+        response = await async_client.post(
+            "/api/automation/v1",
+            json={
+                "name": "Again",
+                "trigger": {"type": "cron", "schedule": "*/5 * * * *"},
+                "tarball_path": "s3://bucket/path/to/bundle.tar.gz",
+                "entrypoint": "uv run main.py",
+                "template": {"id": "tpl-drafted", "version": "1"},
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.json()["id"] == str(installed.id)
 
     async def test_create_automation_rejects_oversized_template_config(
         self, async_client
@@ -2168,6 +2391,90 @@ class TestUpdateAutomation:
         fetched = await async_client.get(url)
         assert fetched.status_code == 200
         assert fetched.json()["description"] is None
+
+    @pytest.mark.parametrize(
+        "field",
+        ["name", "entrypoint", "tarball_path", "trigger", "enabled", "visibility"],
+    )
+    async def test_update_automation_null_on_required_field_is_422(
+        self, async_client, async_session, field
+    ):
+        """Explicit null on a NOT NULL column is a 422 naming it, not a 500."""
+        automation = Automation(
+            user_id=TEST_USER_ID,
+            org_id=TEST_ORG_ID,
+            name="Required Fields",
+            trigger={"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+            tarball_path="s3://bucket/code.tar.gz",
+            entrypoint="uv run script.py",
+        )
+        async_session.add(automation)
+        await async_session.commit()
+        url = f"/api/automation/v1/{automation.id}"
+        before = (await async_client.get(url)).json()
+        stored_before = getattr(automation, field)
+
+        response = await async_client.patch(url, json={field: None})
+
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"][0]["loc"] == ["body", field]
+        await async_session.refresh(automation)
+        assert getattr(automation, field) is not None
+        assert getattr(automation, field) == stored_before
+        after = await async_client.get(url)
+        assert after.status_code == 200
+        assert after.json()[field] == before[field]
+
+    async def test_update_automation_null_state_is_ignored(
+        self, async_client, async_session
+    ):
+        """state: null stays a no-op, as it always was."""
+        automation = Automation(
+            user_id=TEST_USER_ID,
+            org_id=TEST_ORG_ID,
+            name="Null State",
+            trigger={"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+            tarball_path="s3://bucket/code.tar.gz",
+            entrypoint="uv run script.py",
+        )
+        async_session.add(automation)
+        await async_session.commit()
+        url = f"/api/automation/v1/{automation.id}"
+
+        response = await async_client.patch(url, json={"state": None})
+
+        assert response.status_code == 200, response.text
+        await async_session.refresh(automation)
+        assert automation.state == AutomationState.ACTIVE
+        assert automation.enabled is True
+        fetched = await async_client.get(url)
+        assert fetched.json()["state"] == "ACTIVE"
+        assert fetched.json()["enabled"] is True
+
+    async def test_update_automation_state_with_null_enabled_uses_state(
+        self, async_client, async_session
+    ):
+        """A null enabled next to a state is derived from the state, as before."""
+        automation = Automation(
+            user_id=TEST_USER_ID,
+            org_id=TEST_ORG_ID,
+            name="State Wins",
+            trigger={"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+            tarball_path="s3://bucket/code.tar.gz",
+            entrypoint="uv run script.py",
+        )
+        async_session.add(automation)
+        await async_session.commit()
+
+        response = await async_client.patch(
+            f"/api/automation/v1/{automation.id}",
+            json={"state": "INACTIVE", "enabled": None},
+        )
+
+        assert response.status_code == 200, response.text
+        await async_session.refresh(automation)
+        assert automation.state == AutomationState.INACTIVE
+        assert automation.enabled is False
 
     async def test_update_automation_schedule(self, async_client, async_session):
         """PATCH updates the trigger schedule."""
@@ -4160,13 +4467,20 @@ class TestCompleteRun:
         assert run.status_detail["phase"] == "callback"
         assert run.status_detail["kind"] == "unknown"
 
-    async def test_complete_run_default_keep_alive_null_cleans_up_sandbox(
+    async def test_complete_run_keeps_sandbox_until_buffered_events_flush(
         self, async_client, async_session
     ):
-        """Default null keep_alive preserves explicit sandbox deletion."""
+        """The agent server posts a partial event batch only after 30 s idle.
+
+        Neither a deletion nor a pause may start before then, or the app
+        server's copy of the conversation loses its last events (#616).
+        """
         import asyncio
+        from datetime import timedelta
 
         from openhands.automation.models import AutomationRun, AutomationRunStatus
+
+        agent_server_flush_delay = timedelta(seconds=30)
 
         automation = Automation(
             user_id=TEST_USER_ID,
@@ -4187,9 +4501,14 @@ class TestCompleteRun:
         async_session.add(run)
         await async_session.commit()
 
-        with patch(
-            "openhands.automation.router.cleanup_sandbox", new_callable=AsyncMock
-        ) as mock_cleanup:
+        with (
+            patch(
+                "openhands.automation.router.cleanup_sandbox", new_callable=AsyncMock
+            ) as mock_cleanup,
+            patch(
+                "openhands.automation.router.pause_sandbox", new_callable=AsyncMock
+            ) as mock_pause,
+        ):
             response = await async_client.post(
                 f"/api/automation/v1/runs/{run.id}/complete",
                 json={"status": "COMPLETED"},
@@ -4197,7 +4516,13 @@ class TestCompleteRun:
             await asyncio.sleep(0)
 
         assert response.status_code == 200
-        mock_cleanup.assert_awaited_once()
+        mock_cleanup.assert_not_called()
+        mock_pause.assert_not_called()
+
+        await async_session.refresh(run)
+        assert run.completed_at is not None
+        assert run.sandbox_cleanup_due_at is not None
+        assert run.sandbox_cleanup_due_at > run.completed_at + agent_server_flush_delay
 
     async def test_complete_run_keep_alive_true_does_not_cleanup_sandbox(
         self, async_client, async_session
@@ -4236,15 +4561,20 @@ class TestCompleteRun:
         assert response.status_code == 200
         mock_cleanup.assert_not_called()
 
-    async def test_complete_run_keep_alive_false_cleans_up_sandbox(
-        self, async_client, async_session
+    async def test_complete_run_without_flush_grace_deletes_at_once(
+        self, async_client, async_session, monkeypatch
     ):
-        """keep_alive=false preserves explicit sandbox deletion."""
+        """With no grace and no delay, keep_alive=false deletes the sandbox now."""
         import asyncio
 
+        from openhands.automation.config import get_config
         from openhands.automation.models import (
             AutomationRun,
             AutomationRunStatus,
+        )
+
+        monkeypatch.setattr(
+            get_config().service, "sandbox_event_flush_grace_seconds", 0
         )
 
         automation = Automation(
@@ -4279,10 +4609,17 @@ class TestCompleteRun:
         assert response.status_code == 200
         mock_cleanup.assert_awaited_once()
 
+        await async_session.refresh(run)
+        assert run.sandbox_cleanup_due_at is None
+
     async def test_complete_run_with_cleanup_delay_pauses_and_stamps_due_at(
         self, async_client, async_session, monkeypatch
     ):
-        """A configured delay pauses the sandbox and books its deletion."""
+        """A configured delay pauses the sandbox and books its deletion.
+
+        The pause waits out the flush grace: a paused agent server cannot post
+        its buffered events either.
+        """
         import asyncio
         from datetime import timedelta
 
@@ -4290,6 +4627,9 @@ class TestCompleteRun:
         from openhands.automation.models import AutomationRun, AutomationRunStatus
 
         monkeypatch.setattr(get_config().service, "sandbox_cleanup_delay_seconds", 600)
+        monkeypatch.setattr(
+            get_config().service, "sandbox_event_flush_grace_seconds", 1
+        )
         automation = Automation(
             user_id=TEST_USER_ID,
             org_id=TEST_ORG_ID,
@@ -4321,7 +4661,9 @@ class TestCompleteRun:
                 f"/api/automation/v1/runs/{run.id}/complete",
                 json={"status": "COMPLETED"},
             )
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.5)
+            mock_pause.assert_not_called()
+            await asyncio.sleep(1)
 
         assert response.status_code == 200
         mock_pause.assert_awaited_once_with(
@@ -5622,8 +5964,6 @@ class TestAutomationChangeEvents:
             f"/api/automation/v1/{automation.id}", json={"enabled": True}
         )
 
-        # Both PATCHes run in the test's one transaction, so the rows share
-        # created_at; match them by action instead of by order.
         events = {e.action: e for e in await self._events(async_session, automation.id)}
         assert set(events) == {"disable", "enable"}
         assert events["disable"].changed_fields == [
@@ -5680,6 +6020,34 @@ class TestAutomationChangeEvents:
         assert body["changes"][0]["changed_fields"] == ["name"]
         assert body["changes"][0]["actor_kind"] == "user"
         assert body["changes"][0]["actor_user_id"] == str(TEST_USER_ID)
+
+    async def test_changes_endpoint_lists_back_to_back_changes_newest_first(
+        self, async_client, async_session
+    ):
+        # Issue #739: CURRENT_TIMESTAMP gave these rows one created_at (one
+        # transaction here, one second on SQLite) and the uuid4 tie-break
+        # shuffled them.
+        automation = await _seed_s3_automation(async_session)
+        patches = [
+            {"name": "Renamed"},
+            {"description": "Described"},
+            {"entrypoint": "uv run other.py"},
+        ]
+        for body in patches:
+            response = await async_client.patch(
+                f"/api/automation/v1/{automation.id}", json=body
+            )
+            assert response.status_code == 200
+
+        response = await async_client.get(f"/api/automation/v1/{automation.id}/changes")
+
+        changes = response.json()["changes"]
+        assert [c["changed_fields"] for c in changes[:3]] == [
+            ["entrypoint"],
+            ["description"],
+            ["name"],
+        ]
+        assert changes[3]["action"] == "create"
 
     async def test_changes_endpoint_orders_equal_timestamps_by_id(
         self, async_client, async_session
@@ -5885,6 +6253,19 @@ class TestChangeRunAs:
         assert change.actor_user_id == TEST_USER_ID
         assert "user_id" in change.changed_fields
         assert str(self.SA_ID) not in repr(change.changed_fields)
+
+    async def test_run_as_change_to_sa_makes_a_private_automation_visible(
+        self, async_client, enterprise_api, async_session
+    ):
+        enterprise_api.add_member(self.SA_ID, TEST_ORG_ID)
+        automation = await self._owned_by(
+            async_session, TEST_USER_ID, visibility=AutomationVisibility.PRIVATE
+        )
+
+        response = await async_client.post(self._url(automation), json=self._to_sa())
+
+        assert response.status_code == 200
+        assert response.json()["visibility"] == "organization"
 
     async def test_run_as_change_by_manager_moves_another_members_automation(
         self, async_client, enterprise_api, async_session

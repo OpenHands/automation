@@ -76,12 +76,14 @@ class ExecutionBackend(ABC):
 
     @abstractmethod
     async def get_execution_context(
-        self, client: httpx.AsyncClient
+        self, client: httpx.AsyncClient, agent_profile_id: str | None = None
     ) -> ExecutionContext:
         """Get the execution context (agent server URL + credentials).
 
-        For Cloud mode: Creates a sandbox, waits for it to be RUNNING,
-        and extracts the agent server URL from exposed_urls.
+        For Cloud mode: Creates a sandbox on the sandbox spec of
+        ``agent_profile_id`` (the run's selected agent profile, if any), waits
+        for it to be RUNNING, and extracts the agent server URL from
+        exposed_urls.
 
         For Local mode: Returns the pre-configured agent server URL.
 
@@ -171,6 +173,16 @@ class ExecutionBackend(ABC):
         Args:
             run_id: Run ID string for logging
         """
+
+    async def stop_command(self, command_id: str) -> None:  # noqa: ARG002
+        """Stop a run's entrypoint command when the run is cancelled.
+
+        For Cloud mode: a no-op; cancelling deletes the run's sandbox, which
+        kills every process in it.
+        For Local mode: the agent server is shared and persistent, so only
+        this command (and its process group) is stopped.
+        """
+        return None
 
     @property
     @abstractmethod

@@ -94,4 +94,3 @@ jobs:
                     args+=(-t "$tag")
                   done <<< "$TAGS"
                   docker buildx imagetools create "${args[@]}" "$SRC"
-

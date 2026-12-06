@@ -151,4 +151,3 @@ jobs:
                   done <<< "$TAGS"
                   docker buildx imagetools create "${args[@]}" "${SRC}-amd64" "${SRC}-arm64"
                   docker buildx imagetools inspect "$SRC"
-

@@ -27,7 +27,7 @@ from typing import Any
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
@@ -43,10 +43,12 @@ from openhands.automation.config import ServiceSettings, get_config
 from openhands.automation.conversations import COALESCED_TURNS_KEY
 from openhands.automation.db import using_sqlite
 from openhands.automation.exceptions import (
+    AgentProfileSandboxError,
     ConcurrencyLimitReachedError,
     ConversationStartError,
     ConversationStartUnavailable,
     DailySandboxLimitReachedError,
+    LicenseLimitReachedError,
     PermanentDispatchError,
     SandboxProvisioningError,
     TarballNotFoundError,
@@ -65,6 +67,7 @@ from openhands.automation.observability import (
     inject_trace_context,
     span,
 )
+from openhands.automation.outcome_parsers import build_outcome_payload_schema
 from openhands.automation.plugin_secrets import PluginSourceSecrets
 from openhands.automation.plugin_specs import (
     PluginSpecError,
@@ -73,13 +76,17 @@ from openhands.automation.plugin_specs import (
 )
 from openhands.automation.preset_router import with_current_preset_runner
 from openhands.automation.subjects import conversation_id_for, service_account_id_of
-from openhands.automation.telemetry import capture_automation_event
+from openhands.automation.telemetry import (
+    capture_automation_event,
+    get_automation_backend_distinct_id,
+)
 from openhands.automation.utils import log_extra
 from openhands.automation.utils.api_key import APIKeyError
 from openhands.automation.utils.app_server_repos import (
     RepositorySplit,
     split_repositories,
 )
+from openhands.automation.utils.factory_token import create_factory_token
 from openhands.automation.utils.finish_plugin import (
     finish_plugin_dir,
     finish_plugin_files,
@@ -89,9 +96,12 @@ from openhands.automation.utils.model_profiles import (
     validate_agent_profile_allowlists_with_client,
 )
 from openhands.automation.utils.run import (
+    count_running_runs,
     disable_automation,
+    expire_aged_deferred_runs,
     mark_run_status,
     mark_run_terminal,
+    requeue_deferred_run,
     run_is_running,
     update_bash_command_id,
     update_run_current_phase,
@@ -233,6 +243,16 @@ def _conversation_tags(automation: Automation, run: AutomationRun) -> dict[str, 
     }
 
 
+def _run_agent_profile_id(
+    automation: Automation, resolved_runtime: dict[str, Any] | None
+) -> str | None:
+    """The agent profile a run selects, for its sandbox and its conversation."""
+    agent_profile_id = (resolved_runtime or {}).get(
+        "agent_profile_id"
+    ) or automation.agent_profile_id
+    return str(agent_profile_id) if agent_profile_id else None
+
+
 def _conversation_start(
     automation: Automation,
     run: AutomationRun,
@@ -258,9 +278,6 @@ def _conversation_start(
     if resolved_runtime is not None:
         if resolved_runtime.get("runner") != "conversation":
             return None
-        agent_profile_id = (
-            resolved_runtime.get("agent_profile_id") or automation.agent_profile_id
-        )
         # The agent profile owns the model for plugin-spec runs.
         llm_profile = None
         plugins = [
@@ -279,7 +296,6 @@ def _conversation_start(
         # The presets require the finish tool; the app server's start request
         # takes that requirement as a plugin (see utils/finish_plugin.py).
         plugins = [{"source": finish_plugin_dir(str(run.id))}, *preset_plugins]
-        agent_profile_id = automation.agent_profile_id
         llm_profile = automation.model
         repositories = (
             [
@@ -296,7 +312,7 @@ def _conversation_start(
     else:
         return None
     return ConversationStart(
-        agent_profile_id=str(agent_profile_id) if agent_profile_id else None,
+        agent_profile_id=_run_agent_profile_id(automation, resolved_runtime),
         llm_profile=llm_profile or None,
         conversation_id=env_vars.get("AUTOMATION_CONVERSATION_ID"),
         plugins=plugins,
@@ -601,6 +617,9 @@ async def _poll_pending_runs(
 
     Eagerly loads the ``automation`` relationship so that ``user_id``,
     ``org_id``, and tarball config are available for dispatch.
+
+    A PENDING run whose ``deferred_until`` is still in the future was returned
+    to the queue by a transient limit and is not eligible yet.
     """
     select_query = (
         select(AutomationRun)
@@ -608,6 +627,10 @@ async def _poll_pending_runs(
         .options(selectinload(AutomationRun.automation))
         .where(
             AutomationRun.status == AutomationRunStatus.PENDING,
+            or_(
+                AutomationRun.deferred_until.is_(None),
+                AutomationRun.deferred_until <= utcnow(),
+            ),
             Automation.deleted_at.is_(None),
             or_(
                 AutomationRun.trigger_source == "manual",
@@ -627,6 +650,31 @@ async def _poll_pending_runs(
 
     result = await session.execute(select_query)
     return list(result.scalars().all())
+
+
+# Fixed key for the admission advisory lock. Namespaced away from the hashed
+# per-subject keys in conversations.py so the two can never collide.
+DISPATCH_ADMISSION_LOCK_ID = -0x4F48_4155_544F_0001  # "-OHAUTO-0001"
+
+
+async def _lock_dispatch_admission(session: AsyncSession) -> None:
+    """Serialize the count-and-claim admission step across replicas.
+
+    Under read-committed isolation two replicas each read the same RUNNING
+    count, compute the same free capacity, and then claim *distinct* pending
+    rows under SKIP LOCKED, so their combined admissions exceed the configured
+    cap. A transaction-scoped advisory lock held across the count and the
+    commit closes that gap: the second replica waits until the first commits
+    its RUNNING rows, then sees them. Released by the caller's commit. SQLite
+    runs single-process and skips it (the same pattern as conversations.py).
+    """
+    if using_sqlite():
+        return
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(:key)").bindparams(
+            key=DISPATCH_ADMISSION_LOCK_ID
+        )
+    )
 
 
 def _build_event_payload(
@@ -686,6 +734,7 @@ async def _acquire_execution_context(
     session_factory: async_sessionmaker[AsyncSession],
     run_timeout_seconds: int,
     log_ctx: dict[str, Any],
+    agent_profile_id: str | None = None,
 ) -> ExecutionContext | None:
     """Get an execution context, retrying sandboxes that fail to start.
 
@@ -700,7 +749,12 @@ async def _acquire_execution_context(
     attempt = 1
     while True:
         try:
-            ctx = await backend.get_execution_context(client)
+            # Without a profile, the call keeps its original shape.
+            ctx = await (
+                backend.get_execution_context(client, agent_profile_id=agent_profile_id)
+                if agent_profile_id
+                else backend.get_execution_context(client)
+            )
             break
         except SandboxProvisioningError as exc:
             exc.attempts = attempt
@@ -738,6 +792,161 @@ async def _acquire_execution_context(
         await backend.release_context(client, ctx)
         return None
     return ctx
+
+
+async def _defer_or_skip_blocked_run(
+    run: AutomationRun,
+    automation: Automation,
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    kind: RunStatusDetailKind,
+    detail: str,
+    log_ctx: dict[str, Any],
+) -> None:
+    """Handle a run blocked by a transient limit without dropping its work.
+
+    The run is returned to PENDING with ``deferred_until`` set from a bounded
+    exponential backoff, so a later dispatch pass retries it. Past
+    ``AUTOMATION_DEFER_MAX_AGE_SECONDS`` (measured from the run's creation) it
+    is marked terminal SKIPPED with a ``defer_expired`` status detail. When
+    deferral is disabled (``AUTOMATION_DEFER_MAX_AGE_SECONDS == 0``) the run is
+    skipped at once, preserving the previous behavior.
+    """
+    config = get_config().service
+    max_age = config.defer_max_age_seconds
+    now = utcnow()
+    created_at = run.created_at or now
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=now.tzinfo)
+    age_seconds = (now - created_at).total_seconds()
+
+    if max_age > 0 and age_seconds < max_age:
+        attempts = run.deferral_count or 0
+        # Bound the backoff by the time left before the deadline: a run near
+        # max_age must not wait another full backoff and start after its age.
+        remaining = max_age - age_seconds
+        backoff = config.defer_backoff_base_seconds * (2**attempts)
+        delay = min(backoff * random.uniform(0.5, 1.5), remaining)
+        deferred_until = now + timedelta(seconds=max(1, delay))
+        status_detail = make_run_status_detail(
+            phase=RunStatusPhase.DISPATCH,
+            kind=kind,
+            detail=detail,
+            transient=True,
+            source="sandbox_api",
+            operation="get_execution_context",
+            extra={
+                "deferral_attempts": attempts + 1,
+                "deferred_until": deferred_until.isoformat(),
+            },
+        )
+        requeued = await requeue_deferred_run(
+            session_factory,
+            run,
+            deferred_until=deferred_until,
+            status_detail=status_detail,
+        )
+        if not requeued:
+            # A terminal transition (cancel, callback, watchdog) won the race;
+            # nothing to defer.
+            return
+        logger.info(
+            "Run deferred after transient limit (attempt %d, retry in %ds)",
+            attempts + 1,
+            delay,
+            extra=log_ctx,
+        )
+        await capture_automation_event(
+            "automation_run_deferred",
+            automation=automation,
+            run=run,
+            session_factory=session_factory,
+            properties={
+                "trigger_source": "dispatcher",
+                "defer_reason": kind.value,
+                "deferral_attempts": attempts + 1,
+                "deferred_until": deferred_until.isoformat(),
+                "retry_delay_seconds": delay,
+            },
+        )
+        return
+
+    # Past the deadline (or deferral disabled): the run is terminal SKIPPED.
+    # With deferral disabled the original limit reason is preserved, so
+    # existing consumers of the status kind and skip_reason are unchanged.
+    if max_age > 0:
+        logger.warning(
+            "Run deferred past max age; marking SKIPPED: %s", detail, extra=log_ctx
+        )
+        await _skip_blocked_run(
+            run,
+            automation,
+            session_factory,
+            kind=RunStatusDetailKind.DEFER_EXPIRED,
+            detail=detail,
+            extra={"blocked_by": kind.value},
+        )
+        return
+    logger.warning(
+        "Run skipped — transient limit (deferral disabled): %s",
+        detail,
+        extra=log_ctx,
+    )
+    await _skip_blocked_run(run, automation, session_factory, kind=kind, detail=detail)
+
+
+async def _skip_blocked_run(
+    run: AutomationRun,
+    automation: Automation,
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    kind: RunStatusDetailKind,
+    detail: str,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """Mark a run blocked by a sandbox limit terminal SKIPPED."""
+    status_detail = make_run_status_detail(
+        phase=RunStatusPhase.DISPATCH,
+        kind=kind,
+        detail=detail,
+        transient=False,
+        source="sandbox_api",
+        operation="get_execution_context",
+        extra=extra,
+    )
+    await mark_run_terminal(
+        session_factory,
+        run,
+        AutomationRunStatus.SKIPPED,
+        status_detail=status_detail,
+    )
+    await capture_automation_event(
+        "automation_run_skipped",
+        automation=automation,
+        run=run,
+        session_factory=session_factory,
+        properties={
+            "trigger_source": "dispatcher",
+            "skip_reason": kind.value,
+        },
+    )
+
+
+def outcome_run_env(
+    factory_id: uuid.UUID | None,
+    parsers: list[dict] | None,
+    base_url: str,
+    outcome_token: str | None,
+) -> dict[str, str]:
+    if factory_id is None or not outcome_token:
+        return {}
+    env = {
+        "AUTOMATION_OUTCOME_TOKEN": outcome_token,
+        "AUTOMATION_OUTCOME_URL": f"{base_url.rstrip('/')}/v1/outcomes",
+    }
+    if schema := build_outcome_payload_schema(parsers):
+        env["AUTOMATION_OUTCOME_SCHEMA"] = json.dumps(schema)
+    return env
 
 
 async def _execute_run(
@@ -784,6 +993,10 @@ async def _execute_run(
             error,
             status_detail=status_detail,
         )
+        # mark_run_terminal updates a re-fetched row; sync this object so
+        # telemetry reports the persisted status instead of RUNNING.
+        run.status = AutomationRunStatus.FAILED
+        run.error_detail = error
         automation_disabled = disable
         if disable:
             automation_disabled = await disable_automation(
@@ -950,50 +1163,57 @@ async def _execute_run(
     # Note: This also initializes backend state (e.g., API key for cloud mode)
     try:
         ctx = await _acquire_execution_context(
-            run, backend, client, session_factory, effective_timeout, _log_ctx()
+            run,
+            backend,
+            client,
+            session_factory,
+            effective_timeout,
+            _log_ctx(),
+            agent_profile_id=_run_agent_profile_id(automation, resolved_runtime),
         )
     except ConcurrencyLimitReachedError as exc:
         logger.warning(
-            "Run skipped — organization concurrency limit reached: %s",
+            "Run blocked — organization concurrency limit reached: %s",
             exc,
             extra=_log_ctx(),
         )
-        status_detail = make_run_status_detail(
-            phase=RunStatusPhase.DISPATCH,
+        await _defer_or_skip_blocked_run(
+            run,
+            automation,
+            session_factory,
             kind=RunStatusDetailKind.CONCURRENCY_LIMIT,
             detail=str(exc),
-            transient=True,
-            source="sandbox_api",
-            operation="get_execution_context",
-        )
-        await mark_run_terminal(
-            session_factory,
-            run,
-            AutomationRunStatus.SKIPPED,
-            status_detail=status_detail,
-        )
-        await capture_automation_event(
-            "automation_run_skipped",
-            automation=automation,
-            run=run,
-            session_factory=session_factory,
-            properties={
-                "trigger_source": "dispatcher",
-                "skip_reason": "concurrency_limit",
-            },
+            log_ctx=_log_ctx(),
         )
         return
     except DailySandboxLimitReachedError as exc:
         logger.warning(
-            "Run skipped — daily sandbox limit reached: %s",
+            "Run blocked — daily sandbox limit reached: %s",
             exc,
             extra=_log_ctx(),
         )
-        status_detail = make_run_status_detail(
-            phase=RunStatusPhase.DISPATCH,
+        # Not deferred: the quota resets only at UTC midnight, so deferred runs
+        # would all start together at the reset.
+        await _skip_blocked_run(
+            run,
+            automation,
+            session_factory,
             kind=RunStatusDetailKind.DAILY_SANDBOX_LIMIT,
             detail=str(exc),
-            transient=True,
+        )
+        return
+    except LicenseLimitReachedError as exc:
+        logger.warning(
+            "Run skipped — the install's license does not allow it: %s",
+            exc,
+            extra=_log_ctx(),
+        )
+        # Not transient: nothing changes until the install has a license.
+        status_detail = make_run_status_detail(
+            phase=RunStatusPhase.DISPATCH,
+            kind=RunStatusDetailKind.LICENSE_LIMIT,
+            detail=str(exc),
+            transient=False,
             source="sandbox_api",
             operation="get_execution_context",
         )
@@ -1010,8 +1230,28 @@ async def _execute_run(
             session_factory=session_factory,
             properties={
                 "trigger_source": "dispatcher",
-                "skip_reason": "daily_sandbox_limit",
+                "skip_reason": "license_limit",
             },
+        )
+        return
+    except AgentProfileSandboxError as exc:
+        logger.warning(
+            "Sandbox refused for the run's agent profile: %s",
+            exc,
+            extra=_log_ctx(),
+        )
+        await _fail(
+            str(exc),
+            status_detail=make_run_status_detail(
+                phase=RunStatusPhase.DISPATCH,
+                kind=RunStatusDetailKind.UNKNOWN,
+                detail=str(exc),
+                transient=False,
+                source="sandbox_api",
+                operation="get_execution_context",
+                code=exc.code,
+                status_code=exc.status_code,
+            ),
         )
         return
     except SandboxProvisioningError as exc:
@@ -1080,6 +1320,17 @@ async def _execute_run(
     callback_url = f"{settings.resolved_base_url.rstrip('/')}/v1/runs/{run_id}/complete"
     env_vars = backend.build_env_vars()
     env_vars.update(automation_env_metadata(automation, run))
+    if backend.is_local_mode:
+        # Every local installation owns its rows as the same placeholder user
+        # (auth._get_local_user), so attribute conversations to the
+        # installation instead; never forward the shared placeholder.
+        installation_id = await get_automation_backend_distinct_id(
+            session_factory=session_factory
+        )
+        if installation_id:
+            env_vars["AUTOMATION_USER_ID"] = installation_id
+        else:
+            del env_vars["AUTOMATION_USER_ID"]
     inject_trace_context(env_vars)
     if lmnr_span_context := env_vars.get("LMNR_SPAN_CONTEXT"):
         env_vars["OPENHANDS_OBSERVABILITY_PARENT_SPAN_CONTEXT"] = lmnr_span_context
@@ -1131,11 +1382,42 @@ async def _execute_run(
     # automation toggle. If no secret is configured the feature is simply
     # disabled service-wide.
     kv_config = get_config().kv
+    run_token = None
+    outcome_token = None
     if kv_config.kv_secret:
-        env_vars["AUTOMATION_KV_TOKEN"] = create_kv_token(
+        run_token = create_kv_token(
             secret=kv_config.kv_secret,
             automation_id=automation.id,
             run_id=run.id,
+        )
+        outcome_token = create_kv_token(
+            secret=kv_config.kv_secret,
+            automation_id=automation.id,
+            run_id=run.id,
+            scope="outcomes",
+        )
+        env_vars["AUTOMATION_KV_TOKEN"] = run_token
+    env_vars.update(
+        outcome_run_env(
+            automation.factory_id,
+            automation.outcome_parsers,
+            settings.resolved_base_url,
+            outcome_token,
+        )
+    )
+
+    # A run of a factory's automation gets a token naming its factory. Local
+    # mode has no OpenHands server to verify the token, and without the service
+    # key there is nothing to sign it with. The run starts either way.
+    if automation.factory_id and settings.service_key and not settings.is_local_mode:
+        env_vars["AUTOMATION_FACTORY_TOKEN"] = create_factory_token(
+            settings.service_key,
+            org_id=automation.org_id,
+            factory_id=automation.factory_id,
+            automation_id=automation.id,
+            automation_name=automation.name,
+            run_id=run.id,
+            expires_in=timedelta(seconds=settings.factory_token_ttl_seconds),
         )
 
     # 5. Prepare tarball source and fetch runtime plugins into agent-server cache.
@@ -1329,12 +1611,25 @@ async def _execute_run(
                         transient=True,
                         code="finish_plugin_upload",
                     ) from exc
-            started = await backend.start_conversation(client, ctx, conversation_start)
+            try:
+                started = await backend.start_conversation(
+                    client, ctx, conversation_start
+                )
+            except ConversationStartUnavailable as exc:
+                # The sandbox's own agent server has no agent profiles.
+                if conversation_start.agent_profile_id is None:
+                    raise
+                raise ConversationStartError(
+                    f"{exc}. Only the OpenHands API can launch agent profile "
+                    f"{conversation_start.agent_profile_id}.",
+                    status_code=exc.status_code,
+                    code="agent_profile_unsupported",
+                ) from exc
             if started is not None:
                 _check_launched_profile(started, conversation_start.agent_profile_id)
         except ConversationStartUnavailable as exc:
-            # An app server without this contract: the runner creates the
-            # conversation as before, without the owner's agent profile.
+            # An app server without this contract, and no profile requested:
+            # the runner creates the conversation as before.
             logger.warning(
                 "conversation_start_fallback: %s",
                 exc,
@@ -1382,6 +1677,11 @@ async def _execute_run(
             timeout=effective_timeout,
             run_id=run_id,
             sandbox_id=ctx.sandbox_id,
+            # A plugin spec stores its manifest's setup script, which lives in
+            # the fetched plugin; the runtime bundle runs it via a root setup.sh.
+            setup_script_path=(
+                None if automation.plugin_spec else automation.setup_script_path
+            ),
         )
     except PermanentDispatchError as exc:
         logger.error(
@@ -1450,7 +1750,7 @@ async def _execute_run(
         # Align the watchdog deadline with it, plus margin so the bash
         # service's kill always fires first and verification finds a
         # concrete exit code instead of a still-running command.
-        await update_run_timeout_at(
+        still_running = await update_run_timeout_at(
             session_factory,
             run.id,
             utcnow()
@@ -1458,6 +1758,10 @@ async def _execute_run(
                 seconds=effective_timeout + get_config().sandbox.run_timeout_margin
             ),
         )
+        if not still_running and result.bash_command_id:
+            # Cancelled while the command was starting, before cancel_run
+            # could read its id. Stopping a finished command is a no-op.
+            await backend.stop_command(result.bash_command_id)
         logger.info(
             "Automation dispatched successfully, waiting for callback",
             extra=_log_ctx(sandbox_id=ctx.sandbox_id),
@@ -1493,6 +1797,10 @@ async def dispatch_pending_runs(
     Each run is dispatched as an ``asyncio.create_task`` so the
     dispatcher loop is not blocked by long-running automations.
 
+    When ``AUTOMATION_MAX_CONCURRENT_RUNS`` is set, at most that many runs are
+    admitted per poll; the rest stay PENDING (the table is the queue) and start
+    as slots free.
+
     Args:
         session_factory: Database session factory
         settings: Service settings for API access
@@ -1500,15 +1808,49 @@ async def dispatch_pending_runs(
         batch_size: Number of pending runs to fetch per poll (from config if None)
     """
     # Use config defaults if not provided
+    config = get_config()
     if batch_size is None:
-        config = get_config()
         batch_size = config.service.dispatcher_batch_size
+    max_concurrent = config.service.max_concurrent_runs
+
+    # Expire deferred runs past their max age on every poll, independent of
+    # available capacity: a poll that finds every slot occupied returns before
+    # claiming, so it must still reap aged deferred rows.
+    if config.service.defer_max_age_seconds > 0:
+        await expire_aged_deferred_runs(
+            session_factory,
+            max_age_seconds=config.service.defer_max_age_seconds,
+            status_detail=make_run_status_detail(
+                phase=RunStatusPhase.DISPATCH,
+                kind=RunStatusDetailKind.DEFER_EXPIRED,
+                detail="Deferred past the maximum deferral age",
+                transient=False,
+                source="automation_service",
+                operation="expire_deferred_run",
+            ),
+        )
 
     async with session_factory() as session:
+        capacity: int | None = None
+        if max_concurrent > 0:
+            # Serialize the count-and-claim across replicas so two simultaneous
+            # polls cannot each admit the full apparent capacity.
+            await _lock_dispatch_admission(session)
+            running = await count_running_runs(session)
+            capacity = max(0, max_concurrent - running)
+            if capacity == 0:
+                logger.debug(
+                    "At concurrency cap (%d RUNNING); not admitting more runs",
+                    running,
+                )
+                return []
+
         pending_runs = await _poll_pending_runs(session, batch_size)
 
         dispatched_runs = []
         for run in pending_runs:
+            if capacity is not None and len(dispatched_runs) >= capacity:
+                break
             run_id = str(run.id)
             automation_id = str(run.automation_id) if run.automation_id else None
             extra = log_extra(run_id=run_id, automation_id=automation_id)
@@ -1589,6 +1931,18 @@ async def _execute_run_safe(
                 source="automation_service",
                 operation="execute_run_task",
             ),
+        )
+        run.status = AutomationRunStatus.FAILED
+        run.error_detail = "Internal error"
+        await capture_automation_event(
+            "automation_run_failed",
+            automation=run.automation,
+            run=run,
+            session_factory=session_factory,
+            properties={
+                "trigger_source": "dispatcher",
+                "failure_kind": "dispatch_error",
+            },
         )
 
 

@@ -19,7 +19,7 @@ from openhands.automation.git_sync.serializer import (
     rebuild_tarball,
     serialize_automation,
 )
-from openhands.automation.models import Automation
+from openhands.automation.models import Automation, AutomationState
 
 
 def _make_tarball(files: dict[str, bytes]) -> bytes:
@@ -97,6 +97,21 @@ class TestComputeSlug:
 
 
 class TestSerializeAutomation:
+    def test_plugin_spec_config_and_pins_survive_export(self):
+        spec = {
+            "plugin": {"source": "github:OpenHands/extensions", "ref": "abc123"},
+            "config": {"repos": ["OpenHands/docs"]},
+            "required_plugins": [],
+        }
+        automation = _make_automation(
+            tarball_path="plugin-spec://runtime", plugin_spec=spec
+        )
+        files = serialize_automation(automation, None)
+        restored = deserialize_automation(files)
+        assert restored is not None
+        assert restored.fields["plugin_spec"] == spec
+        assert restored.tarball_bytes is None
+
     def test_internal_tarball_extracted_under_tarball_dir(self):
         automation = _make_automation()
         tarball_bytes = _make_tarball(
@@ -153,6 +168,18 @@ class TestSerializeAutomation:
 
         fields = yaml.safe_load(files["automation.yaml"])
         assert "description" not in fields
+
+    def test_keeping_activation_local_still_exports_a_draft(self):
+        # Arrange
+        automation = _make_automation(state=AutomationState.DRAFT, enabled=False)
+
+        # Act
+        files = serialize_automation(automation, None, keep_activation_local=True)
+
+        # Assert
+        fields = yaml.safe_load(files["automation.yaml"])
+        assert fields["state"] == "DRAFT"
+        assert fields["enabled"] is False
 
     def test_external_url_skips_tarball_dir(self):
         automation = _make_automation(tarball_path="https://example.com/x.tar.gz")

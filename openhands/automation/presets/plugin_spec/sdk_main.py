@@ -36,7 +36,8 @@ Common env vars:
   AUTOMATION_ID               - automation ID for observability correlation (optional)
   AUTOMATION_NAME             - automation name for observability correlation (optional)
   AUTOMATION_RUN_ID           - run ID for the callback payload (optional)
-  AUTOMATION_USER_ID          - owner user ID for observability attribution (optional)
+  AUTOMATION_USER_ID          - observability attribution ID (optional): the owner's
+                                user ID in cloud mode, this installation's ID in local mode
   AUTOMATION_ORG_ID           - owner org ID for observability context (optional)
   AUTOMATION_TRIGGER_SOURCE   - trigger source for observability context (optional)
   AUTOMATION_EVENT_PAYLOAD    - JSON with trigger info and event payload (optional)
@@ -57,6 +58,8 @@ import json
 import os
 import sys
 import uuid
+
+from outcome_prompt import outcome_secret_env
 
 
 def _detect_execution_mode(environ) -> tuple[str, str]:
@@ -339,6 +342,8 @@ with workspace_ctx as workspace:
         session_url = f"{api_url}/canvas/conversations/{conversation.id}"
         conversation.update_secrets({"AUTOMATION_SESSION_URL": session_url})
         print(f"  session URL: {session_url}")
+    if outcome_env := outcome_secret_env(os.environ):
+        conversation.update_secrets(outcome_env)
 
     try:
         print("  sending prompt")
