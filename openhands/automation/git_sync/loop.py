@@ -613,6 +613,13 @@ async def _validate_and_resolve_fields(
 
     if existing is not None and state == AutomationState.DRAFT != existing.state:
         raise ValueError("existing automations cannot be moved to draft state")
+    if existing is not None and existing.state == AutomationState.DRAFT != state:
+        # REST answers 409 for the same change: a draft artifact is activated
+        # only through the draft API, which validates and materializes it.
+        raise ValueError(
+            "draft automation artifacts must be dispatched or activated "
+            "through the draft API"
+        )
     if (
         raw_state is not None
         and raw_enabled is not None
@@ -627,7 +634,7 @@ async def _validate_and_resolve_fields(
         # Whether it runs is this org's call, whatever git says: an update
         # keeps the current status and a new folder starts INACTIVE. Applied
         # after the checks above so invalid values are still refused, and not
-        # to drafts, whose transitions are not an activation status.
+        # to drafts, which the checks above keep in DRAFT.
         state = existing.state if existing is not None else AutomationState.INACTIVE
         enabled = automation_state_enabled(state)
 
