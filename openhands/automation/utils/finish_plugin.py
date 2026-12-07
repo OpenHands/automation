@@ -7,6 +7,10 @@ but it does take plugins, and the agent server merges a plugin's hooks into the
 conversation. The service writes this plugin into the run's sandbox and passes
 its path with the run's plugins.
 
+The conversation keeps that path and loads the plugin again whenever the agent
+server restarts, so the plugin has to outlive a paused sandbox: it goes on the
+workspace volume, the only part of a sandbox that a pause and resume keeps.
+
 The hooks match the preset ones: reset a marker when the session starts, set
 it when the finish tool runs, and refuse to stop until it is set.
 """
@@ -23,9 +27,14 @@ FINISH_TOOL_REQUIRED_MESSAGE = (
 )
 
 
+# On the workspace volume, next to the project directory rather than inside it,
+# so it is not part of a checkout. /tmp is emptied when a paused sandbox resumes.
+FINISH_PLUGIN_BASE_DIR = "/workspace/.automation"
+
+
 def finish_plugin_dir(run_id: str) -> str:
     safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in run_id)
-    return f"/tmp/automation-{safe}-finish-required"
+    return f"{FINISH_PLUGIN_BASE_DIR}/automation-{safe}-finish-required"
 
 
 def finish_plugin_files(run_id: str) -> dict[str, bytes]:

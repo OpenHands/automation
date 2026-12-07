@@ -120,7 +120,7 @@ async def disable_automation(
 
             automation = await session.get(Automation, automation_id)
             if automation is not None:
-                await mark_git_sync_dirty(session, automation)
+                await mark_git_sync_dirty(session, automation, activation_only=True)
                 # The Core update above is invisible to the audit hook.
                 record_core_disable(session, automation)
 
@@ -188,6 +188,13 @@ async def skip_pending_runs_for_disabled_automation(
             completed_at=completed_at,
             error_detail="Automation disabled",
             status_detail=status_detail,
+            # These runs never start, so they must not keep holding their
+            # subject: later events would fold into them instead of opening a
+            # run once the automation is enabled again.
+            subject_released_at=case(
+                (AutomationRun.subject_key.is_not(None), completed_at),
+                else_=AutomationRun.subject_released_at,
+            ),
         )
     )
     return result.rowcount or 0
@@ -543,6 +550,7 @@ async def expire_aged_deferred_runs(
     *,
     max_age_seconds: int,
     status_detail: dict,
+    claim_grace_seconds: int = 0,
     limit: int = 100,
 ) -> int:
     """Terminally SKIP deferred runs whose max deferral age has passed.
@@ -552,6 +560,11 @@ async def expire_aged_deferred_runs(
     dispatch attempt, but a poll that finds every slot occupied returns before
     claiming, so a deferred run can sit PENDING indefinitely behind a full cap.
     This sweep reaps those rows on every poll regardless of available capacity.
+
+    A run is only reaped once its retry date is ``claim_grace_seconds`` old.
+    The last deferral is capped at the max age, so the run comes due at the
+    same moment it ages out; the grace lets a dispatch poll claim it for its
+    final attempt before the sweep, which runs first, takes it.
 
     Selects PENDING runs whose retry date and max age have both passed and
     updates them in one guarded statement, so a run cancelled or claimed
@@ -577,7 +590,8 @@ async def expire_aged_deferred_runs(
             .where(
                 AutomationRun.status == AutomationRunStatus.PENDING,
                 AutomationRun.deferred_until.is_not(None),
-                AutomationRun.deferred_until <= now,
+                AutomationRun.deferred_until
+                <= now - timedelta(seconds=claim_grace_seconds),
                 AutomationRun.created_at <= deadline,
             )
             .order_by(AutomationRun.created_at.asc())

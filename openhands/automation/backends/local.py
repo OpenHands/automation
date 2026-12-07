@@ -120,6 +120,7 @@ class LocalAgentServerBackend(ExecutionBackend):
     async def get_execution_context(
         self,
         client: httpx.AsyncClient,  # noqa: ARG002
+        agent_profile_id: str | None = None,  # noqa: ARG002
     ) -> ExecutionContext:
         """Return the pre-configured agent server context.
 

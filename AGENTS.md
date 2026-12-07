@@ -203,10 +203,10 @@ The dispatcher uses a **fire-and-forget** model. For each PENDING run:
 
 1. **Fetch per-user API key** — `get_api_key_for_automation_run()` mints a key via the service key
 2. **Resolve tarball** — Internal (`oh-internal://`) downloads from GCS; external (HTTP) URLs are downloaded inside the sandbox. A prompt or plugin preset tarball gets the service's current runner (`main.py`, `setup.sh`, `finish_tool_hook.py`) in place of the one baked in at creation (`with_current_preset_runner`); the stored tarball is not rewritten
-3. **Create sandbox** — `POST /api/v1/sandboxes` (Cloud API, Bearer token auth)
+3. **Create sandbox** — `POST /api/v1/sandboxes` (Cloud API, Bearer token auth); a run that selects an agent profile calls `POST /api/v1/sandboxes/start-with-agent-profile` instead, so the sandbox uses that profile's sandbox spec. An app server without that route answers 404/405 and the run fails without a sandbox
 4. **Wait for RUNNING** — Poll `GET /api/v1/sandboxes?id=<id>` until status=RUNNING
 5. **Upload/download tarball** — `POST /api/file/upload/<path>` (agent-server) or `curl` inside sandbox
-6. **Start the conversation through the app server** (cloud mode; prompt and plugin presets, plugin-spec conversation runs) — `POST /api/v1/app-conversations` with the run's `sandbox_id`, the automation's `agent_profile_id` (else the owner's active profile), the run tags and, for plugin runs, the plugins. Presets also pass a finish-required plugin the service writes into the sandbox and, when their runner supports it, the repositories the app server can clone (`selected_repository`, `additional_repositories`): those on a provider and host the owner is connected to, from `provider_tokens_set` in `GET /api/v1/settings`. The runner clones the rest, and all of them if that read fails. The app server applies the owner's profile, MCP servers and secrets as it does for a chat, and the service checks `launched_agent_profile`. An app server without this contract (a missing route or a body it cannot validate) logs `conversation_start_fallback` and the runner creates the conversation as before, unless the automation selected an agent profile: only the app server can launch one, so that run fails with `agent_profile_unsupported`. Any other refusal fails the run. Local mode and custom tarballs skip this step.
+6. **Start the conversation through the app server** (cloud mode; prompt and plugin presets, plugin-spec conversation runs) — `POST /api/v1/app-conversations` with the run's `sandbox_id`, the automation's `agent_profile_id` (else the owner's active profile), the run tags and, for plugin runs, the plugins. Presets also pass a finish-required plugin the service writes onto the sandbox's workspace volume (the conversation loads it again after a paused sandbox resumes) and, when their runner supports it, the repositories the app server can clone (`selected_repository`, `additional_repositories`): those on a provider and host the owner is connected to, from `provider_tokens_set` in `GET /api/v1/settings`. The runner clones the rest, and all of them if that read fails. The app server applies the owner's profile, MCP servers and secrets as it does for a chat, and the service checks `launched_agent_profile`. An app server without this contract (a missing route or a body it cannot validate) logs `conversation_start_fallback` and the runner creates the conversation as before, unless the automation selected an agent profile: only the app server can launch one, so that run fails with `agent_profile_unsupported`. Any other refusal fails the run. Local mode and custom tarballs skip this step.
 7. **Start entrypoint** — `POST /api/bash/start_bash_command` (agent-server)
    - Extracts tarball, runs the setup script (the automation's `setup_script_path`; the default root `setup.sh` is skipped when absent, any other path must exist), exports env vars, runs entrypoint. Plugin-spec runs always use the bundle's root `setup.sh` wrapper
    - Native Windows local mode (the run's work dir is a drive path): the agent-server runs commands with cmd.exe, so the tarball, a JSON spec (env vars + entrypoint) and `windows_runner.py` are uploaded into the work dir and `uv run --no-project python <runner> <spec>` does the same steps, running `setup.py` instead of `setup.sh`
@@ -484,6 +484,11 @@ path gained is the catalog contract the presets already had:
   back with a 200 (a draft test's hidden DRAFT artifact is not an install).
   The lookup is per member (`created_by_user_id`), not per org: another
   member enabling the same entry gets their own automation, running as them.
+  It also skips an install the member can no longer see (`visible_to`) or that
+  no longer runs for them (a manager moved it to run as themselves; a service
+  account counts only for a `manage_automations` caller), so they get a new
+  install. A re-enable that names a `visibility` or `run_as_user_id` the
+  install does not have is `409`, like a `factory_id` mismatch.
   `record_first_run_outcome` keys on the same value, so bundles get first-run
   telemetry for free.
 - **Preflight**: `POST /v1/validate` accepts `"endpoint": "/v1"`. It validates
@@ -577,6 +582,18 @@ exactly one org, the deterministic local org from `auth.py`'s
   disk, not against `state.content_hash`: a git-side edit leaves the DB row
   untouched, so a hash comparison would skip the write and strand the two
   versions.
+- **Keeping activation local**: with an org's `keep_activation_local` on
+  (`PUT /v1/git-sync/config`; default off, env default
+  `AUTOMATION_GIT_SYNC_KEEP_ACTIVATION_LOCAL`), whether an automation is ACTIVE
+  or INACTIVE stays out of the repo. A change that only switches it on or off
+  (`mark_git_sync_dirty(..., activation_only=True)`: the PATCH toggle and the
+  automatic disables) does not mark it dirty; the export omits `enabled` and
+  `state`; and the import keeps an existing automation's status and starts a
+  new folder INACTIVE, whatever the YAML says. Drafts are exempt from all
+  three: DRAFT exports, imports and validates as before. Turning the option
+  off marks the org's automations dirty, so the next cycle writes their
+  current status back; turning it on rewrites nothing, and activation lines
+  already in the repo are ignored until that automation is next exported.
 - Automations that predate git sync being switched on have no state row, and the
   export only reads dirty ones. `_backfill_missing_states` creates them (dirty)
   for the org at the start of every cycle, so the first sync exports everything
@@ -733,14 +750,41 @@ To bump the `openhands-sdk` / `openhands-workspace` pins by hand instead:
 3. Open a Conventional Commit PR (e.g. `fix: bump SDK to <ver>`) and squash-merge it —
    release-please handles the version bump and release.
 
-## SDK 1.63 dependency compatibility
+## Dependency release-age policy
 
-- Keep LiteLLM `>=1.108.3,<1.109` with SDK/workspace 1.63: LiteLLM 1.109
-  removed `litellm.llms.openai.chat.gpt_5_transformation`, which SDK imports
-  during startup. Keep the security floor `filelock>=4.2.1` when resolving.
-- SDK 1.63 requires Pydantic >=2.14.3. Its TypeAdapter uses TypeForm; use
-  pyright >=1.1.414 rather than ignoring Trigger argument errors or forcing
-  an incompatible Pydantic downgrade. Explicit TTLCache constructor generics
-  keep cachetools inference consistent with that checker.
+- Wait at least seven days after publication before adding or updating a
+  third-party npm or PyPI version, including transitive lockfile changes.
+  A weekly update schedule alone does not enforce this minimum age.
+- Keep Dependabot `cooldown.default-days: 7` for npm and Python version
+  updates, and preserve `tool.uv.exclude-newer = "7 days"` where configured.
+  Existing named first-party exceptions do not exempt their third-party
+  dependencies. Do not add broad exemptions or disable the cutoff to make a
+  resolver succeed.
+- Verify the exact version's publication/upload time from npm or PyPI metadata
+  (or artifact `upload-time` in `uv.lock`), not the package's creation date.
+  If age cannot be established, report the missing evidence rather than guess.
+- Security updates can bypass Dependabot cooldown. An urgent exception needs
+  explicit maintainer approval recorded in the PR with the package, version,
+  advisory/reason, and publication time. Agents must not grant themselves an
+  exception. Keep overrides narrow and remove temporary exceptions afterward.
+- Use the committed lock for reproducible installs; review newly resolved
+  artifacts before committing a lock update.
+
+Use uv >= 0.9.25 for this policy. Older versions cannot parse the boolean
+first-party exemptions and can discard the entire `[tool.uv]` table, including
+`required-version`. The committed lock rejects those versions; the Makefile
+also checks the version before syncing. Check `uv --version` before direct
+`uv sync` or `uv lock` use, especially when recreating a missing lock.
+
+## SDK dependency compatibility
+
+- `pyproject.toml` pins SDK/workspace 1.66.0 and declares LiteLLM
+  `>=1.108.3,<1.113`; `uv.lock` currently resolves LiteLLM 1.108.12. Check
+  the SDK's constraints when updating these dependencies, and keep the security
+  floor `filelock>=4.2.1` when resolving.
+- The lockfile currently resolves Pydantic 2.14.4. Use pyright >=1.1.414
+  rather than ignoring Trigger argument errors or forcing an incompatible
+  Pydantic downgrade. Explicit TTLCache constructor generics keep cachetools
+  inference consistent with that checker.
 - All-files pre-commit launches multiple pyright processes. On memory-constrained
   hosts, run whole-project `uv run pyright` once and lint checks sequentially.

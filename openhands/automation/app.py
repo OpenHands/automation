@@ -32,6 +32,7 @@ from openhands.automation.middleware import (
     TelemetryContextMiddleware,
 )
 from openhands.automation.observability import init_observability
+from openhands.automation.outcome_router import router as outcome_router
 from openhands.automation.preset_router import router as preset_router
 from openhands.automation.router import router
 from openhands.automation.scheduler import scheduler_loop
@@ -278,7 +279,7 @@ def _create_app() -> FastAPI:
         description=(
             "Scheduled and event-driven automation execution for OpenHands Cloud"
         ),
-        version="1.35.1",  # x-release-please-version
+        version="1.39.0",  # x-release-please-version
         lifespan=lifespan,
         docs_url=f"{base_path}/docs",
         openapi_url=f"{base_path}/openapi.json",
@@ -317,6 +318,7 @@ app.include_router(usage_router, prefix=_base_path)
 app.include_router(git_sync_router, prefix=_base_path)
 
 app.include_router(kv_router, prefix=_base_path)
+app.include_router(outcome_router, prefix=_base_path)
 app.include_router(router, prefix=_base_path)
 
 

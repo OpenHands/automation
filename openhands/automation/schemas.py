@@ -29,6 +29,19 @@ from openhands.automation.models import (
 from openhands.automation.observability_associations import (
     validate_observability_associations as validate_observability_association_exprs,
 )
+from openhands.automation.outcome_parsers import (
+    OutcomeParserDefinition,
+    validate_outcome_parsers,
+)
+from openhands.automation.outcome_shapes import TableColumn, check_table_columns
+from openhands.automation.outcome_values import (
+    MAX_OUTCOME_KEYS,
+    OutcomeGrain,
+    OutcomeSemantics,
+    OutcomeShape,
+    OutcomeValueType,
+    validate_outcome_key,
+)
 from openhands.automation.providers import (
     DEFAULT_VERIFIER,
     is_builtin_source,
@@ -622,6 +635,7 @@ class CreateAutomationRequest(BaseModel):
             "evaluated against the incoming event payload."
         ),
     )
+    outcome_parsers: list[OutcomeParserDefinition] | None = None
     tags: list[str] = Field(default_factory=list, description=TAGS_DESCRIPTION)
     factory_id: uuid.UUID | None = Field(
         default=None, description=FACTORY_ID_DESCRIPTION
@@ -721,6 +735,13 @@ class CreateAutomationRequest(BaseModel):
         cls, v: dict[str, str] | None
     ) -> dict[str, str] | None:
         return validate_observability_association_exprs(v)
+
+    @field_validator("outcome_parsers")
+    @classmethod
+    def validate_parser_definitions(
+        cls, value: list[OutcomeParserDefinition] | None
+    ) -> list[OutcomeParserDefinition] | None:
+        return validate_outcome_parsers(value)
 
     @field_validator("tags")
     @classmethod
@@ -830,6 +851,7 @@ class UpdateAutomationRequest(BaseModel):
             "evaluated against the incoming event payload."
         ),
     )
+    outcome_parsers: list[OutcomeParserDefinition] | None = None
     tags: list[str] | None = Field(
         default=None,
         description=f"{TAGS_DESCRIPTION} Replaces the whole list; [] clears it.",
@@ -910,6 +932,13 @@ class UpdateAutomationRequest(BaseModel):
         cls, v: dict[str, str] | None
     ) -> dict[str, str] | None:
         return validate_observability_association_exprs(v)
+
+    @field_validator("outcome_parsers")
+    @classmethod
+    def validate_parser_definitions(
+        cls, value: list[OutcomeParserDefinition] | None
+    ) -> list[OutcomeParserDefinition] | None:
+        return validate_outcome_parsers(value)
 
     @field_validator("tags")
     @classmethod
@@ -1340,6 +1369,7 @@ class AutomationResponse(BaseModel):
     plugin_spec: dict | None = None
     trigger: dict
     observability_associations: dict[str, str] | None = None
+    outcome_parsers: list[OutcomeParserDefinition] | None = None
     tags: list[str] = Field(default_factory=list)
     factory_id: uuid.UUID | None = None
     tarball_path: str
@@ -1370,8 +1400,92 @@ class AutomationListResponse(BaseModel):
     total: int
 
 
+class OutcomeKeyDefinition(BaseModel):
+    """A registered outcome key. Grows by optional fields, never by reshaping."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    value_type: OutcomeValueType = Field(alias="type")
+    semantics: OutcomeSemantics = Field(
+        default="increment",
+        description=(
+            "increment: every fact counts, which is how keys worked before "
+            "semantics existed. total: a fact is the total for one period, and "
+            "the latest report for a period replaces earlier ones."
+        ),
+    )
+    grain: OutcomeGrain | None = Field(
+        default=None,
+        description="The period size of a total. Required for a total, and only then.",
+    )
+    shape: OutcomeShape | None = Field(
+        default=None,
+        description=(
+            "A named contract for the value of a json key. table.v1: a table "
+            "whose columns the key declares. Every write is checked against it."
+        ),
+    )
+    columns: list[TableColumn] | None = Field(
+        default=None,
+        description="The columns of a table.v1 key. Required for it, and only then.",
+    )
+
+    @model_validator(mode="after")
+    def check_semantics(self) -> "OutcomeKeyDefinition":
+        self._check_shape()
+        if self.semantics == "total":
+            if self.grain is None:
+                raise ValueError("A total needs a grain: hour, day, week or month")
+            if self.value_type != "number":
+                raise ValueError("A total must be a number")
+        elif self.grain is not None:
+            raise ValueError("grain applies only to a total")
+        return self
+
+    def _check_shape(self) -> None:
+        if self.shape is None:
+            if self.columns is not None:
+                raise ValueError("columns apply only to a key with a shape")
+            return
+        if self.value_type != "json":
+            raise ValueError("A shape applies only to a json key")
+        if self.semantics != "increment":
+            raise ValueError("A key with a shape must use increment semantics")
+        if self.columns is None:
+            raise ValueError("A table.v1 key needs columns")
+        check_table_columns(self.columns)
+
+
 class FactoryCreate(BaseModel):
     """Request to create a factory."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=255)
+    outcome_keys: dict[str, OutcomeKeyDefinition] = Field(default_factory=dict)
+
+    @field_validator("outcome_keys")
+    @classmethod
+    def validate_outcome_keys(
+        cls, value: dict[str, OutcomeKeyDefinition]
+    ) -> dict[str, OutcomeKeyDefinition]:
+        if len(value) > MAX_OUTCOME_KEYS:
+            raise ValueError(f"At most {MAX_OUTCOME_KEYS} outcome keys are allowed")
+        for key in value:
+            validate_outcome_key(key)
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("name must not be blank")
+        return stripped
+
+
+class FactoryUpdate(BaseModel):
+    """Request to rename a factory."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -1386,13 +1500,10 @@ class FactoryCreate(BaseModel):
         return stripped
 
 
-class FactoryUpdate(FactoryCreate):
-    """Request to rename a factory."""
-
-
 class FactoryResponse(BaseModel):
     id: uuid.UUID
     name: str
+    outcome_keys: dict[str, OutcomeKeyDefinition] = Field(default_factory=dict)
     automation_count: int = Field(
         ..., description="Live (not soft-deleted) automations in this factory"
     )

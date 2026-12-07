@@ -22,7 +22,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import RedirectResponse
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -59,6 +59,7 @@ from openhands.automation.observability import (
     current_span_context,
     span,
 )
+from openhands.automation.outcome_parser_registry import validate_parser_registry
 from openhands.automation.plugin_secrets import preflight_secret_lookup
 from openhands.automation.plugin_specs import (
     AutomationPluginSource,
@@ -156,6 +157,7 @@ from openhands.automation.utils.tarball_validation import (
 from openhands.automation.utils.templates import (
     TEMPLATE_EXISTS_RESPONSE,
     find_existing_template_automation,
+    reject_template_install_conflict,
 )
 from openhands.automation.utils.timeout import default_automation_timeout
 from openhands.automation.utils.unhealthy import maybe_disable_unhealthy_automation
@@ -270,16 +272,20 @@ async def create_automation(
     """
     validate_agent_profile_combination(body.agent_profile_id, body.model)
     await authorize_factory_for_create(session, user, body.factory_id)
+    await validate_parser_registry(
+        session, user.org_id, body.factory_id, body.outcome_parsers
+    )
 
     # Enabling the same template twice returns the existing automation rather
     # than a duplicate. Before tarball validation, so a repeat enable costs one
     # query and leaves the new upload unreferenced rather than adopting it.
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user.org_id, user.user_id, body.template.id
+            session, user, body.template.id
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
+            reject_template_install_conflict(existing, user, body)
             response.status_code = status.HTTP_200_OK
             return AutomationResponse.model_validate(existing)
 
@@ -326,6 +332,9 @@ async def create_automation(
         preset_metadata=preset_metadata,
         trigger=body.trigger.model_dump(),
         observability_associations=body.observability_associations,
+        outcome_parsers=[parser.model_dump() for parser in body.outcome_parsers]
+        if body.outcome_parsers is not None
+        else None,
         tags=body.tags,
         factory_id=body.factory_id,
         tarball_path=body.tarball_path,
@@ -377,10 +386,11 @@ async def create_automation_from_plugin_spec(
     await authorize_factory_for_create(session, user, body.factory_id)
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user.org_id, user.user_id, body.template.id
+            session, user, body.template.id
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
+            reject_template_install_conflict(existing, user, body)
             response.status_code = status.HTTP_200_OK
             return AutomationResponse.model_validate(existing)
 
@@ -821,6 +831,13 @@ async def list_automations(
     factory_id: uuid.UUID | None = Query(
         default=None, description="Only automations in this factory"
     ),
+    in_factory: bool | None = Query(
+        default=None,
+        description=(
+            "True: only automations in a factory. False: only automations in "
+            "no factory. Omitted: both."
+        ),
+    ),
     user: AuthenticatedUser = Depends(_require_view_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> AutomationListResponse:
@@ -850,6 +867,10 @@ async def list_automations(
         base_query = base_query.where(Automation.user_id == run_as_user_id)
     if factory_id is not None:
         base_query = base_query.where(Automation.factory_id == factory_id)
+    if in_factory is True:
+        base_query = base_query.where(Automation.factory_id.is_not(None))
+    elif in_factory is False:
+        base_query = base_query.where(Automation.factory_id.is_(None))
 
     count_result = await session.execute(
         select(func.count()).select_from(base_query.subquery())
@@ -941,6 +962,21 @@ async def update_automation(
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="A draft automation cannot change its factory",
+            )
+    if auto.plugin_spec is not None and update_data.get("outcome_parsers") is not None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "A plugin-spec automation takes its outcomes from the plugin manifest, "
+            "not outcome_parsers",
+        )
+    if "outcome_parsers" in update_data or factory_changing:
+        parser_factory_id = update_data.get("factory_id", auto.factory_id)
+        if parser_factory_id is not None or not factory_changing:
+            await validate_parser_registry(
+                session,
+                user.org_id,
+                parser_factory_id,
+                update_data.get("outcome_parsers", auto.outcome_parsers),
             )
     # Same ownership check as create. Only a new value is checked: resending the
     # stored path cannot grant anything the row does not already have, and that
@@ -1238,7 +1274,15 @@ async def update_automation(
     # Note: updated_at is handled automatically by the model's onupdate=utcnow
     await session.flush()
     await session.refresh(auto)
-    await mark_git_sync_dirty(session, auto)
+    await mark_git_sync_dirty(
+        session,
+        auto,
+        # Nothing but an on/off switch: `enabled`/`state` and the disable
+        # bookkeeping derived from them above.
+        activation_only=not repos_requested
+        and update_data.keys()
+        <= {"enabled", "state", "disabled_reason", "disabled_detail", "disabled_at"},
+    )
     updated_fields = sorted(
         update_data.keys() | ({"repos"} if repos_requested else set())
     )
@@ -2118,6 +2162,14 @@ async def cancel_run(
             completed_at=now,
             error_detail="Cancelled by user",
             status_detail=None,
+            # A cancelled run never opens or continues its conversation, so it
+            # gives up its subject in this same update, sandbox or not. Left
+            # held, a run cancelled before it started would keep absorbing the
+            # subject's later events as turns it will never read.
+            subject_released_at=case(
+                (AutomationRun.subject_key.is_not(None), now),
+                else_=AutomationRun.subject_released_at,
+            ),
         )
     )
     db_result: CursorResult = await session.execute(stmt)  # type: ignore[assignment]
@@ -2140,15 +2192,10 @@ async def cancel_run(
     )
 
     # Clean up sandbox for runs that were RUNNING. Cancelling is explicit, so
-    # unlike `complete_run` the sandbox goes even when the run owns a subject
-    # -- but the subject is released with it, or the next event would pick this
-    # run and pay a lookup for a sandbox we just deleted. The key stays on the
-    # row as the record of what this run was about.
+    # unlike `complete_run` the sandbox goes even when the run owns a subject;
+    # the update above already released it. The key stays on the row as the
+    # record of what this run was about.
     if run.sandbox_id:
-        if run.subject_key and run.subject_released_at is None:
-            run.subject_released_at = utcnow()
-            await session.commit()
-
         from openhands.automation.config import get_settings
 
         settings = get_settings()

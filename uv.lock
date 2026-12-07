@@ -8,6 +8,14 @@ resolution-markers = [
     "python_full_version < '3.13'",
 ]
 
+[options]
+exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
+exclude-newer-span = "P7D"
+
+[options.exclude-newer-package]
+openhands-sdk = false
+openhands-workspace = false
+
 [[package]]
 name = "agent-client-protocol"
 version = "1.0.0"
@@ -363,15 +371,15 @@ wheels = [
 
 [[package]]
 name = "authlib"
-version = "1.9.9"
+version = "1.9.10"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
     { name = "joserfc" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/73/69/0215a1818edb1fb6b9dd59b8a3870601f11603b6db1f830ff3f3ea62612f/authlib-1.9.9.tar.gz", hash = "sha256:cca3dffa51c8d80d6df19aee2279e47219dc996f5a527c06ac2e39d0757c99ef", size = 184173, upload-time = "2026-11-17T20:35:21.058Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a9/7c/e1963d10d1d7203ca913a20e377893ec27489db27f5115f25ff50ef7b5bd/authlib-1.9.10.tar.gz", hash = "sha256:f7453c4a3f5975f94cc55223c4d48ff9c7d8d3b4e3d727ed2549edaeb9b85d50", size = 184323, upload-time = "2026-11-20T09:31:59.097Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ba/a5/e79946bc081bfd2e8c0c6125b5a6ae90f8d1541bb224cd7f16ccbb8e71d8/authlib-1.9.9-py2.py3-none-any.whl", hash = "sha256:0199649865fefb4304fc57683eaebb15614523073e41e09d98c72f3268ce5cbc", size = 267584, upload-time = "2026-11-17T20:35:19.249Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/93/a93953ac475b32552eed564d40632ff0ce1db4241a52d9cdcb16ae0480b7/authlib-1.9.10-py2.py3-none-any.whl", hash = "sha256:c62d10e1b23945c6d4c578a16170bfefe4879bd23d4be62edea494993dce70aa", size = 267693, upload-time = "2026-11-20T09:31:57.716Z" },
 ]
 
 [[package]]
@@ -1297,11 +1305,11 @@ wheels = [
 
 [[package]]
 name = "filelock"
-version = "4.2.12"
+version = "4.3.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/52/aa/8ccff8da9a27e089727fcffd3c5b61708383217e47eb1e1b8af37b1dd166/filelock-4.2.12.tar.gz", hash = "sha256:7e7da24d3ac39268b0f156e56870001de44886318f092f9d851e692f7114d6dd", size = 680837, upload-time = "2026-11-18T01:20:03.951Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b2/de/99f4266dc2b97503fe35af46d4bf54ea4d434bc322992103145c9de7da95/filelock-4.3.2.tar.gz", hash = "sha256:4f0a21c70447782453c06bb20a9863ee385ead1abaef22049af79289496851b3", size = 744182, upload-time = "2026-11-27T22:58:32.45Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8a/c9/eb6b6528c7edb958d4c24ac47a8b94113d9de36e4cfc6eecd599b1a4f349/filelock-4.2.12-py3-none-any.whl", hash = "sha256:21decfec02f116ed4c954433cdb31f28c3b346b784543177b6d7059da2702ee9", size = 222442, upload-time = "2026-11-18T01:20:02.439Z" },
+    { url = "https://files.pythonhosted.org/packages/d7/4f/6429bb372197194e65bb33885cd112c7008c2b9cf7496285874aa274e506/filelock-4.3.2-py3-none-any.whl", hash = "sha256:02a8801bc6b2a80921bf3d7895c63084d53bae2a3c86783adce5ae2b89a1825b", size = 244905, upload-time = "2026-11-27T22:58:31.01Z" },
 ]
 
 [[package]]
@@ -2553,7 +2561,7 @@ wheels = [
 
 [[package]]
 name = "openhands-automation"
-version = "1.35.1"
+version = "1.39.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
@@ -2621,9 +2629,9 @@ requires-dist = [
     { name = "google-cloud-storage", specifier = ">=2.18" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "jmespath", specifier = ">=1.0" },
-    { name = "litellm", specifier = ">=1.108.3,<1.111" },
-    { name = "openhands-sdk", specifier = "==1.63.1" },
-    { name = "openhands-workspace", specifier = "==1.63.1" },
+    { name = "litellm", specifier = ">=1.108.3,<1.113" },
+    { name = "openhands-sdk", specifier = "==1.66.0" },
+    { name = "openhands-workspace", specifier = "==1.66.0" },
     { name = "pg8000", specifier = ">=1.31" },
     { name = "prometheus-client", specifier = ">=0.19" },
     { name = "pydantic", specifier = ">=2" },
@@ -2656,10 +2664,11 @@ production = [{ name = "ddtrace", specifier = "==4.17.2" }]
 
 [[package]]
 name = "openhands-sdk"
-version = "1.63.1"
+version = "1.66.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "agent-client-protocol" },
+    { name = "authlib" },
     { name = "certifi" },
     { name = "deprecation" },
     { name = "fakeredis", extra = ["lua"] },
@@ -2681,14 +2690,14 @@ dependencies = [
     { name = "tree-sitter-bash" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/61/21/0a3c4bedbddaf4a4e84c396a6d21db46000e34bdc2a2d2f595c8c9679cd7/openhands_sdk-1.63.1.tar.gz", hash = "sha256:54cc3080d1680623493bf2ea1bd14af7a3a3adbc82dc30fa6d2e5e2b7be68da6", size = 877309, upload-time = "2026-11-20T08:17:54.235Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/74/b8/c7f1c3b4bc85c63b04626da9138a3aada746bc96cec2b3c4c47183c92790/openhands_sdk-1.66.0.tar.gz", hash = "sha256:871aff07053843ed549a16b7446ec0cfe6f553676132b7c1998b2313909dd55b", size = 890830, upload-time = "2026-12-02T14:40:21.065Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e5/e4/7a4f166db0ae7f216a8067fc6e098bbeb512787435d839cff16320166167/openhands_sdk-1.63.1-py3-none-any.whl", hash = "sha256:60272fcd01f3dd0175ff1489bf6dab83b2ef339792a959568c2ceb053472619a", size = 1034719, upload-time = "2026-11-20T08:17:49.982Z" },
+    { url = "https://files.pythonhosted.org/packages/c8/b0/cbd689ffa759d0f960dd0d128a2f77d77d6d274bb429d5abc5096540114a/openhands_sdk-1.66.0-py3-none-any.whl", hash = "sha256:c9c04c1d01790bbb2464cc7de6f9b466960634896a96f9ee9d2428ab7c1191d7", size = 1049348, upload-time = "2026-12-02T14:40:15.233Z" },
 ]
 
 [[package]]
 name = "openhands-workspace"
-version = "1.63.1"
+version = "1.66.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "certifi" },
@@ -2696,9 +2705,9 @@ dependencies = [
     { name = "openhands-sdk" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4c/1f/7ac3b3f76237f503880171de79e4b281758981852bffb666baebb214e78f/openhands_workspace-1.63.1.tar.gz", hash = "sha256:9c891b28c698c748ce32c0a0930836056eeb962e95bfb49eec5ce3165ee428f8", size = 30969, upload-time = "2026-11-20T08:17:56.471Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/5b/7c/d6276c3a5c9b1ae9db26e2b516c4ed604eca2d9fcb4c51e3cbb7d28ba506/openhands_workspace-1.66.0.tar.gz", hash = "sha256:1318a8a609efe8a369678ab426f9ce6eb5d79fc4680445fd451fd438c2b95c2e", size = 30981, upload-time = "2026-12-02T14:40:23.271Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/21/0f/fd848f6ae5f8d6b2fcb8cef4d22bb9b2009126ad1536a93d0ce8a45c960e/openhands_workspace-1.63.1-py3-none-any.whl", hash = "sha256:b3a48f611b5521fcf6cd2bc5e3a7681137d9ead06ed69f2631273b8e84a72f4d", size = 37982, upload-time = "2026-11-20T08:17:52.424Z" },
+    { url = "https://files.pythonhosted.org/packages/ce/91/0809394a6ee249a37da68cd2a5ab7a20aee2987811c4426e73bacf1b51ae/openhands_workspace-1.66.0-py3-none-any.whl", hash = "sha256:0e7e203f5d17aecddc9c49dec4151600a1240488976507cf65e56f80b275689d", size = 37985, upload-time = "2026-12-02T14:40:17.579Z" },
 ]
 
 [[package]]

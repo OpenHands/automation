@@ -10,6 +10,7 @@ from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     Enum,
     Float,
@@ -23,6 +24,11 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
+from openhands.automation.outcome_values import (
+    OutcomeGrain,
+    OutcomeSemantics,
+    OutcomeShape,
+)
 from openhands.automation.providers import DEFAULT_VERIFIER as DEFAULT_SIGNATURE_SCHEME
 from openhands.automation.utils import utcnow
 
@@ -95,6 +101,10 @@ class Factory(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     org_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    # key -> {"type": ...}; the object leaves room for more fields per key.
+    outcome_keys: Mapped[dict[str, dict[str, Any]]] = mapped_column(
+        JSON, nullable=False, default=dict, server_default=text("'{}'")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utcnow,
@@ -108,6 +118,24 @@ class Factory(Base):
         onupdate=utcnow,
         nullable=False,
     )
+
+    @property
+    def outcome_key_types(self) -> dict[str, str]:
+        return {key: spec["type"] for key, spec in (self.outcome_keys or {}).items()}
+
+    def outcome_semantics(
+        self, key: str
+    ) -> tuple[OutcomeSemantics, OutcomeGrain | None]:
+        """How the key's facts combine, and the period grain of a total."""
+        spec = (self.outcome_keys or {}).get(key, {})
+        return spec.get("semantics", "increment"), spec.get("grain")
+
+    def outcome_shape(
+        self, key: str
+    ) -> tuple[OutcomeShape | None, list[dict[str, Any]] | None]:
+        """The named shape of a json key and its table columns, if declared."""
+        spec = (self.outcome_keys or {}).get(key, {})
+        return spec.get("shape"), spec.get("columns")
 
 
 class Automation(Base):
@@ -174,6 +202,9 @@ class Automation(Base):
     # metadata names; values are JMESPath expressions evaluated against the
     # triggering event payload when an event run is created.
     observability_associations: Mapped[dict[str, str] | None] = mapped_column(
+        JSON, nullable=True
+    )
+    outcome_parsers: Mapped[list[dict[str, Any]] | None] = mapped_column(
         JSON, nullable=True
     )
 
@@ -271,6 +302,112 @@ class Automation(Base):
         "AutomationDisableEvent",
         back_populates="automation",
         cascade="all, delete-orphan",
+    )
+
+
+class AutomationOutcomeValue(Base):
+    """One typed automation outcome value submitted by a run or agent."""
+
+    __tablename__ = "automation_outcome_values"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    org_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    factory_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    automation_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    run_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    source: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="agent", server_default="agent"
+    )
+    key: Mapped[str] = mapped_column(String(100), nullable=False)
+    value_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    numeric_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    text_value: Mapped[str | None] = mapped_column(Text, nullable=True)
+    boolean_value: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    datetime_value: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    json_value: Mapped[Any | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        server_default=text("CURRENT_TIMESTAMP"),
+        nullable=False,
+    )
+    # When the fact counts: the start of its period (totals), the time it
+    # happened, or created_at. Reads bucket and filter on this, not created_at.
+    effective_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda context: context.get_current_parameters()["created_at"],
+        nullable=False,
+    )
+    # Facts with the same key and dedupe_key are one fact. Null never matches.
+    dedupe_key: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # A later total replaces an earlier one only with the same automation,
+    # period and dimensions. Stored with sorted keys so equal sets compare equal.
+    dimensions: Mapped[dict[str, str] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "source IN ('agent', 'user', 'platform')", name="outcome_source"
+        ),
+        CheckConstraint(
+            "length(key) BETWEEN 1 AND 100 AND "
+            "trim(key, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+            "0123456789_.-') = ''",
+            name="outcome_key",
+        ),
+        CheckConstraint(
+            " OR ".join(
+                f"(value_type = '{kind}' AND "
+                + " AND ".join(
+                    f"{column} IS {'NOT ' if column == selected else ''}NULL"
+                    for column in (
+                        "numeric_value",
+                        "text_value",
+                        "boolean_value",
+                        "datetime_value",
+                        "json_value",
+                    )
+                )
+                + ")"
+                for kind, selected in (
+                    ("number", "numeric_value"),
+                    ("string", "text_value"),
+                    ("boolean", "boolean_value"),
+                    ("datetime", "datetime_value"),
+                    ("json", "json_value"),
+                )
+            ),
+            name="outcome_typed_value",
+        ),
+        Index("ix_outcomes_factory_key_created", "factory_id", "key", "created_at"),
+        Index("ix_outcomes_org_factory_created", "org_id", "factory_id", "created_at"),
+        Index(
+            "ix_outcomes_factory_automation_created",
+            "factory_id",
+            "automation_id",
+            "created_at",
+        ),
+        Index("ix_outcomes_run_id", "run_id"),
+        Index(
+            "ix_outcomes_factory_key_effective",
+            "factory_id",
+            "key",
+            "effective_at",
+        ),
+        Index(
+            "ux_outcomes_dedupe_key",
+            "factory_id",
+            "key",
+            "dedupe_key",
+            unique=True,
+            postgresql_where=text("dedupe_key IS NOT NULL"),
+            sqlite_where=text("dedupe_key IS NOT NULL"),
+        ),
     )
 
 

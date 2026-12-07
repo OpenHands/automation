@@ -7,6 +7,7 @@ delete transaction and the foreign key's SET NULL are SQL behavior.
 
 import asyncio
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 import yaml
@@ -39,6 +40,7 @@ from openhands.automation.models import (
     Automation,
     AutomationChangeEvent,
     AutomationGitSyncState,
+    AutomationOutcomeValue,
     Factory,
 )
 from openhands.automation.utils import utcnow
@@ -399,6 +401,56 @@ async def test_admin_can_edit_an_automation_in_a_factory(async_client):
     assert response.json()["name"] == "Renamed"
 
 
+async def test_parsers_must_match_factory_registry_on_create_and_update(async_client):
+    factory = await _create_factory(
+        async_client, "Parser factory", outcome_keys={"score": {"type": "number"}}
+    )
+    parser = {"key": "score", "expression": "result.score", "value_type": "number"}
+    response = await async_client.post(
+        BASE, json=_raw_body("No factory", outcome_parsers=[parser])
+    )
+    assert response.status_code == 409
+
+    invalid = {**parser, "value_type": "string"}
+    response = await async_client.post(
+        BASE,
+        json=_raw_body(
+            "Wrong parser", factory_id=factory["id"], outcome_parsers=[invalid]
+        ),
+    )
+    assert response.status_code == 422
+
+    automation = await _create_automation(
+        async_client, "Parsed", factory_id=factory["id"], outcome_parsers=[parser]
+    )
+    assert automation["outcome_parsers"] == [parser]
+    url = f"{BASE}/{automation['id']}"
+    response = await async_client.patch(url, json={"outcome_parsers": [invalid]})
+    assert response.status_code == 422
+    response = await async_client.patch(url, json={"factory_id": None})
+    assert response.status_code == 200, response.text
+    fetched = (await async_client.get(url)).json()
+    assert fetched["factory_id"] is None
+    assert fetched["outcome_parsers"] == [parser]
+
+    mismatched = await _create_factory(
+        async_client, "Mismatched", outcome_keys={"score": {"type": "string"}}
+    )
+    response = await async_client.patch(url, json={"factory_id": mismatched["id"]})
+    assert response.status_code == 422
+    response = await async_client.patch(url, json={"factory_id": factory["id"]})
+    assert response.status_code == 200, response.text
+
+    optional = {**parser, "required": False}
+    created = await _create_automation(
+        async_client, "Optional", factory_id=factory["id"], outcome_parsers=[optional]
+    )
+    assert created["outcome_parsers"] == [optional]
+    response = await async_client.patch(url, json={"outcome_parsers": [optional]})
+    assert response.status_code == 200, response.text
+    assert (await async_client.get(url)).json()["outcome_parsers"] == [optional]
+
+
 async def test_each_factory_change_appears_in_the_change_audit(
     async_client, async_session
 ):
@@ -443,6 +495,31 @@ async def test_list_filters_by_factory(async_client):
     assert sorted(a["name"] for a in response.json()["automations"]) == ["A", "B"]
     assert [a["name"] for a in combined.json()["automations"]] == ["C"]
     assert other.json() == {"automations": [], "total": 0}
+
+
+async def test_list_filters_by_factory_membership(async_client):
+    factory = await _create_factory(async_client, "First")
+    for name, grouped in (("A", True), ("B", True), ("C", False)):
+        created = await _create_automation(async_client, name)
+        if grouped:
+            await async_client.patch(
+                f"{BASE}/{created['id']}", json={"factory_id": factory["id"]}
+            )
+
+    grouped = await async_client.get(BASE, params={"in_factory": "true"})
+    ungrouped = await async_client.get(BASE, params={"in_factory": "false"})
+    everything = await async_client.get(BASE)
+    contradiction = await async_client.get(
+        BASE, params={"in_factory": "false", "factory_id": factory["id"]}
+    )
+
+    assert ungrouped.status_code == 200, ungrouped.text
+    assert [a["name"] for a in ungrouped.json()["automations"]] == ["C"]
+    assert ungrouped.json()["total"] == 1
+    assert sorted(a["name"] for a in grouped.json()["automations"]) == ["A", "B"]
+    assert grouped.json()["total"] == 2
+    assert everything.json()["total"] == 3
+    assert contradiction.json() == {"automations": [], "total": 0}
 
 
 async def test_list_filter_excludes_soft_deleted_automations(
@@ -923,6 +1000,31 @@ def test_local_api_key_holds_manage_automations():
     assert "manage_automations" in _get_local_user().permissions
 
 
+async def test_plugin_spec_automation_rejects_outcome_parsers_on_patch(
+    async_client, async_session
+):
+    factory = await _create_factory(
+        async_client, "Parser factory", outcome_keys={"score": {"type": "number"}}
+    )
+    parser = {"key": "score", "expression": "result.score", "value_type": "number"}
+    automation = _automation_row(
+        "Plugin spec",
+        factory_id=uuid.UUID(factory["id"]),
+        tarball_path="plugin-spec://runtime",
+        plugin_spec={"plugin": {"source": "github:example/plugin"}, "config": {}},
+    )
+    async_session.add(automation)
+    await async_session.flush()
+    url = f"{BASE}/{automation.id}"
+
+    response = await async_client.patch(url, json={"outcome_parsers": [parser]})
+    assert response.status_code == 422, response.text
+    assert "plugin manifest" in response.text
+
+    cleared = await async_client.patch(url, json={"outcome_parsers": None})
+    assert cleared.status_code == 200, cleared.text
+
+
 # --- Git Sync ---
 
 
@@ -938,7 +1040,9 @@ def test_git_sync_export_does_not_write_the_factory():
 async def test_git_sync_update_leaves_the_factory_unchanged(
     async_session: AsyncSession,
 ):
-    factory = Factory(org_id=TEST_ORG_ID, name="First")
+    factory = Factory(
+        org_id=TEST_ORG_ID, name="First", outcome_keys={"score": {"type": "number"}}
+    )
     async_session.add(factory)
     await async_session.flush()
     files = serialize_automation(_automation_row("Synced", id=uuid.uuid4()), None)
@@ -962,6 +1066,9 @@ async def test_git_sync_update_leaves_the_factory_unchanged(
 
     changed = yaml.safe_load(files["automation.yaml"].decode())
     changed["name"] = "Renamed in git"
+    changed["outcome_parsers"] = [
+        {"key": "score", "expression": "result.score", "value_type": "number"}
+    ]
     changed_files = {**files, "automation.yaml": yaml.safe_dump(changed).encode()}
     changed_deserialized = deserialize_automation(changed_files)
     assert changed_deserialized is not None
@@ -973,3 +1080,178 @@ async def test_git_sync_update_leaves_the_factory_unchanged(
 
     assert automation.name == "Renamed in git"
     assert automation.factory_id == factory.id
+
+    assert automation.outcome_parsers == changed["outcome_parsers"]
+    exported = serialize_automation(automation, None)
+    assert (
+        yaml.safe_load(exported["automation.yaml"])["outcome_parsers"]
+        == changed["outcome_parsers"]
+    )
+
+
+async def test_platform_prefix_and_invalid_keys_are_rejected_with_422(async_client):
+    rejected = await async_client.post(
+        FACTORIES,
+        json={
+            "name": "Reserved",
+            "outcome_keys": {"platform.cost": {"type": "number"}},
+        },
+    )
+    assert rejected.status_code == 422, rejected.text
+
+    created = await _create_factory(async_client, "Keys")
+    url = f"{FACTORIES}/{created['id']}/outcome-keys"
+    for key in ("platform.cost", "Platform.Cost", "bad%20key"):
+        put = await async_client.put(f"{url}/{key}", json={"type": "number"})
+        assert put.status_code == 422, (key, put.text)
+        delete = await async_client.delete(f"{url}/{key}")
+        assert delete.status_code == 422, (key, delete.text)
+    assert (await async_client.get(url)).json() == {}
+
+
+# --- outcome keys ---
+
+
+NUMBER_KEY = {
+    "type": "number",
+    "semantics": "increment",
+    "grain": None,
+    "shape": None,
+    "columns": None,
+}
+
+
+async def test_outcome_keys_are_managed_as_subresource(async_client):
+    created = await _create_factory(async_client, "Software Factory")
+    url = f"{FACTORIES}/{created['id']}"
+
+    assert (await async_client.get(f"{url}/outcome-keys")).json() == {}
+
+    added = await async_client.put(f"{url}/outcome-keys/score", json={"type": "number"})
+    assert added.status_code == 200, added.text
+    assert added.json()["outcome_keys"] == {"score": NUMBER_KEY}
+    assert (await async_client.get(f"{url}/outcome-keys")).json() == {
+        "score": NUMBER_KEY
+    }
+
+    renamed = await async_client.patch(url, json={"name": "Renamed"})
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["name"] == "Renamed"
+    assert renamed.json()["outcome_keys"] == {"score": NUMBER_KEY}
+
+    rejected = await async_client.patch(
+        url, json={"name": "Renamed", "outcome_keys": {"score": {"type": "string"}}}
+    )
+    assert rejected.status_code == 422, rejected.text
+
+    removed = await async_client.delete(f"{url}/outcome-keys/score")
+    assert removed.status_code == 204, removed.text
+    assert (await async_client.get(f"{url}/outcome-keys")).json() == {}
+
+
+async def test_outcome_until_is_exclusive_so_adjacent_windows_do_not_overlap(
+    async_client, async_session
+):
+    created = await _create_factory(
+        async_client, "Windows", outcome_keys={"score": {"type": "number"}}
+    )
+    boundary = datetime(2026, 11, 10, tzinfo=UTC)
+    for created_at in (
+        datetime(2026, 11, 9, 12, tzinfo=UTC),
+        boundary,
+        datetime(2026, 11, 10, 12, tzinfo=UTC),
+    ):
+        async_session.add(
+            AutomationOutcomeValue(
+                org_id=TEST_ORG_ID,
+                factory_id=uuid.UUID(created["id"]),
+                source="user",
+                key="score",
+                value_type="number",
+                numeric_value=1.0,
+                created_at=created_at,
+            )
+        )
+    await async_session.commit()
+    reads = f"{FACTORIES}/{created['id']}/outcomes"
+    previous = {"since": "2026-11-03T00:00:00Z", "until": boundary.isoformat()}
+    current = {"since": boundary.isoformat(), "until": "2026-11-17T00:00:00Z"}
+
+    for route, field in (("values", "total"), ("aggregate", "count")):
+        extra = {"key": "score", "operation": "count"} if route == "aggregate" else {}
+        before = await async_client.get(
+            f"{reads}/{route}", params={**previous, **extra}
+        )
+        after = await async_client.get(f"{reads}/{route}", params={**current, **extra})
+        assert before.json()[field] == 1, (route, before.text)
+        assert after.json()[field] == 2, (route, after.text)
+
+
+async def test_used_outcome_key_cannot_be_retyped_or_removed(
+    async_client, async_session
+):
+    created = await _create_factory(
+        async_client, "Software Factory", outcome_keys={"score": {"type": "number"}}
+    )
+    factory_id = uuid.UUID(created["id"])
+    automation = _automation_row(
+        "Member",
+        factory_id=factory_id,
+        outcome_parsers=[
+            {"key": "score", "expression": "result.score", "value_type": "number"}
+        ],
+    )
+    async_session.add(automation)
+    await async_session.flush()
+    async_session.add(
+        AutomationOutcomeValue(
+            org_id=TEST_ORG_ID,
+            factory_id=factory_id,
+            automation_id=automation.id,
+            source="user",
+            key="score",
+            value_type="number",
+            numeric_value=1.0,
+        )
+    )
+    await async_session.commit()
+    url = f"{FACTORIES}/{created['id']}/outcome-keys/score"
+
+    retyped = await async_client.put(url, json={"type": "string"})
+    removed = await async_client.delete(url)
+
+    assert retyped.status_code == 409, retyped.text
+    assert removed.status_code == 409, removed.text
+    assert (
+        await async_client.get(f"{FACTORIES}/{created['id']}/outcome-keys")
+    ).json() == {"score": NUMBER_KEY}
+
+
+async def test_git_sync_import_rejects_outcome_parsers_on_a_plugin_spec(
+    async_session: AsyncSession,
+):
+    row = _automation_row(
+        "Plugin spec",
+        id=uuid.uuid4(),
+        tarball_path="plugin-spec://runtime",
+        plugin_spec={"plugin": {"source": "github:example/plugin"}, "config": {}},
+    )
+    files = serialize_automation(row, None)
+    fields = yaml.safe_load(files["automation.yaml"].decode())
+    fields["outcome_parsers"] = [
+        {"key": "score", "expression": "result.score", "value_type": "number"}
+    ]
+    files = {**files, "automation.yaml": yaml.safe_dump(fields).encode()}
+    deserialized = deserialize_automation(files)
+    assert deserialized is not None
+
+    with pytest.raises(ValueError, match="not allowed with 'plugin_spec'"):
+        await _create_automation_from_git(
+            async_session,
+            _Owner(TEST_USER_ID, TEST_ORG_ID),
+            "plugin-spec",
+            deserialized,
+            files,
+            "head-1",
+            [],
+        )
