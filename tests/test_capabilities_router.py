@@ -281,6 +281,25 @@ class TestGetCapabilities:
         assert body["valid"] is True
         assert body["sampleEventMatched"] is True
 
+    async def test_the_cost_cap_is_advertised_only_in_cloud_mode(
+        self, async_client, ready_deployment, monkeypatch
+    ):
+        """Only an app server start can apply and verify max_budget_per_run."""
+        monkeypatch.delenv("AUTOMATION_AGENT_SERVER_URL", raising=False)
+        clear_config_cache()
+
+        body = (await async_client.get(CAPABILITIES_URL)).json()
+
+        assert "maxBudgetPerRun" in body["features"]
+
+        monkeypatch.setenv("AUTOMATION_AGENT_SERVER_URL", "http://localhost:3000")
+        clear_config_cache()
+
+        body = (await async_client.get(CAPABILITIES_URL)).json()
+
+        assert body["ready"] is True
+        assert "maxBudgetPerRun" not in body["features"]
+
     async def test_outcomes_are_advertised_only_when_kv_is_configured(
         self, async_client, ready_deployment, monkeypatch
     ):

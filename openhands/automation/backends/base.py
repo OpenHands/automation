@@ -49,6 +49,9 @@ class ConversationStart:
     # ``{"repository", "git_provider", "branch"}``. It then runs their setup and
     # loads their skills and instruction files, as for a chat.
     repositories: list[dict[str, Any]] = field(default_factory=list)
+    # Hard ceiling in USD on the conversation's accumulated LLM cost, sent as
+    # the start request's top-level ``max_budget_per_run``. None sends nothing.
+    max_budget_per_run: float | None = None
 
 
 @dataclass

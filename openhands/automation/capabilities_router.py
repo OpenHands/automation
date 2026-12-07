@@ -141,6 +141,12 @@ async def get_capabilities(
         features.append("webhookDelivery")
     if config.kv.enabled:
         features.extend(["kvStore", "outcomes"])
+    # A prompt preset can carry max_budget_per_run. Cloud mode only: the cap is
+    # applied where the app server starts the conversation and read back from
+    # the agent server, so local mode fails capped runs. Each run still checks
+    # that the OpenHands API applied it, and fails rather than run uncapped.
+    if not config.service.is_local_mode:
+        features.append("maxBudgetPerRun")
 
     return CapabilitiesResponse(
         ready=True,

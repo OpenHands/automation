@@ -13,6 +13,8 @@ from pydantic import (
     Discriminator,
     Field,
     Tag,
+    TypeAdapter,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -596,6 +598,81 @@ def continue_conversation_keep_alive(
     return True
 
 
+MAX_BUDGET_PER_RUN_DESCRIPTION = (
+    "Hard ceiling in USD on the accumulated LLM cost of each run's conversation. "
+    "Prompt preset automations only, and not with an event trigger whose "
+    "destination is continue_conversation. The agent server checks it after "
+    "every agent step, so the final step can overshoot it; a run that reaches "
+    "it fails with MaxBudgetReached. A run is dispatched only after the agent "
+    "server confirms the cap, so a deployment that cannot apply it fails the "
+    "run instead of running it uncapped. Null means no cap."
+)
+MAX_BUDGET_PER_RUN_PRESET_ERROR = (
+    "max_budget_per_run is supported only on prompt preset automations"
+)
+MAX_BUDGET_PER_RUN_CONTINUE_CONVERSATION_ERROR = (
+    "max_budget_per_run cannot be combined with an event trigger whose "
+    "destination is continue_conversation: later events are delivered as turns "
+    "of an existing conversation, which the cap cannot be applied to or verified on"
+)
+
+
+def max_budget_per_run_field() -> Any:
+    """The cap's field, with the agent server's own constraints."""
+    return Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description=MAX_BUDGET_PER_RUN_DESCRIPTION,
+    )
+
+
+_MAX_BUDGET_PER_RUN_ADAPTER: TypeAdapter[float | None] = TypeAdapter(
+    Annotated[float | None, Field(gt=0, allow_inf_nan=False)]
+)
+
+
+def validate_max_budget_per_run(value: Any) -> float | None:
+    """A cap from outside the API (git sync), with the API's constraints.
+
+    Raises ValueError, so git sync skips the directory like any invalid field.
+    """
+    try:
+        return _MAX_BUDGET_PER_RUN_ADAPTER.validate_python(value)
+    except ValidationError as exc:
+        raise ValueError(
+            "max_budget_per_run must be a positive finite number or null"
+        ) from exc
+
+
+def max_budget_per_run_conflict(
+    max_budget_per_run: float | None,
+    *,
+    trigger: Trigger | dict[str, Any] | None,
+    preset_type: Any = "prompt",
+    plugin_spec: Any = None,
+) -> str | None:
+    """Why an automation cannot carry ``max_budget_per_run``, or None.
+
+    Only a prompt preset's run starts a fresh conversation through the app
+    server, where the cap is set and then read back before the prompt is sent.
+    A continued conversation receives later events as turns, without a start.
+    """
+    if max_budget_per_run is None:
+        return None
+    if preset_type != "prompt" or plugin_spec is not None:
+        return MAX_BUDGET_PER_RUN_PRESET_ERROR
+    if isinstance(trigger, EventTrigger):
+        destination: Any = trigger.destination
+    elif isinstance(trigger, dict):
+        destination = trigger.get("destination")
+    else:
+        destination = None
+    if destination == "continue_conversation":
+        return MAX_BUDGET_PER_RUN_CONTINUE_CONVERSATION_ERROR
+    return None
+
+
 class CreateAutomationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -813,6 +890,15 @@ class UpdateAutomationRequest(BaseModel):
     agent_profile_id: uuid.UUID | None = Field(
         default=None,
         description="Agent profile selected for this automation.",
+    )
+    max_budget_per_run: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            f"{MAX_BUDGET_PER_RUN_DESCRIPTION} Omit to leave it unchanged; null "
+            "removes it. Runs already created keep the cap they were created with."
+        ),
     )
     visibility: AutomationVisibility | None = Field(
         default=None, description=VISIBILITY_DESCRIPTION
@@ -1354,6 +1440,7 @@ class TelemetryConsentResponse(BaseModel):
 
 class AutomationResponse(BaseModel):
     agent_profile_id: uuid.UUID | None = None
+    max_budget_per_run: float | None = None
     id: uuid.UUID
     user_id: uuid.UUID
     run_as_kind: AutomationRunAsKind = AutomationRunAsKind.USER
@@ -1663,6 +1750,8 @@ class AutomationRunResponse(BaseModel):
     deferred_until: UtcDatetime | None = None
     conversation_id: str | None
     cost: float | None = None
+    # The cap the run was created with; null for an uncapped run.
+    max_budget_per_run: float | None = None
     timeout_at: UtcDatetime | None
     sandbox_id: str | None
     bash_command_id: str | None = None

@@ -393,6 +393,11 @@ class CloudSandboxBackend(ExecutionBackend):
             body["conversation_id"] = start.conversation_id
         if start.plugins:
             body["plugins"] = start.plugins
+        if start.max_budget_per_run is not None:
+            # An app server that predates the field may drop it silently; the
+            # dispatcher reads the cap back from the agent server before the
+            # prompt is sent.
+            body["max_budget_per_run"] = start.max_budget_per_run
         if start.repositories:
             primary, *others = start.repositories
             body["selected_repository"] = primary["repository"]

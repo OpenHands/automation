@@ -551,6 +551,8 @@ async def _materialize_prompt_draft(
         "entrypoint": _get_preset_entrypoint(),
         "timeout": default_automation_timeout(body.timeout),
         "keep_alive": body.keep_alive,
+        # The draft's test run spends what the published automation would.
+        "max_budget_per_run": body.max_budget_per_run,
     }
 
 

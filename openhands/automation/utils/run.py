@@ -233,6 +233,7 @@ async def create_pending_run(
             telemetry_distinct_id or automation.telemetry_distinct_id
         ),
         observability_parent_span_context=observability_parent_span_context,
+        max_budget_per_run=automation.max_budget_per_run,
     )
     session.add(run)
 
@@ -389,6 +390,23 @@ async def update_run_resolved_runtime(
             await session.commit()
     except Exception:
         logger.exception("Failed to update resolved_runtime for run %s", run_id)
+
+
+async def record_run_metadata(
+    session_factory: async_sessionmaker[AsyncSession],
+    run_id: uuid.UUID,
+    values: dict[str, Any],
+) -> None:
+    """Merge ``values`` into a run's ``run_metadata`` (best effort)."""
+    try:
+        async with session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            if run is None:
+                return
+            run.run_metadata = {**(run.run_metadata or {}), **values}
+            await session.commit()
+    except Exception:
+        logger.exception("Failed to update run_metadata for run %s", run_id)
 
 
 async def update_run_timeout_at(
