@@ -188,6 +188,13 @@ async def skip_pending_runs_for_disabled_automation(
             completed_at=completed_at,
             error_detail="Automation disabled",
             status_detail=status_detail,
+            # These runs never start, so they must not keep holding their
+            # subject: later events would fold into them instead of opening a
+            # run once the automation is enabled again.
+            subject_released_at=case(
+                (AutomationRun.subject_key.is_not(None), completed_at),
+                else_=AutomationRun.subject_released_at,
+            ),
         )
     )
     return result.rowcount or 0
