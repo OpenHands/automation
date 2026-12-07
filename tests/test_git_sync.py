@@ -1639,6 +1639,40 @@ class TestKeepActivationLocal:
         assert fields["enabled"] is True
         assert fields["state"] == "ACTIVE"
 
+    async def test_turning_it_off_keeps_the_local_status_of_an_edited_automation(
+        self,
+        dual_db_session_factory,
+        file_store,
+        git_settings,
+        service_settings,
+        origin,
+    ):
+        """A file exported before the option was on still carries the old
+        status. Importing its pending edit must not bring that status back:
+        the status kept locally is the one the repo is brought in line with."""
+        # Arrange
+        factory = dual_db_session_factory
+        automation_id = await _create_internal_automation(factory, file_store)
+        await self._sync(factory, git_settings, service_settings)
+        keep_local = await self._save_option(factory, True)
+        await self._sync(factory, keep_local, service_settings)
+        await _disable_after_a_permanent_error(factory, automation_id)
+        self._edit_in_git(origin, "my-first-automation", timeout=800)
+        assert self._committed_fields(origin)["enabled"] is True
+
+        # Act
+        synced = await self._save_option(factory, False)
+        await self._sync(factory, synced, service_settings)
+
+        # Assert
+        async with factory() as session:
+            automation = await session.get(Automation, automation_id)
+        assert automation.timeout == 800
+        assert automation.enabled is False
+        fields = self._committed_fields(origin)
+        assert fields["timeout"] == 800
+        assert fields["enabled"] is False
+
     async def test_an_api_edit_made_after_turning_it_off_still_wins(
         self, dual_db_session_factory, file_store, service_settings, origin
     ):

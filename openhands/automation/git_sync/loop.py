@@ -952,7 +952,11 @@ async def _import_from_git(
                         head,
                         pending_storage_deletes,
                         commit_author,
-                        keep_activation_local,
+                        # A cleared hash means the option was just turned off
+                        # (`_forgotten_exports`): the file still carries the
+                        # status from before it was on, and the status kept
+                        # locally is the one the repo is brought in line with.
+                        keep_activation_local or state.content_hash is None,
                     )
         except (ValidationError, ValueError) as e:
             del pending_storage_deletes[pending_snapshot:]
