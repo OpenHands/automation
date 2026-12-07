@@ -814,6 +814,9 @@ async def _acquire_execution_context(
                 extra=log_ctx,
             )
             await asyncio.sleep(delay)
+            if not await run_is_running(session_factory, run.id):
+                logger.info("Run no longer RUNNING after retry backoff", extra=log_ctx)
+                return None
             attempt += 1
 
     if not await run_is_running(session_factory, run.id):

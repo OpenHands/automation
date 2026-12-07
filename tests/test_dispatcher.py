@@ -3712,6 +3712,46 @@ class TestExecuteRunProvisioningRetry:
         assert updated.error_detail == error
         assert updated.status_detail is None
 
+    @pytest.mark.parametrize(
+        "terminal_status", [AutomationRunStatus.CANCELLED, AutomationRunStatus.FAILED]
+    )
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_no_retry_if_run_becomes_terminal_during_backoff(
+        self,
+        mock_execute,
+        async_session_factory,
+        mock_settings,
+        mock_client,
+        terminal_status,
+    ):
+        run, run_id = await self._make_running_run(async_session_factory)
+        request = httpx.Request("POST", "https://api.test/api/v1/sandboxes")
+        unavailable = httpx.HTTPStatusError(
+            "unavailable", request=request, response=httpx.Response(503)
+        )
+        backend = self._backend([unavailable, self._ctx()])
+
+        async def backoff(_delay):
+            await self._set_status(
+                async_session_factory, run_id, terminal_status, "Stopped during backoff"
+            )
+
+        with (
+            patch("openhands.automation.dispatcher.get_backend", return_value=backend),
+            patch(
+                "openhands.automation.dispatcher.asyncio",
+                SimpleNamespace(sleep=backoff),
+            ),
+        ):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        backend.get_execution_context.assert_awaited_once()
+        mock_execute.assert_not_awaited()
+        updated = await self._load(async_session_factory, run_id)
+        assert updated.status == terminal_status
+        assert updated.error_detail == "Stopped during backoff"
+        assert updated.sandbox_id is None
+
     @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
     async def test_cancel_during_provisioning_releases_sandbox(
         self, mock_execute, async_session_factory, mock_settings, mock_client
