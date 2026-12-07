@@ -484,6 +484,11 @@ path gained is the catalog contract the presets already had:
   back with a 200 (a draft test's hidden DRAFT artifact is not an install).
   The lookup is per member (`created_by_user_id`), not per org: another
   member enabling the same entry gets their own automation, running as them.
+  It also skips an install the member can no longer see (`visible_to`) or that
+  no longer runs for them (a manager moved it to run as themselves; a service
+  account counts only for a `manage_automations` caller), so they get a new
+  install. A re-enable that names a `visibility` or `run_as_user_id` the
+  install does not have is `409`, like a `factory_id` mismatch.
   `record_first_run_outcome` keys on the same value, so bundles get first-run
   telemetry for free.
 - **Preflight**: `POST /v1/validate` accepts `"endpoint": "/v1"`. It validates

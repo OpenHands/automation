@@ -157,6 +157,7 @@ from openhands.automation.utils.tarball_validation import (
 from openhands.automation.utils.templates import (
     TEMPLATE_EXISTS_RESPONSE,
     find_existing_template_automation,
+    reject_template_install_conflict,
 )
 from openhands.automation.utils.timeout import default_automation_timeout
 from openhands.automation.utils.unhealthy import maybe_disable_unhealthy_automation
@@ -280,10 +281,11 @@ async def create_automation(
     # query and leaves the new upload unreferenced rather than adopting it.
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user.org_id, user.user_id, body.template.id
+            session, user, body.template.id
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
+            reject_template_install_conflict(existing, user, body)
             response.status_code = status.HTTP_200_OK
             return AutomationResponse.model_validate(existing)
 
@@ -384,10 +386,11 @@ async def create_automation_from_plugin_spec(
     await authorize_factory_for_create(session, user, body.factory_id)
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user.org_id, user.user_id, body.template.id
+            session, user, body.template.id
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
+            reject_template_install_conflict(existing, user, body)
             response.status_code = status.HTTP_200_OK
             return AutomationResponse.model_validate(existing)
 
