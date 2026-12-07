@@ -771,14 +771,15 @@ first-party exemptions and can discard the entire `[tool.uv]` table, including
 also checks the version before syncing. Check `uv --version` before direct
 `uv sync` or `uv lock` use, especially when recreating a missing lock.
 
-## SDK 1.63 dependency compatibility
+## SDK dependency compatibility
 
-- Keep LiteLLM `>=1.108.3,<1.109` with SDK/workspace 1.63: LiteLLM 1.109
-  removed `litellm.llms.openai.chat.gpt_5_transformation`, which SDK imports
-  during startup. Keep the security floor `filelock>=4.2.1` when resolving.
-- SDK 1.63 requires Pydantic >=2.14.3. Its TypeAdapter uses TypeForm; use
-  pyright >=1.1.414 rather than ignoring Trigger argument errors or forcing
-  an incompatible Pydantic downgrade. Explicit TTLCache constructor generics
-  keep cachetools inference consistent with that checker.
+- `pyproject.toml` pins SDK/workspace 1.66.0 and declares LiteLLM
+  `>=1.108.3,<1.113`; `uv.lock` currently resolves LiteLLM 1.108.12. Check
+  the SDK's constraints when updating these dependencies, and keep the security
+  floor `filelock>=4.2.1` when resolving.
+- The lockfile currently resolves Pydantic 2.14.4. Use pyright >=1.1.414
+  rather than ignoring Trigger argument errors or forcing an incompatible
+  Pydantic downgrade. Explicit TTLCache constructor generics keep cachetools
+  inference consistent with that checker.
 - All-files pre-commit launches multiple pyright processes. On memory-constrained
   hosts, run whole-project `uv run pyright` once and lint checks sequentially.
