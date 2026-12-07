@@ -725,10 +725,11 @@ are left exactly as they were. To recover:
 3. Check that the log says `Database migrations applied successfully`
    and that `alembic_version` is at the head revision.
 
-Releases up to 1.19.3 could leave a SQLite database half-migrated: 029's
-column added while the revision stayed at 028, or 030's tables left next to
-`automation_kv_legacy` at revision 029. The same restart repairs both, inside
-the same transaction. If the new tables already hold rows, 030 refuses and
+Before 1.23.0, a failed SQLite upgrade could leave 029's column in place at
+revision 028, or 030's tables next to `automation_kv_legacy` at revision 029.
+Version 1.23.0 made SQLite upgrades atomic, preventing new partial states.
+After upgrading to a release with both repairs, the same restart repairs
+both existing states inside the same transaction. If the new tables already hold rows, 030 refuses and
 changes nothing. If the original secret is lost, the legacy state cannot be
 decrypted. The only way forward is to delete the rows of `automation_kv`,
 `automation_kv_meta` and, if present, `automation_kv_legacy`, which discards
