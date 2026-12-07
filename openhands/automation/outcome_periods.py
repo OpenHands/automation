@@ -4,7 +4,7 @@ import re
 from datetime import UTC, datetime, timedelta
 
 from openhands.automation.outcome_values import OutcomeGrain, OutcomeSemantics
-from openhands.automation.utils import utcnow
+from openhands.automation.utils import to_utc, utcnow
 
 
 # A clock a few minutes ahead is normal. A time further ahead is a typo.
@@ -22,12 +22,6 @@ _PERIODS: dict[str, tuple[str, str, str]] = {
     "week": (r"([0-9]{4})-W([0-9]{2})", "YYYY-Www, an ISO week", "2026-W48"),
     "month": (r"([0-9]{4})-([0-9]{2})", "YYYY-MM", "2026-11"),
 }
-
-
-def _utc(value: datetime) -> datetime:
-    if value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
 
 
 def parse_period(period: str, grain: OutcomeGrain) -> datetime:
@@ -91,7 +85,10 @@ def resolve_effective_at(
             raise ValueError(
                 f"Outcome key {key!r} is an increment. period applies only to totals"
             )
-        counts_at = _utc(effective_at) if effective_at is not None else now
+        try:
+            counts_at = to_utc(effective_at) if effective_at is not None else now
+        except ValueError as exc:
+            raise ValueError(f"effective_at {exc}") from None
     if counts_at > now + MAX_CLOCK_SKEW:
         raise ValueError(f"Outcome key {key!r} cannot count at a future time")
     return counts_at

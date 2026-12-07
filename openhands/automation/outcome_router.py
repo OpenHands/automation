@@ -37,7 +37,7 @@ from openhands.automation.outcome_values import (
     extract_outcome_value_columns,
     normalize_outcome_values,
 )
-from openhands.automation.utils import utcnow
+from openhands.automation.utils import UtcInstant, utcnow
 from openhands.automation.utils.visibility import visible_to
 
 
@@ -241,14 +241,14 @@ async def list_factory_outcome_values(
     key: str | None = Query(default=None, min_length=1, max_length=100),
     run_id: uuid.UUID | None = None,
     source: Literal["agent", "user", "platform"] | None = None,
-    since: datetime | None = Query(
+    since: UtcInstant | None = Query(
         default=None,
         description=(
             "Inclusive lower bound on the time a fact counts at: the start of its "
             "period, the time it happened, or the time it was received."
         ),
     ),
-    until: datetime | None = Query(
+    until: UtcInstant | None = Query(
         default=None,
         description=(
             "Exclusive upper bound on the time a fact counts at, so adjacent windows "
@@ -303,14 +303,14 @@ async def aggregate_factory_outcome_values(
     automation_id: uuid.UUID | None = None,
     run_id: uuid.UUID | None = None,
     source: Literal["agent", "user", "platform"] | None = None,
-    since: datetime | None = Query(
+    since: UtcInstant | None = Query(
         default=None,
         description=(
             "Inclusive lower bound on the time a fact counts at: the start of its "
             "period, the time it happened, or the time it was received."
         ),
     ),
-    until: datetime | None = Query(
+    until: UtcInstant | None = Query(
         default=None,
         description=(
             "Exclusive upper bound on the time a fact counts at, so adjacent windows "

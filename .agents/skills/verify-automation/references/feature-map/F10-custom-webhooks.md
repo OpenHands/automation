@@ -27,7 +27,7 @@ Routes: `POST /api/automation/v1/webhooks`, `GET /api/automation/v1/webhooks`,
 - `F10.duplicate`: a second webhook for the same source in the org (in any letter case) answers 409 `Webhook source '<source>' already exists for this org`.
 - `F10.list`: `GET /v1/webhooks` pages newest first with `limit`/`offset`, reports `total`, never includes `webhook_secret`, and rejects `limit=101` and `offset=-1` with 422.
 - `F10.get-missing`: GET, PATCH, DELETE and rotate on an unknown id answer 404 `Webhook not found`; a non-UUID id answers 422.
-- `F10.patch`: PATCH changes `name`, `event_key_expr`, `signature_header` and `event_id_header` (set, then cleared with `null`), bumps `updated_at`, and a GET reads the change back; `signature_scheme: null` stores NULL and reads as `hmac_sha256_hex`; `{}` changes nothing; `source` and `webhook_secret` are refused with 422.
+- `F10.patch`: PATCH changes `name`, `event_key_expr`, `signature_header` and `event_id_header` (set, then cleared with `null`), bumps `updated_at`, and a GET reads the change back; `signature_scheme: null` stores NULL and reads as `hmac_sha256_hex`; `{}` changes nothing; `source` is refused with 422 (`extra_forbidden`), and `webhook_secret` with 422 "Secret replacement is supported only for Teams tokens; use rotate-secret" (#715) on a non-Teams source.
 - `F10.patch-null-required`: an explicit `null` for a NOT NULL field (`name`, `enabled`, `event_key_expr`, `signature_header`) answers 422 naming the field and leaves the row unchanged.
 - `F10.disable`: `enabled: false` makes deliveries answer 404 `Unknown webhook source`, and re-enabling restores them.
 - `F10.rotate`: rotate-secret answers 200 with a new `whsec_` secret; a delivery signed with the old secret answers 401 and one signed with the new secret 200; GET still shows no secret.
@@ -148,7 +148,7 @@ Preconditions:
   control-automation state sql "SELECT signature_scheme FROM custom_webhooks WHERE source = 'qa-patch'" --check rows.0.signature_scheme eq null
   control-automation api PATCH "/v1/webhooks/$P_ID" --json '{}' --expect 200 --check name eq 'qa patched' --check event_key_expr eq event.kind
   control-automation api PATCH "/v1/webhooks/$P_ID" --json '{"source":"qa-other"}' --expect 422 --check detail.0.type eq extra_forbidden
-  control-automation api PATCH "/v1/webhooks/$P_ID" --json '{"webhook_secret":"qa-new-secret"}' --expect 422 --check detail.0.type eq extra_forbidden
+  control-automation api PATCH "/v1/webhooks/$P_ID" --json '{"webhook_secret":"qa-new-secret"}' --expect 422 --check detail contains rotate-secret
   control-automation api PATCH "/v1/webhooks/$P_ID" --json '{"signature_scheme":"md5"}' --expect 422 --check detail.0.msg contains 'Invalid signature_scheme'
   control-automation api GET "/v1/webhooks/$P_ID" --expect 200 --check source eq qa-patch --check signature_scheme eq hmac_sha256_hex
   ```

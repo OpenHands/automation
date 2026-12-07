@@ -116,6 +116,7 @@ from openhands.automation.utils.tarball_validation import (
 from openhands.automation.utils.templates import (
     TEMPLATE_EXISTS_RESPONSE,
     find_existing_template_automation,
+    reject_template_install_conflict,
 )
 from openhands.automation.utils.timeout import (
     build_automation_timeout_description,
@@ -695,10 +696,11 @@ async def create_automation_from_prompt(
     # the existing automation unchanged instead of creating a duplicate.
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user.org_id, user.user_id, body.template.id
+            session, user, body.template.id
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
+            reject_template_install_conflict(existing, user, body)
             response.status_code = status.HTTP_200_OK
             return AutomationResponse.model_validate(existing)
 
@@ -1250,10 +1252,11 @@ async def create_automation_from_plugin(
     # the existing automation unchanged instead of creating a duplicate.
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user.org_id, user.user_id, body.template.id
+            session, user, body.template.id
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
+            reject_template_install_conflict(existing, user, body)
             response.status_code = status.HTTP_200_OK
             return AutomationResponse.model_validate(existing)
 

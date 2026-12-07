@@ -22,7 +22,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import RedirectResponse
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -157,6 +157,7 @@ from openhands.automation.utils.tarball_validation import (
 from openhands.automation.utils.templates import (
     TEMPLATE_EXISTS_RESPONSE,
     find_existing_template_automation,
+    reject_template_install_conflict,
 )
 from openhands.automation.utils.timeout import default_automation_timeout
 from openhands.automation.utils.unhealthy import maybe_disable_unhealthy_automation
@@ -280,10 +281,11 @@ async def create_automation(
     # query and leaves the new upload unreferenced rather than adopting it.
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user.org_id, user.user_id, body.template.id
+            session, user, body.template.id
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
+            reject_template_install_conflict(existing, user, body)
             response.status_code = status.HTTP_200_OK
             return AutomationResponse.model_validate(existing)
 
@@ -384,10 +386,11 @@ async def create_automation_from_plugin_spec(
     await authorize_factory_for_create(session, user, body.factory_id)
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user.org_id, user.user_id, body.template.id
+            session, user, body.template.id
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
+            reject_template_install_conflict(existing, user, body)
             response.status_code = status.HTTP_200_OK
             return AutomationResponse.model_validate(existing)
 
@@ -2159,6 +2162,14 @@ async def cancel_run(
             completed_at=now,
             error_detail="Cancelled by user",
             status_detail=None,
+            # A cancelled run never opens or continues its conversation, so it
+            # gives up its subject in this same update, sandbox or not. Left
+            # held, a run cancelled before it started would keep absorbing the
+            # subject's later events as turns it will never read.
+            subject_released_at=case(
+                (AutomationRun.subject_key.is_not(None), now),
+                else_=AutomationRun.subject_released_at,
+            ),
         )
     )
     db_result: CursorResult = await session.execute(stmt)  # type: ignore[assignment]
@@ -2181,15 +2192,10 @@ async def cancel_run(
     )
 
     # Clean up sandbox for runs that were RUNNING. Cancelling is explicit, so
-    # unlike `complete_run` the sandbox goes even when the run owns a subject
-    # -- but the subject is released with it, or the next event would pick this
-    # run and pay a lookup for a sandbox we just deleted. The key stays on the
-    # row as the record of what this run was about.
+    # unlike `complete_run` the sandbox goes even when the run owns a subject;
+    # the update above already released it. The key stays on the row as the
+    # record of what this run was about.
     if run.sandbox_id:
-        if run.subject_key and run.subject_released_at is None:
-            run.subject_released_at = utcnow()
-            await session.commit()
-
         from openhands.automation.config import get_settings
 
         settings = get_settings()

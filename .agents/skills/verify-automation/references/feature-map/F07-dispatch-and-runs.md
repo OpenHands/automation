@@ -35,7 +35,7 @@ Routes: `POST /api/automation/v1/{automation_id}/dispatch`,
 - `F07.complete-validation`: `/complete` answers 422 for an unknown key or a status other than COMPLETED/FAILED, 404 `Run not found` for an unknown run, and 401 `Invalid API key` for a wrong key.
 - `F07.complete-conflict`: `/complete`, `/phase` and `/cancel` on a run that is already terminal answer 409 with the run's status in the detail.
 - `F07.cancel-pending`: cancelling a `PENDING` run answers 200 `CANCELLED` (`error_detail=Cancelled by user`, `completed_at` set, `started_at` null); `/complete` on a PENDING run is 409, and the dispatcher never starts a cancelled run.
-- `F07.cancel-running`: cancelling a `RUNNING` run answers 200 `CANCELLED`, but in local mode the bash chain keeps running on the Agent Server, and its late callback gets 409 `Run is CANCELLED, expected RUNNING`.
+- `F07.cancel-running`: cancelling a `RUNNING` run answers 200 `CANCELLED`; in local mode the service stops the run's bash command on the Agent Server (#760) and logs `Stopped bash command`, and a late callback gets 409 `Run is CANCELLED, expected RUNNING`.
 - `F07.cancel-errors`: cancelling an unknown run is 404 `Run not found`; cancelling twice is 409.
 - `F07.runs-list`: the runs list is newest first, pages with `limit` (1..100) and `offset`, and reports `total` and `status_counts` over the automation's whole history regardless of paging; out-of-range paging is 422.
 - `F07.disabled-manual`: a manual dispatch on a disabled (`enabled=false`, `INACTIVE`) automation still runs to completion.
@@ -207,20 +207,22 @@ Preconditions:
   A PENDING run accepts a phase but not a completion. After the restart the
   dispatcher picks up the other run at once; the cancelled one never gets a
   `started_at` or a `bash_command_id`.
-- **Cancel a running run (`F07.cancel-running`).** The run is CANCELLED, but its bash chain keeps running on the Agent Server.
+- **Cancel a running run (`F07.cancel-running`).** The run is CANCELLED and its bash chain is stopped on the Agent Server.
   ```sh
   CA=$(control-automation fixture automation --kind sleep --name 'qa cancel running' --timeout 60 --field id)
   CR=$(control-automation api POST "/v1/$CA/dispatch" --expect 201 --field id)
   control-automation api GET "/v1/$CA/runs" --until-ok 60 --check runs.0.status eq RUNNING --check runs.0.current_phase eq 'qa: sleeping' --quiet
   control-automation api POST "/v1/runs/$CR/cancel" --expect 200 --check status eq CANCELLED --check error_detail eq 'Cancelled by user' --check completed_at exists --save F07.cancel-running/cancel --quiet
-  control-automation exec --expect-output "automation-runs/$CR" -- sh -c "pgrep -af '[a]utomation-runs/$CR'"
+  for _ in $(seq 1 20); do pgrep -f "[a]utomation-runs/$CR" >/dev/null || break; sleep 1; done
+  if pgrep -af "[a]utomation-runs/$CR"; then false; fi
+  control-automation logs --service automation --grep 'Stopped bash command' --expect-min 1 --wait 20
   control-automation api POST "/v1/runs/$CR/complete" --json '{"status":"COMPLETED"}' --expect 409 --check detail eq 'Run is CANCELLED, expected RUNNING' --save F07.cancel-running/late-callback
   control-automation api GET "/v1/$CA/runs" --check runs.0.status eq CANCELLED --quiet
   ```
-  `pgrep` finds the run's bash chain still alive after the cancel (local mode
-  has no sandbox to delete and sends no stop); it ends at its own 60 s
-  timeout. The late COMPLETED callback is refused and the run stays
-  CANCELLED.
+  The cancel stops the run's bash command (#760): within a few seconds
+  `pgrep` finds nothing left of the 60 s sleep, and the service log has
+  `Stopped bash command`. The late COMPLETED callback is refused and the
+  run stays CANCELLED.
 - **Cancel errors (`F07.cancel-errors`).** Unknown run, and a second cancel.
   Requires: `F07.cancel-running`
   ```sh
@@ -279,9 +281,9 @@ Preconditions:
   ignored; the outcome the agent reported lives in
   `run_metadata.finish_tool_response`, which the service fetches from the
   Agent Server's conversation events (best effort, null on any failure).
-- Cancelling a RUNNING run in local mode does not stop its bash chain: the
-  script keeps running, may still write into the run directory, and its
-  callback gets 409. In cloud mode the sandbox is deleted instead.
+- Cancelling a RUNNING run in local mode stops its bash command through the
+  Agent Server (#760); a callback that still arrives gets 409. In cloud mode
+  the sandbox is deleted instead.
 - Callbacks authenticate with `AUTOMATION_LOCAL_API_KEY` (handed to the run
   as `AUTOMATION_CALLBACK_API_KEY`); the local user owns every automation, so
   the 403 `Not your automation` branch is unreachable with one local key.
