@@ -114,12 +114,17 @@ from openhands.automation.utils.api_key import (
     APIKeyError,
     get_api_key_for_automation_run,
 )
-from openhands.automation.utils.callback_error import format_callback_error
+from openhands.automation.utils.callback_error import (
+    format_callback_error,
+    parse_callback_error_event,
+)
 from openhands.automation.utils.change_events import AuditActor, set_audit_actor
 from openhands.automation.utils.conversation_budget import (
+    BUDGET_STOP_EVENT_ID_KEY,
     BUDGET_STOP_LOOKUP_TIMEOUT_SECONDS,
     BUDGET_STOP_MARKER,
     CAPPED_CONVERSATION_KEY,
+    MAX_BUDGET_REACHED_CODE,
 )
 from openhands.automation.utils.conversation_outcome import (
     fetch_budget_stop_error_for_run,
@@ -1907,16 +1912,21 @@ async def complete_run(
         # only SDK callback errors and system dispatch errors feed auto-disablement.
         values["status_detail"] = None
     capped_conversation_id = (run.run_metadata or {}).get(CAPPED_CONVERSATION_KEY)
+    # A typed callback error is classified like any other, but it is the
+    # caller's word: it can rule a budget stop out, never mark one.
+    callback_event = parse_callback_error_event(body.error) if body.error else None
     if (
         body.status == "FAILED"
         and run.max_budget_per_run is not None
         and isinstance(capped_conversation_id, str)
         and body.conversation_id == capped_conversation_id
+        and (callback_event is None or callback_event.code == MAX_BUDGET_REACHED_CODE)
     ):
-        # The SDK workspace sends a failed run's error as text. A budget stop is
-        # read back from the conversation the dispatcher verified the cap on,
-        # not one the callback names, and within a short budget: the workspace
-        # gives up on the callback after 10 s. Only that readback marks it.
+        # The SDK workspace (1.66) sends a failed run's error as text. A budget
+        # stop is read back from the conversation the dispatcher verified the
+        # cap on, not one the callback names, and within a short budget: the
+        # workspace gives up on the callback after 10 s. Only that readback
+        # marks it, and the marker records which event it was read from.
         try:
             budget_stop = await asyncio.wait_for(
                 fetch_budget_stop_error_for_run(run, capped_conversation_id),
@@ -1939,6 +1949,7 @@ async def complete_run(
                     previous=run.status_detail,
                 ),
                 BUDGET_STOP_MARKER: True,
+                BUDGET_STOP_EVENT_ID_KEY: budget_stop.id,
             }
     if body.conversation_id:
         finish_tool_response = await fetch_latest_finish_tool_response_for_run(

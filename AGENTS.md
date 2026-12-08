@@ -282,8 +282,12 @@ no service maximum; null means uncapped and PATCH `null` clears it.
   (`run_metadata.capped_conversation_id`), and only when the callback names
   that same conversation, because `conversation_id` is the caller's word. The
   read is limited to 5 s (the workspace gives up on the callback after 10 s); a
-  timeout records the callback's text error.
-- A stop read back this way carries `status_detail.budget_stop: true`. It is
+  timeout records the callback's text error. A typed `ConversationErrorEvent`
+  callback error is classified as usual but never marks a stop: one with
+  another code skips the read, and a typed `MaxBudgetReached` is read back like
+  a string.
+- A stop read back this way carries `status_detail.budget_stop: true` and
+  `budget_stop_event_id`, the agent server event it was read from. It is
   the outcome the automation asked for, so `utils/unhealthy.py` does not count
   it toward either auto-disable rule and treats it as the end of a failure
   streak. The run stays FAILED, with the SDK's `quota` classification, the

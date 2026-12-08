@@ -576,6 +576,7 @@ class TestBudgetStop:
         assert detail["kind"] == "quota"
         assert detail["transient"] is False
         assert detail["budget_stop"] is True
+        assert detail["budget_stop_event_id"] == lookup.return_value.id
         assert "maximum budget" in (run.error_detail or "")
         lookup.assert_awaited_once()
         assert lookup.await_args is not None
@@ -663,6 +664,93 @@ class TestBudgetStop:
         assert run.status == AutomationRunStatus.FAILED
         assert run.error_detail == "Conversation run failed"
         assert "budget_stop" not in cast(dict, run.status_detail)
+
+    async def test_a_typed_budget_stop_is_still_read_back_and_records_its_event(
+        self, async_client, async_session, monkeypatch
+    ):
+        """A typed callback error is the caller's word. The marker comes from
+        the readback, and names the agent server's event, not the callback's."""
+        automation = _prompt_automation(max_budget_per_run=1.0)
+        async_session.add(automation)
+        await async_session.commit()
+        run = await _capped_running_run(async_session, automation)
+        stored = ConversationErrorEvent.model_validate(_budget_error_event())
+        lookup = _patch_callback_lookups(monkeypatch, AsyncMock(return_value=stored))
+        claimed = _budget_error_event()
+        assert claimed["id"] != stored.id
+
+        response = await async_client.post(
+            f"/api/automation/v1/runs/{run.id}/complete",
+            json={
+                "status": "FAILED",
+                "conversation_id": CONVERSATION_ID,
+                "error": claimed,
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        lookup.assert_awaited_once()
+        await async_session.refresh(run)
+        detail = cast(dict, run.status_detail)
+        assert detail["budget_stop"] is True
+        assert detail["budget_stop_event_id"] == stored.id
+        assert detail["code"] == "MaxBudgetReached"
+
+    async def test_a_typed_budget_stop_alone_does_not_mark_the_run(
+        self, async_client, async_session, monkeypatch
+    ):
+        """Without the agent server's confirmation the typed error is recorded
+        as a quota failure that counts toward auto-disable, unmarked."""
+        automation = _prompt_automation(max_budget_per_run=1.0)
+        async_session.add(automation)
+        await async_session.commit()
+        run = await _capped_running_run(async_session, automation)
+        lookup = _patch_callback_lookups(monkeypatch, AsyncMock(return_value=None))
+
+        response = await async_client.post(
+            f"/api/automation/v1/runs/{run.id}/complete",
+            json={
+                "status": "FAILED",
+                "conversation_id": CONVERSATION_ID,
+                "error": _budget_error_event(),
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        lookup.assert_awaited_once()
+        await async_session.refresh(run)
+        detail = cast(dict, run.status_detail)
+        assert detail["code"] == "MaxBudgetReached"
+        assert "budget_stop" not in detail
+        assert "budget_stop_event_id" not in detail
+
+    async def test_a_typed_error_that_is_not_a_budget_stop_skips_the_lookup(
+        self, async_client, async_session, monkeypatch
+    ):
+        """A typed error with another code cannot be a budget stop, so the
+        callback records it without spending its time on the readback."""
+        automation = _prompt_automation(max_budget_per_run=1.0)
+        async_session.add(automation)
+        await async_session.commit()
+        run = await _capped_running_run(async_session, automation)
+        lookup = _patch_callback_lookups(monkeypatch)
+        other = {**_budget_error_event(), "code": "LLMAuthenticationError"}
+
+        response = await async_client.post(
+            f"/api/automation/v1/runs/{run.id}/complete",
+            json={
+                "status": "FAILED",
+                "conversation_id": CONVERSATION_ID,
+                "error": other,
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        lookup.assert_not_awaited()
+        await async_session.refresh(run)
+        detail = cast(dict, run.status_detail)
+        assert detail["code"] == "LLMAuthenticationError"
+        assert "budget_stop" not in detail
 
     async def test_an_uncapped_failure_is_recorded_as_before(
         self, async_client, async_session, monkeypatch

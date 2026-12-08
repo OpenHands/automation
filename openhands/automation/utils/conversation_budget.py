@@ -43,6 +43,8 @@ CAPPED_CONVERSATION_KEY = "capped_conversation_id"
 # status_detail marker for a budget stop the service read back from that
 # conversation's agent server. Auto-disable treats it as an expected outcome.
 BUDGET_STOP_MARKER = "budget_stop"
+# status_detail key: the id of the agent-server event the marker was read from.
+BUDGET_STOP_EVENT_ID_KEY = "budget_stop_event_id"
 
 
 def budget_matches(reported: Any, expected: float) -> bool:

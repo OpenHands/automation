@@ -423,6 +423,52 @@ class TestCloudBackendStartsTheConversation:
         assert "requested organization" in str(exc)
 
     @pytest.mark.asyncio
+    async def test_a_capped_start_the_producer_refuses_fails_the_run(self):
+        """Enterprise 1.107.0 refuses a cap on an ACP launch with a 400. It is
+        a refusal, not a missing contract, so nothing falls back to the runner."""
+        server = AppServer()
+        server.post_status = 400
+        server.post_detail = (
+            "max_budget_per_run is not supported for ACP agent launches"
+        )
+        async with server.client() as client:
+            with pytest.raises(ConversationStartError) as exc_info:
+                await _backend().start_conversation(
+                    client, _ctx(), _start(max_budget_per_run=2.5)
+                )
+
+        exc = exc_info.value
+        assert not isinstance(exc, ConversationStartUnavailable)
+        assert exc.status_code == 400
+        assert not exc.transient
+        assert "not supported for ACP agent launches" in str(exc)
+        assert len(server.requests) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_capped_start_on_a_sandbox_that_cannot_enforce_it_fails(self):
+        """Enterprise 1.107.0 fails the start task when the sandbox's SDK is
+        older than 1.59.0; no conversation is read or returned."""
+        server = AppServer()
+        server.task_statuses = ["ERROR"]
+        server.task_detail = (
+            "This sandbox requires openhands-sdk >=1.59.0 to enforce max_budget_per_run"
+        )
+        async with server.client() as client:
+            with pytest.raises(ConversationStartError) as exc_info:
+                await _backend().start_conversation(
+                    client, _ctx(), _start(max_budget_per_run=2.5)
+                )
+
+        exc = exc_info.value
+        assert exc.code == "start_task_error"
+        assert not exc.transient
+        assert "openhands-sdk >=1.59.0" in str(exc)
+        assert [r.url.path for r in server.requests] == [
+            "/api/v1/app-conversations",
+            "/api/v1/app-conversations/start-tasks",
+        ]
+
+    @pytest.mark.asyncio
     async def test_a_start_task_that_never_finishes_is_transient(self):
         server = AppServer()
         server.task_statuses = []  # WORKING forever
@@ -1318,6 +1364,68 @@ class TestExecuteRunStartsTheConversation:
         detail = cast(dict, reloaded.status_detail)
         assert detail["code"] == "budget_unsupported"
         assert detail["transient"] is False
+
+    @pytest.mark.parametrize(
+        ("refusal", "status_code", "code"),
+        [
+            (
+                ConversationStartError(
+                    "OpenHands API refused to start the conversation (HTTP 400): "
+                    "max_budget_per_run is not supported for ACP agent launches",
+                    status_code=400,
+                ),
+                400,
+                "ConversationStartError",
+            ),
+            (
+                ConversationStartError(
+                    "OpenHands API failed to start the conversation: This sandbox "
+                    "requires openhands-sdk >=1.59.0 to enforce max_budget_per_run",
+                    code="start_task_error",
+                ),
+                None,
+                "start_task_error",
+            ),
+        ],
+        ids=["acp-refusal", "old-sandbox-sdk"],
+    )
+    @patch("openhands.automation.dispatcher.verify_conversation_budget")
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_a_cap_the_producer_refuses_fails_before_the_prompt(
+        self,
+        mock_execute,
+        mock_verify,
+        refusal,
+        status_code,
+        code,
+        stored_tarball,
+        async_session_factory,
+        mock_settings,
+        mock_client,
+    ):
+        """The producer's own refusal is final and kept as it said it: no
+        readback, no runner, no prompt, and the sandbox is released."""
+        run = await self._run(async_session_factory, **self._stock_prompt())
+        backend = self._backend(refusal)
+
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        mock_execute.assert_not_awaited()
+        mock_verify.assert_not_awaited()
+        backend.release_context.assert_awaited_once()
+        reloaded = await self._reload(async_session_factory, run.id)
+        assert reloaded.status == AutomationRunStatus.FAILED
+        assert reloaded.bash_command_id is None
+        detail = cast(dict, reloaded.status_detail)
+        assert detail["code"] == code
+        assert detail.get("status_code") == status_code
+        assert detail["source"] == "openhands_api"
+        assert detail["operation"] == "start_conversation"
+        assert detail["transient"] is False
+        assert str(refusal) in (reloaded.error_detail or "")
+        # No conversation was verified, so no callback can mark a budget stop.
+        assert "capped_conversation_id" not in (reloaded.run_metadata or {})
 
     @pytest.mark.parametrize(
         ("preset_metadata", "subject_key", "local_mode"),
