@@ -608,6 +608,10 @@ exactly one org, the deterministic local org from `auth.py`'s
   automations keep updating. Anything pushed to the configured repo becomes an
   automation that runs under that user: treat write access to the repo like
   admin access to the org.
+- A git edit cannot move an existing DRAFT automation out of DRAFT, with or
+  without `keep_activation_local`; REST answers 409 for the same change. The
+  import skips that directory with a warning, and other edits to a draft that
+  keep it in DRAFT still import.
 - Known limit: Git Sync updates do not check `run_as_kind`. A push to the repo
   can enable an automation that runs as a service account, or change its plugin
   refs, and the automation then runs with the service account's API key. The
