@@ -1081,7 +1081,7 @@ async def _execute_run(
         # the automation runs as.
         if not names:
             return {}
-        return (await backend.plugin_source_secrets(client, names)).preflight
+        return (await backend.plugin_preflight_secrets(client, names)).preflight
 
     try:
         if automation.plugin_spec:
@@ -1461,10 +1461,11 @@ async def _execute_run(
             assert isinstance(tarball_source, bytes)
             env_vars.update(plugin_env)
             # Fresh references: a cloud reference is short-lived, and the
-            # sandbox can take minutes to start after the preflight.
+            # sandbox can take minutes to start after the preflight. They are
+            # bound to this sandbox (OHE-4328), not to the preflight's service.
             secret_names = plugin_secret_names(plugin_fetches)
             fetch_secrets = (
-                await backend.plugin_source_secrets(client, secret_names)
+                await backend.plugin_fetch_secrets(client, secret_names, ctx)
                 if secret_names
                 else None
             )

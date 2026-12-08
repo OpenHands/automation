@@ -561,6 +561,57 @@ class CloudSandboxBackend(ExecutionBackend):
             automation_id=automation.id,
         )
 
+    async def plugin_preflight_secrets(
+        self, client: httpx.AsyncClient, names: Collection[str]
+    ) -> PluginSourceSecrets:
+        """References bound to this service, for its own preflight (OHE-4328)."""
+        if not names:
+            return PluginSourceSecrets()
+        automation = self._run.automation
+        return await cloud_plugin_source_secrets(
+            client,
+            names,
+            user_id=automation.user_id,
+            org_id=automation.org_id,
+            automation_id=automation.id,
+            consumer="service",
+        )
+
+    async def plugin_fetch_secrets(
+        self,
+        client: httpx.AsyncClient,
+        names: Collection[str],
+        ctx: ExecutionContext,
+    ) -> PluginSourceSecrets:
+        """References bound to ``ctx``'s sandbox, for its agent server (OHE-4328).
+
+        Without a sandbox id and session key the recipient cannot be verified,
+        so the fetch stops. With both, an older Enterprise server that predates
+        the binding may still return legacy unbound references, used as before.
+        """
+        from openhands.automation.plugin_specs import PluginSpecError
+
+        if not names:
+            return PluginSourceSecrets()
+        if not ctx.sandbox_id or not ctx.session_key:
+            raise PluginSpecError(
+                "Could not resolve secrets for the plugin source: the sandbox "
+                "that fetches it could not be verified",
+                code="secret_lookup_failed",
+                status_code=422,
+            )
+        automation = self._run.automation
+        return await cloud_plugin_source_secrets(
+            client,
+            names,
+            user_id=automation.user_id,
+            org_id=automation.org_id,
+            automation_id=automation.id,
+            consumer="sandbox",
+            sandbox_id=ctx.sandbox_id,
+            session_key=ctx.session_key,
+        )
+
     def build_env_vars(self) -> dict[str, str]:
         """Build Cloud mode environment variables.
 

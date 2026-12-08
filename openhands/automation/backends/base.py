@@ -137,6 +137,29 @@ class ExecutionBackend(ABC):
             PluginSpecError: when the references cannot be obtained.
         """
 
+    async def plugin_preflight_secrets(
+        self, client: httpx.AsyncClient, names: Collection[str]
+    ) -> "PluginSourceSecrets":
+        """References for this service's own preflight of a run's plugins.
+
+        Cloud mode binds GitLab provider references to this service
+        (OHE-4328). The default is ``plugin_source_secrets``.
+        """
+        return await self.plugin_source_secrets(client, names)
+
+    async def plugin_fetch_secrets(
+        self,
+        client: httpx.AsyncClient,
+        names: Collection[str],
+        ctx: ExecutionContext,  # noqa: ARG002
+    ) -> "PluginSourceSecrets":
+        """References for the agent server of ``ctx`` to fetch a run's plugins.
+
+        Cloud mode binds GitLab provider references to ``ctx``'s sandbox
+        (OHE-4328). The default is ``plugin_source_secrets``.
+        """
+        return await self.plugin_source_secrets(client, names)
+
     @abstractmethod
     def build_env_vars(self) -> dict[str, str]:
         """Build environment variables to inject into the execution environment.
