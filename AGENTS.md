@@ -298,9 +298,10 @@ holders of `manage_automations`, and the person it runs as.
   refuse `private` together with `run_as_user_id` (422), `PATCH` refuses it on
   an automation that runs as a service account, and `POST /v1/{id}/run-as` to a
   service account resets it to `organization`.
-- A draft whose body says `private` is hidden the same way
-  (`_draft_visible_to`), and its hidden test-run automation is kept as private
-  as the draft.
+- A draft is seen only by the member who saved it (`_draft_visible_to`),
+  whatever its `visibility` and the caller's permissions; for anyone else it
+  is a 404. Its hidden test-run automation is kept as private as the draft
+  says.
 - Not covered: a factory's `automation_count` includes private automations,
   Git Sync exports them (see Git Sync), and the app server still lets org
   members open a run's conversation by its link.
