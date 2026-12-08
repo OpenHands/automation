@@ -10,18 +10,24 @@ import subprocess
 from pathlib import Path
 
 
-WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/pr-artifacts-comment.yml"
+WORKFLOW = (
+    Path(__file__).resolve().parents[1] / ".github/workflows/pr-artifacts-comment.yml"
+)
 MARKER = "<!-- pr-artifacts-notice -->"
 HARNESS = """
 import { readFileSync } from "node:fs";
 
-const { script, files, comments, pulls, readOnly } = JSON.parse(readFileSync(0, "utf8"));
+const input = JSON.parse(readFileSync(0, "utf8"));
+const { script, files, comments, pulls, readOnly } = input;
 const listFiles = Symbol("listFiles");
 const listComments = Symbol("listComments");
 const writes = [];
 const warnings = [];
 const write = async (entry) => {
-  if (readOnly) throw Object.assign(new Error("Resource not accessible by integration"), { status: 403 });
+  if (readOnly) {
+    const denied = new Error("Resource not accessible by integration");
+    throw Object.assign(denied, { status: 403 });
+  }
   writes.push(entry);
 };
 const github = {
@@ -29,7 +35,9 @@ const github = {
     pulls: {
       listFiles,
       list: async ({ head, state }) => {
-        if (head !== "contributor:feature" || state !== "open") throw new Error("unexpected PR lookup");
+        if (head !== "contributor:feature" || state !== "open") {
+          throw new Error("unexpected PR lookup");
+        }
         return { data: pulls };
       },
     },
