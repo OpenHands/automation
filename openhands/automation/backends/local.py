@@ -121,7 +121,6 @@ class LocalAgentServerBackend(ExecutionBackend):
         self,
         client: httpx.AsyncClient,  # noqa: ARG002
         agent_profile_id: str | None = None,  # noqa: ARG002
-        sandbox_id: str | None = None,  # noqa: ARG002
     ) -> ExecutionContext:
         """Return the pre-configured agent server context.
 

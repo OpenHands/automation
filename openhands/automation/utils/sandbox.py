@@ -35,8 +35,6 @@ __all__ = [
     "find_agent_server_url",
     "get_sandbox_agent_url",
     "resume_sandbox",
-    "request_sandbox_resume",
-    "get_sandbox_status",
     "delete_sandbox",
     "cleanup_sandbox",
     "pause_sandbox",
@@ -159,52 +157,6 @@ async def resume_sandbox(
     except Exception as e:
         logger.info("Error resuming sandbox %s: %s", sandbox_id, e)
         return False
-
-
-async def request_sandbox_resume(
-    client: httpx.AsyncClient,
-    api_url: str,
-    api_key: str,
-    sandbox_id: str,
-) -> bool:
-    """Ask the API to resume a sandbox. False means the sandbox is gone.
-
-    Unlike ``resume_sandbox`` this tells a sandbox that no longer exists (a
-    404: no record, or its runtime was reaped) from one the API could not
-    resume just now (any other failure, which raises). A caller that keeps
-    state in the sandbox must not replace it over an API error. A sandbox that
-    is already starting or running answers 200.
-    """
-    resp = await client.post(
-        f"{api_url}/api/v1/sandboxes/{sandbox_id}/resume",
-        headers={"Authorization": f"Bearer {api_key}"},
-    )
-    if resp.status_code == 404:
-        return False
-    resp.raise_for_status()
-    return True
-
-
-async def get_sandbox_status(
-    api_url: str,
-    api_key: str,
-    sandbox_id: str,
-) -> str | None:
-    """Return a sandbox's status, or None when it cannot be read (best-effort)."""
-    try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.get(
-                f"{api_url.rstrip('/')}/api/v1/sandboxes",
-                params={"id": sandbox_id},
-                headers={"Authorization": f"Bearer {api_key}"},
-            )
-            resp.raise_for_status()
-            items = resp.json()
-        sandbox = items[0] if items else None
-        return sandbox.get("status") if isinstance(sandbox, dict) else None
-    except Exception as e:
-        logger.info("Could not read status of sandbox %s: %s", sandbox_id, e)
-        return None
 
 
 async def delete_sandbox(

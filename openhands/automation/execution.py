@@ -27,7 +27,6 @@ from openhands.automation.config import get_config
 from openhands.automation.constants import TARBALL_PATH
 from openhands.automation.exceptions import PermanentDispatchError, TarballNotFoundError
 from openhands.automation.utils import log_extra
-from openhands.automation.utils.finish_plugin import FINISH_PLUGIN_BASE_DIR
 from openhands.automation.utils.sandbox import delete_sandbox, find_agent_server_url
 from openhands.automation.utils.timeout import resolve_automation_timeout_seconds
 from openhands.sdk.workspace import AsyncRemoteWorkspace
@@ -315,7 +314,6 @@ async def execute_in_context(
     run_id: str | None = None,
     sandbox_id: str | None = None,
     setup_script_path: str | None = None,
-    replace_previous_tarball: bool = False,
 ) -> DispatchResult:
     """Execute automation code in an existing execution context.
 
@@ -344,9 +342,6 @@ async def execute_in_context(
         setup_script_path: The automation's stored setup script, relative to
             the extracted tarball. Validated at the request layer (relative,
             no traversal, no shell metacharacters); quoted here regardless.
-        replace_previous_tarball: The sandbox is reused across runs, so the
-            files the previous run's tarball left in *work_dir* are removed
-            before this one is extracted (see ``_replace_previous_tarball``).
 
     Returns:
         DispatchResult with success status
@@ -423,14 +418,8 @@ async def execute_in_context(
                 )
                 env_prefix = _env_command_prefix(env_path)
 
-            replace_step = (
-                f" && {_replace_previous_tarball(work_dir, tarball_path)}"
-                if replace_previous_tarball
-                else ""
-            )
             cmd = (
                 f"{env_prefix}mkdir -p {work_dir}"
-                f"{replace_step}"
                 f" && tar xzf {tarball_path} -C {work_dir}"
                 f" && rm -f {tarball_path}"
                 f" && cd {work_dir}"
@@ -675,29 +664,6 @@ def _setup_step(setup_script_path: str | None) -> str:
         f"setup script not found in the tarball: {setup_script_path}"
     )
     return f"([ -f {path} ] || {{ echo {missing} >&2; exit 1; }}) && bash {path}"
-
-
-# Lists the files the last run's tarball put in the work directory of a sandbox
-# that is reused across runs. On the workspace volume, outside the project.
-TARBALL_MANIFEST_PATH = f"{FINISH_PLUGIN_BASE_DIR}/tarball-files"
-
-
-def _replace_previous_tarball(work_dir: str, tarball_path: str) -> str:
-    """Shell fragment that removes the previous run's tarball files.
-
-    A reused sandbox keeps its work directory, and extracting over it would
-    leave files the automation no longer ships (a preset's repos_config.json
-    after its repositories were cleared). So the files the last tarball listed
-    are removed and this tarball's are listed for the next run. Everything
-    else in the directory (clones, caches, build output) stays.
-    """
-    manifest = TARBALL_MANIFEST_PATH
-    return (
-        f"mkdir -p {FINISH_PLUGIN_BASE_DIR}"
-        f" && (cd {work_dir} && [ -f {manifest} ]"
-        f" && tr '\\n' '\\0' < {manifest} | xargs -0 rm -f -- 2>/dev/null; true)"
-        f" && tar tzf {tarball_path} > {manifest}"
-    )
 
 
 def _shell_quote(s: str) -> str:

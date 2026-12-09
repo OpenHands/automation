@@ -50,7 +50,6 @@ from openhands.automation.exceptions import (
     DailySandboxLimitReachedError,
     LicenseLimitReachedError,
     PermanentDispatchError,
-    SandboxGoneError,
     SandboxProvisioningError,
     TarballNotFoundError,
 )
@@ -102,7 +101,6 @@ from openhands.automation.utils.run import (
     expire_aged_deferred_runs,
     mark_run_status,
     mark_run_terminal,
-    record_sandbox_id_if_running,
     requeue_deferred_run,
     run_is_running,
     update_bash_command_id,
@@ -116,14 +114,6 @@ from openhands.automation.utils.run_status_detail import (
     RunStatusPhase,
     make_run_status_detail,
     run_status_detail_from_exception,
-)
-from openhands.automation.utils.sandbox import delete_sandbox
-from openhands.automation.utils.sandbox_reuse import (
-    RunSandbox,
-    claim_reusable_sandbox,
-    record_reusable_sandbox,
-    release_reusable_sandbox,
-    reuses_sandbox,
 )
 from openhands.automation.utils.tarball_validation import (
     get_org_upload,
@@ -745,7 +735,6 @@ async def _acquire_execution_context(
     run_timeout_seconds: int,
     log_ctx: dict[str, Any],
     agent_profile_id: str | None = None,
-    reuse_sandbox_id: str | None = None,
 ) -> ExecutionContext | None:
     """Get an execution context, retrying sandboxes that fail to start.
 
@@ -754,42 +743,22 @@ async def _acquire_execution_context(
     still be RUNNING; the same guarded write moves the watchdog deadline past
     the next attempt. Returns None if the run was cancelled or reaped while
     provisioning, after releasing any sandbox it got.
-
-    ``reuse_sandbox_id`` is the automation's reusable sandbox, resumed instead
-    of starting a new one. It holds state from earlier runs, so a failed
-    resume is retried like a failed start, and only a sandbox that is gone, or
-    still down after the last attempt, is replaced by a new one. The returned
-    context then carries another sandbox id.
     """
     sandbox_cfg = get_config().sandbox
     max_attempts = sandbox_cfg.sandbox_provision_max_attempts
     attempt = 1
     while True:
         try:
-            if reuse_sandbox_id:
-                ctx = await backend.get_execution_context(
-                    client, sandbox_id=reuse_sandbox_id
-                )
-            else:
-                # Without a profile, the call keeps its original shape.
-                ctx = await (
-                    backend.get_execution_context(
-                        client, agent_profile_id=agent_profile_id
-                    )
-                    if agent_profile_id
-                    else backend.get_execution_context(client)
-                )
+            # Without a profile, the call keeps its original shape.
+            ctx = await (
+                backend.get_execution_context(client, agent_profile_id=agent_profile_id)
+                if agent_profile_id
+                else backend.get_execution_context(client)
+            )
             break
-        except SandboxGoneError:
-            logger.info("Reusable sandbox is gone; starting a new one", extra=log_ctx)
-            reuse_sandbox_id = None
-            continue
         except SandboxProvisioningError as exc:
             exc.attempts = attempt
-            # A reusable sandbox that is still down after the last attempt
-            # will not come back: replace it rather than fail every run.
-            replace = bool(reuse_sandbox_id) and attempt >= max_attempts
-            if attempt >= max_attempts and not replace:
+            if attempt >= max_attempts:
                 raise
             delay = (
                 sandbox_cfg.sandbox_provision_retry_delay
@@ -812,30 +781,10 @@ async def _acquire_execution_context(
                 exc,
                 extra=log_ctx,
             )
-            if reuse_sandbox_id and replace:
-                logger.warning(
-                    "Replacing the reusable sandbox with a new one", extra=log_ctx
-                )
-                await delete_sandbox(
-                    client,
-                    get_config().service.openhands_api_base_url.rstrip("/"),
-                    await backend.get_api_key(),
-                    reuse_sandbox_id,
-                )
-                reuse_sandbox_id = None
-                attempt = 0
             await asyncio.sleep(delay)
             attempt += 1
 
     if not await run_is_running(session_factory, run.id):
-        if reuse_sandbox_id:
-            # Nothing of this run ran in it, and later runs still need it.
-            logger.info(
-                "Run no longer RUNNING after provisioning; leaving the reusable "
-                "sandbox",
-                extra=log_ctx,
-            )
-            return None
         logger.info(
             "Run no longer RUNNING after provisioning; releasing sandbox",
             extra=log_ctx,
@@ -1213,14 +1162,6 @@ async def _execute_run(
     # 3. Get execution context - if this fails, nothing to clean up
     # Note: This also initializes backend state (e.g., API key for cloud mode)
     try:
-        # A reuse automation's runs share one sandbox. The run that claims it
-        # resumes it; one that starts while another run holds it gets no claim
-        # and takes an ordinary sandbox of its own.
-        claim = (
-            await claim_reusable_sandbox(session_factory, automation.id, run.id)
-            if not backend.is_local_mode and reuses_sandbox(automation)
-            else None
-        )
         ctx = await _acquire_execution_context(
             run,
             backend,
@@ -1229,7 +1170,6 @@ async def _execute_run(
             effective_timeout,
             _log_ctx(),
             agent_profile_id=_run_agent_profile_id(automation, resolved_runtime),
-            reuse_sandbox_id=claim.sandbox_id if claim else None,
         )
     except ConcurrencyLimitReachedError as exc:
         logger.warning(
@@ -1369,34 +1309,6 @@ async def _execute_run(
         return
     if ctx is None:
         return
-
-    # Whether the run holds its automation's reusable sandbox: the one it
-    # resumed, or the new one it started and now records for later runs.
-    reusable = (
-        claim is not None
-        and ctx.sandbox_id is not None
-        and (
-            ctx.sandbox_id == claim.sandbox_id
-            or await record_reusable_sandbox(
-                session_factory, automation.id, run.id, ctx.sandbox_id
-            )
-        )
-    )
-
-    async def _release() -> None:
-        """Release the run's sandbox after a failed dispatch."""
-        if reusable:
-            async with session_factory() as session:
-                fate = await release_reusable_sandbox(
-                    session, run, ctx.sandbox_id, backend.get_api_key
-                )
-            # A run that was cancelled or reaped meanwhile must not delete a
-            # sandbox that a reset has handed to the run now using it.
-            if fate is not RunSandbox.ORDINARY or not await run_is_running(
-                session_factory, run.id
-            ):
-                return
-        await backend.release_context(client, ctx)
 
     logger.info(
         "Execution context ready: %s",
@@ -1579,7 +1491,7 @@ async def _execute_run(
             exc_info=True,
             extra=_log_ctx(sandbox_id=ctx.sandbox_id),
         )
-        await _release()
+        await backend.release_context(client, ctx)
         await _fail(
             str(exc),
             disable=not transient,
@@ -1604,7 +1516,7 @@ async def _execute_run(
             exc_info=True,
             extra=_log_ctx(sandbox_id=ctx.sandbox_id),
         )
-        await _release()
+        await backend.release_context(client, ctx)
         await _fail(
             str(exc),
             disable=True,
@@ -1626,7 +1538,7 @@ async def _execute_run(
             exc_info=True,
             extra=_log_ctx(sandbox_id=ctx.sandbox_id),
         )
-        await _release()
+        await backend.release_context(client, ctx)
         await _fail(
             str(exc),
             status_detail=run_status_detail_from_exception(
@@ -1644,7 +1556,7 @@ async def _execute_run(
             exc_info=True,
             extra=_log_ctx(sandbox_id=ctx.sandbox_id),
         )
-        await _release()
+        await backend.release_context(client, ctx)
         await _fail(
             str(exc),
             status_detail=make_run_status_detail(
@@ -1731,7 +1643,7 @@ async def _execute_run(
                 exc_info=True,
                 extra=_log_ctx(sandbox_id=ctx.sandbox_id),
             )
-            await _release()
+            await backend.release_context(client, ctx)
             await _fail(
                 str(exc) or "Failed to start the run's conversation",
                 status_detail=_conversation_start_status_detail(exc),
@@ -1754,21 +1666,6 @@ async def _execute_run(
             )
 
     # 7. Execute in context
-    # Later runs share a reusable sandbox, so a run that was cancelled or
-    # reaped by now must not start in it. Recording the sandbox first also
-    # gives a later cancel or timeout a sandbox to settle.
-    if (
-        reusable
-        and ctx.sandbox_id
-        and not await record_sandbox_id_if_running(
-            session_factory, run.id, ctx.sandbox_id
-        )
-    ):
-        logger.info(
-            "Run no longer RUNNING; not starting it in the reusable sandbox",
-            extra=_log_ctx(sandbox_id=ctx.sandbox_id),
-        )
-        return
     try:
         result = await execute_in_context(
             agent_url=ctx.agent_url,
@@ -1785,8 +1682,6 @@ async def _execute_run(
             setup_script_path=(
                 None if automation.plugin_spec else automation.setup_script_path
             ),
-            # Other runs keep the call's original shape.
-            **({"replace_previous_tarball": True} if reusable else {}),
         )
     except PermanentDispatchError as exc:
         logger.error(
@@ -1795,7 +1690,7 @@ async def _execute_run(
             exc_info=True,
             extra=_log_ctx(sandbox_id=ctx.sandbox_id),
         )
-        await _release()
+        await backend.release_context(client, ctx)
         await _fail(
             str(exc),
             disable=True,
@@ -1814,7 +1709,7 @@ async def _execute_run(
         logger.exception(
             "Background execution failed", extra=_log_ctx(sandbox_id=ctx.sandbox_id)
         )
-        await _release()
+        await backend.release_context(client, ctx)
         source = "agent_server" if backend.is_local_mode else "sandbox_api"
         await _fail(
             "Internal error",
@@ -1877,7 +1772,7 @@ async def _execute_run(
     logger.warning(
         "Execution failed: %s", result.error, extra=_log_ctx(sandbox_id=ctx.sandbox_id)
     )
-    await _release()
+    await backend.release_context(client, ctx)
     await _fail(
         error,
         status_detail=make_run_status_detail(

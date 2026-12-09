@@ -14,7 +14,6 @@ from openhands.automation.models import (
     AutomationRun,
     AutomationRunAsKind,
     AutomationRunStatus,
-    AutomationSandboxPolicy,
     AutomationState,
     AutomationVisibility,
     CustomWebhook,
@@ -865,49 +864,6 @@ async def test_making_a_tested_draft_private_hides_its_test_run_automation(
     )
     assert automation is not None
     assert automation.visibility == AutomationVisibility.PRIVATE
-
-
-async def test_reuse_draft_keeps_the_policy_and_its_test_run_leaves_no_sandbox(
-    readonly_client, async_session, draft_file_store
-):
-    # Act
-    created = await readonly_client.post(
-        "/api/automation/v1/drafts",
-        json={
-            "endpoint": "/v1/preset/prompt",
-            "draft": {**PROMPT_DRAFT, "sandbox_policy": "reuse"},
-        },
-    )
-    dispatched = await readonly_client.post(
-        f"/api/automation/v1/drafts/{created.json()['id']}/dispatch"
-    )
-
-    # Assert: the hidden automation of a test run takes a new sandbox each time.
-    assert created.json()["draft"]["sandbox_policy"] == "reuse"
-    assert dispatched.status_code == 201, dispatched.text
-    automation = await async_session.get(
-        Automation, uuid.UUID(dispatched.json()["automation_id"])
-    )
-    assert automation is not None
-    assert automation.sandbox_policy == AutomationSandboxPolicy.NEW
-
-
-async def test_reuse_draft_that_keeps_sandboxes_alive_is_not_dispatchable(
-    readonly_client,
-):
-    # Act
-    created = await readonly_client.post(
-        "/api/automation/v1/drafts",
-        json={
-            "endpoint": "/v1/preset/prompt",
-            "draft": {**PROMPT_DRAFT, "sandbox_policy": "reuse", "keep_alive": True},
-        },
-    )
-
-    # Assert
-    assert created.status_code == 201
-    assert created.json()["dispatchable"] is False
-    assert [e["code"] for e in created.json()["validation_errors"]] == ["value_error"]
 
 
 SA_ID = uuid.UUID("99999999-9999-9999-9999-999999999998")

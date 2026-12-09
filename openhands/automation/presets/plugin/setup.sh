@@ -45,11 +45,7 @@ fi
 
 echo "[setup] Creating isolated virtual environment"
 # <3.14: otherwise uv may pick free-threaded 3.14t, where the SDK fails to install.
-# A sandbox reused across runs still holds the previous run's venv, which uv
-# refuses to create over; the second call keeps it and reports any real error.
-if ! uv venv .venv --python 'cpython>=3.12,<3.14' --quiet 2>/dev/null; then
-    uv venv .venv --python 'cpython>=3.12,<3.14' --quiet --allow-existing
-fi
+uv venv .venv --python 'cpython>=3.12,<3.14' --quiet
 
 VENV_PYTHON=.venv/bin/python
 if [ ! -x "$VENV_PYTHON" ]; then

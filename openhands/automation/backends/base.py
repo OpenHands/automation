@@ -76,18 +76,14 @@ class ExecutionBackend(ABC):
 
     @abstractmethod
     async def get_execution_context(
-        self,
-        client: httpx.AsyncClient,
-        agent_profile_id: str | None = None,
-        sandbox_id: str | None = None,
+        self, client: httpx.AsyncClient, agent_profile_id: str | None = None
     ) -> ExecutionContext:
         """Get the execution context (agent server URL + credentials).
 
         For Cloud mode: Creates a sandbox on the sandbox spec of
         ``agent_profile_id`` (the run's selected agent profile, if any), waits
         for it to be RUNNING, and extracts the agent server URL from
-        exposed_urls. With ``sandbox_id`` it resumes that sandbox instead of
-        creating one.
+        exposed_urls.
 
         For Local mode: Returns the pre-configured agent server URL.
 
@@ -100,7 +96,6 @@ class ExecutionBackend(ABC):
         Raises:
             RuntimeError: If context cannot be obtained
             TimeoutError: If sandbox doesn't become ready in time (Cloud mode)
-            SandboxGoneError: If ``sandbox_id`` no longer exists (Cloud mode)
         """
 
     @abstractmethod

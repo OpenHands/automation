@@ -25,7 +25,6 @@ from openhands.automation.config import clear_config_cache
 from openhands.automation.exceptions import (
     ConcurrencyLimitReachedError,
     LicenseLimitReachedError,
-    SandboxGoneError,
     SandboxProvisioningError,
 )
 
@@ -809,97 +808,6 @@ class TestCloudSandboxProvisioningFailure:
                 await self._backend()._create_and_wait(client, "key")
 
         assert calls[-1] == "DELETE"
-
-
-class TestCloudSandboxResume:
-    """A run that reuses a sandbox resumes it instead of creating one. A
-    sandbox that is gone is reported as such; one that will not come up is
-    left alone, because it holds the state of earlier runs."""
-
-    API = "https://app.test"
-
-    @staticmethod
-    def _backend() -> CloudSandboxBackend:
-        backend = CloudSandboxBackend(
-            api_url=TestCloudSandboxResume.API, run=MagicMock()
-        )
-        backend._api_key = "run-as-key"
-        backend._poll_interval = 0
-        backend._ready_timeout = 1
-        return backend
-
-    @staticmethod
-    def _client(resume_status: int, polled: list[dict], calls: list[tuple[str, str]]):
-        statuses = iter(polled)
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            calls.append((request.method, request.url.path))
-            if request.url.path.endswith("/resume"):
-                return httpx.Response(resume_status, json={})
-            return httpx.Response(200, json=[next(statuses)])
-
-        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
-
-    @pytest.mark.asyncio
-    async def test_resume_waits_for_running_and_returns_the_new_session_key(self):
-        # Arrange
-        calls: list[tuple[str, str]] = []
-        polled = [
-            {"id": "sb1", "status": "PAUSED"},
-            {
-                "id": "sb1",
-                "status": "RUNNING",
-                "session_api_key": "new-session-key",
-                "exposed_urls": [
-                    {"name": "AGENT_SERVER", "url": "https://sb1.agent.test/"}
-                ],
-            },
-        ]
-
-        # Act
-        async with self._client(200, polled, calls) as client:
-            ctx = await self._backend().get_execution_context(client, sandbox_id="sb1")
-
-        # Assert
-        assert calls == [
-            ("POST", "/api/v1/sandboxes/sb1/resume"),
-            ("GET", "/api/v1/sandboxes"),
-            ("GET", "/api/v1/sandboxes"),
-        ]
-        assert ctx.sandbox_id == "sb1"
-        assert ctx.session_key == "new-session-key"
-        assert ctx.agent_url == "https://sb1.agent.test"
-
-    @pytest.mark.asyncio
-    async def test_resume_of_a_deleted_sandbox_reports_it_gone(self):
-        # Arrange
-        calls: list[tuple[str, str]] = []
-
-        # Act / Assert
-        async with self._client(404, [], calls) as client:
-            with pytest.raises(SandboxGoneError):
-                await self._backend().get_execution_context(client, sandbox_id="sb1")
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ("resume_status", "polled"),
-        [(502, []), (409, []), (200, [{"id": "sb1", "status": "ERROR"}])],
-        ids=["api-error", "not-resumable", "never-running"],
-    )
-    async def test_failed_resume_can_be_retried_and_keeps_the_sandbox(
-        self, resume_status, polled
-    ):
-        # Arrange
-        calls: list[tuple[str, str]] = []
-
-        # Act
-        async with self._client(resume_status, polled, calls) as client:
-            with pytest.raises(SandboxProvisioningError) as exc_info:
-                await self._backend().get_execution_context(client, sandbox_id="sb1")
-
-        # Assert
-        assert exc_info.value.sandbox_id == "sb1"
-        assert all(method != "DELETE" for method, _ in calls)
 
 
 class TestSummarizeStatusDetail:

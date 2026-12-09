@@ -300,23 +300,6 @@ class TestGetCapabilities:
         assert "kvStore" in body["features"]
         assert "outcomes" in body["features"]
 
-    async def test_sandbox_reuse_is_advertised_only_where_runs_get_sandboxes(
-        self, async_client, ready_deployment, monkeypatch
-    ):
-        # Arrange: cloud mode, where each run gets a sandbox.
-        monkeypatch.delenv("AUTOMATION_AGENT_SERVER_URL", raising=False)
-        clear_config_cache()
-
-        # Act
-        cloud = (await async_client.get(CAPABILITIES_URL)).json()
-        monkeypatch.setenv("AUTOMATION_AGENT_SERVER_URL", "http://localhost:3000")
-        clear_config_cache()
-        local = (await async_client.get(CAPABILITIES_URL)).json()
-
-        # Assert
-        assert "sandboxReuse" in cloud["features"]
-        assert "sandboxReuse" not in local["features"]
-
     async def test_deployment_without_webhook_secret_withdraws_event_support(
         self, async_client, ready_deployment, monkeypatch
     ):

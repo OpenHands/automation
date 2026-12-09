@@ -79,14 +79,6 @@ class AutomationVisibility(StrEnum):
     PRIVATE = "private"
 
 
-class AutomationSandboxPolicy(StrEnum):
-    """Whether an automation's runs each get a new sandbox or reuse one."""
-
-    NEW = "new"
-    # Runs of this automation, and only of it, share one sandbox.
-    REUSE = "reuse"
-
-
 class AutomationChangeActorKind(StrEnum):
     """Who made a recorded change to an automation."""
 
@@ -247,23 +239,6 @@ class Automation(Base):
     # reaper instead of explicitly deleting it after a terminal run. Null/False
     # means the automation service owns explicit cleanup.
     keep_alive: Mapped[bool | None] = mapped_column(default=None, nullable=True)
-
-    # Cloud mode only. REUSE: the automation's runs share one sandbox; a run
-    # that starts while another holds it gets a temporary one of its own.
-    sandbox_policy: Mapped[AutomationSandboxPolicy] = mapped_column(
-        Enum(AutomationSandboxPolicy, native_enum=False, length=16),
-        nullable=False,
-        default=AutomationSandboxPolicy.NEW,
-        server_default=AutomationSandboxPolicy.NEW.name,  # ORM stores member names
-    )
-
-    # The sandbox REUSE runs share, and the run holding it. The holder keeps it
-    # while RUNNING, so its terminal status is the release. Bookkeeping, read
-    # and written only by utils/sandbox_reuse.py.
-    reusable_sandbox_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    reusable_sandbox_run_id: Mapped[uuid.UUID | None] = mapped_column(
-        Uuid, nullable=True
-    )
 
     # Deprecated: use state instead. Kept for backwards
     # compatibility; only ACTIVE rows have enabled=True. Will be removed in a

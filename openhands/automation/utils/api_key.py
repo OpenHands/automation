@@ -1,7 +1,6 @@
 """API key utilities for automation runs."""
 
 import logging
-import uuid
 from typing import TYPE_CHECKING
 
 import httpx
@@ -49,23 +48,10 @@ async def get_api_key_for_automation_run(run: "AutomationRun") -> str:
             "AutomationRun.automation relationship must be loaded "
             "to retrieve user_id and org_id"
         )
-    return await get_api_key_for_run_as(
-        run.automation.user_id, run.automation.org_id, f"automation run {run.id}"
-    )
 
-
-async def get_api_key_for_run_as(
-    user_id: uuid.UUID, org_id: uuid.UUID, what: str
-) -> str:
-    """Get an API key for an identity automations run as.
-
-    For work on an automation's own resources outside a run, such as deleting
-    its reusable sandbox. ``what`` names the caller in the logs.
-
-    Raises:
-        APIKeyError: If the API key cannot be retrieved.
-    """
     settings = get_settings()
+    user_id = run.automation.user_id
+    org_id = run.automation.org_id
 
     url = (
         f"{settings.openhands_api_base_url}/api/service/users/{user_id}"
@@ -91,8 +77,8 @@ async def get_api_key_for_run_as(
                 raise APIKeyError(f"API key not found in response: {list(data.keys())}")
 
             logger.info(
-                "Created API key for %s (user=%s, org=%s)",
-                what,
+                "Created API key for automation run %s (user=%s, org=%s)",
+                run.id,
                 user_id,
                 org_id,
             )
@@ -100,8 +86,8 @@ async def get_api_key_for_run_as(
 
     except httpx.HTTPStatusError as e:
         logger.error(
-            "Failed to create API key for %s: HTTP %s - %s",
-            what,
+            "Failed to create API key for run %s: HTTP %s - %s",
+            run.id,
             e.response.status_code,
             e.response.text,
             exc_info=True,
@@ -113,8 +99,8 @@ async def get_api_key_for_run_as(
 
     except httpx.RequestError as e:
         logger.error(
-            "Failed to create API key for %s: %s",
-            what,
+            "Failed to create API key for run %s: %s",
+            run.id,
             str(e),
             exc_info=True,
         )

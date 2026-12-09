@@ -107,7 +107,6 @@ automation/
 │           ├── run_as.py       # Run-as identity: resolve on create, check on change, move uploads
 │           ├── run.py          # Run status transitions (create, mark, update)
 │           ├── sandbox.py      # Sandbox verification and cleanup
-│           ├── sandbox_reuse.py  # The sandbox a reuse automation's runs share (see Sandbox Reuse)
 │           ├── tarball_validation.py  # Tarball path validation (internal/external)
 │           ├── time.py         # UTC time helpers
 │           ├── visibility.py   # Which automations a user may see (private vs organization)
@@ -204,7 +203,7 @@ The dispatcher uses a **fire-and-forget** model. For each PENDING run:
 
 1. **Fetch per-user API key** — `get_api_key_for_automation_run()` mints a key via the service key
 2. **Resolve tarball** — Internal (`oh-internal://`) downloads from GCS; external (HTTP) URLs are downloaded inside the sandbox. A prompt or plugin preset tarball gets the service's current runner (`main.py`, `setup.sh`, `finish_tool_hook.py`) in place of the one baked in at creation (`with_current_preset_runner`); the stored tarball is not rewritten
-3. **Create sandbox** — `POST /api/v1/sandboxes` (Cloud API, Bearer token auth); a run that selects an agent profile calls `POST /api/v1/sandboxes/start-with-agent-profile` instead, so the sandbox uses that profile's sandbox spec. An app server without that route answers 404/405 and the run fails without a sandbox. A run of a `sandbox_policy: reuse` automation resumes the automation's sandbox instead (`POST /api/v1/sandboxes/{id}/resume`; see Sandbox Reuse)
+3. **Create sandbox** — `POST /api/v1/sandboxes` (Cloud API, Bearer token auth); a run that selects an agent profile calls `POST /api/v1/sandboxes/start-with-agent-profile` instead, so the sandbox uses that profile's sandbox spec. An app server without that route answers 404/405 and the run fails without a sandbox
 4. **Wait for RUNNING** — Poll `GET /api/v1/sandboxes?id=<id>` until status=RUNNING
 5. **Upload/download tarball** — `POST /api/file/upload/<path>` (agent-server) or `curl` inside sandbox
 6. **Start the conversation through the app server** (cloud mode; prompt and plugin presets, plugin-spec conversation runs) — `POST /api/v1/app-conversations` with the run's `sandbox_id`, the automation's `agent_profile_id` (else the owner's active profile), the run tags and, for plugin runs, the plugins. Presets also pass a finish-required plugin the service writes onto the sandbox's workspace volume (the conversation loads it again after a paused sandbox resumes) and, when their runner supports it, the repositories the app server can clone (`selected_repository`, `additional_repositories`): those on a provider and host the owner is connected to, from `provider_tokens_set` in `GET /api/v1/settings`. The runner clones the rest, and all of them if that read fails. The app server applies the owner's profile, MCP servers and secrets as it does for a chat, and the service checks `launched_agent_profile`. An app server without this contract (a missing route or a body it cannot validate) logs `conversation_start_fallback` and the runner creates the conversation as before, unless the automation selected an agent profile: only the app server can launch one, so that run fails with `agent_profile_unsupported`. Any other refusal fails the run. Local mode and custom tarballs skip this step.
@@ -242,7 +241,7 @@ The SDK's `OpenHandsCloudWorkspace(local_agent_server_mode=True)` reads `SANDBOX
 
 - **Callback auth**: The completion endpoint (`/runs/{id}/complete`) uses `authenticate_request`. Cloud runs use the per-user `OPENHANDS_API_KEY`; local runs use `AUTOMATION_CALLBACK_API_KEY` when configured (the service's local API key, not the agent-server session key). The authenticated user must own the run's parent automation.
 - **Optimistic locking**: Both callback endpoint and watchdog use `UPDATE ... WHERE status = 'RUNNING'` and check `CursorResult.rowcount` to handle races. Returns 409 on conflict.
-- **Sandbox cleanup**: On callback (unless `keep_alive=True`), the sandbox keeps running for `AUTOMATION_SANDBOX_EVENT_FLUSH_GRACE_SECONDS` (default 35) so its agent server can post the conversation's last buffered events to the app server (it flushes a partial batch only after 30 s idle). The watchdog then deletes it once `automation_runs.sandbox_cleanup_due_at` passes; when `AUTOMATION_SANDBOX_CLEANUP_DELAY_SECONDS` > 0 it is paused after the grace period and deleted after the delay. With both at 0 it is deleted at once. On dispatch failure, the dispatcher deletes the sandbox immediately. The sandbox a `sandbox_policy: reuse` automation's runs share is exempt from all of this (see Sandbox Reuse).
+- **Sandbox cleanup**: On callback (unless `keep_alive=True`), the sandbox keeps running for `AUTOMATION_SANDBOX_EVENT_FLUSH_GRACE_SECONDS` (default 35) so its agent server can post the conversation's last buffered events to the app server (it flushes a partial batch only after 30 s idle). The watchdog then deletes it once `automation_runs.sandbox_cleanup_due_at` passes; when `AUTOMATION_SANDBOX_CLEANUP_DELAY_SECONDS` > 0 it is paused after the grace period and deleted after the delay. With both at 0 it is deleted at once. On dispatch failure, the dispatcher deletes the sandbox immediately.
 
 ## Database
 
@@ -284,49 +283,6 @@ def upgrade() -> None:
 ```
 
 - **Locking patterns**: `FOR UPDATE SKIP LOCKED` in scheduler/dispatcher — check `using_sqlite()` to skip on SQLite
-
-## Sandbox Reuse
-
-`automations.sandbox_policy` is `new` (default: every run gets a new sandbox)
-or `reuse` (runs of the automation, and only of it, share one sandbox). Cloud
-mode only; the capability flag is `sandboxReuse`. `utils/sandbox_reuse.py` is
-the only code that reads or writes the two bookkeeping columns:
-
-- `reusable_sandbox_id` is the shared sandbox (the pointer) and
-  `reusable_sandbox_run_id` the run holding it (the holder). The holder keeps
-  it while RUNNING, so its terminal status is the release; no exit path has to
-  release it. The next holder runs in the same sandbox id, so every step that
-  can delete the sandbox checks pointer and holder in one conditional UPDATE.
-- Run start (`_execute_run`): `claim_reusable_sandbox` makes the run the
-  holder unless another RUNNING run holds it. A run without the claim overlaps
-  and takes an ordinary sandbox, deleted when it ends. The holder resumes the
-  sandbox; a 404 means it is gone and a new one is started and recorded. Any
-  other failure is retried like a failed start, and only after the last
-  attempt is the sandbox replaced, so an API error does not wipe its state.
-- Before the command starts the holder writes its `sandbox_id` guarded by
-  `status == RUNNING` and stops if that matches no row, so a run cancelled
-  mid-dispatch never starts in the shared sandbox. Its tarball replaces the
-  files the previous run's tarball left in the work directory
-  (`_replace_previous_tarball` in `execution.py`).
-- Run end: a normal end (callback, or the watchdog read an exit code) leaves
-  the sandbox running, and the runtime pauses it when idle. An abnormal end of
-  the holder (cancel, timeout, failed verification, failed dispatch) goes
-  through `release_reusable_sandbox`: a sandbox the runtime has paused is kept,
-  any other is forgotten and deleted because the run's processes may still be
-  alive. A run that is no longer the holder leaves the sandbox alone.
-- A reset (`POST /v1/{id}/reset-sandbox`), a change to `new`, a delete and a
-  run-as change clear pointer and holder (`clear_reusable_sandbox`) and delete
-  the sandbox with the run-as identity's key. A run still in it finds it is an
-  ordinary sandbox and deletes it at its end.
-- `reuse` is refused together with `keep_alive: true`, which includes every
-  `continue_conversation` trigger (`require_reusable_sandbox_policy`).
-- A draft's hidden test-run automation never gets the policy, so test runs use
-  a new sandbox.
-- Limits that come from the platform: a pause keeps only `/workspace`; the
-  runtime pauses any sandbox after `RUNTIME_MAX_SESSION_SECONDS` of running
-  and, at the owner's running-sandbox cap, the oldest-created one first, which
-  can hit a reused sandbox mid-run (the run times out, the paused sandbox is
-  kept); an existing checkout is not fetched again.
 
 ## Automation Visibility
 
@@ -654,9 +610,6 @@ exactly one org, the deterministic local org from `auth.py`'s
 - Known limit: Git Sync ignores `visibility`. A private automation is exported
   to the org's repository like any other, and an automation imported from the
   repository is visible to the organization.
-- Known limit: Git Sync ignores `sandbox_policy`. It is neither exported nor
-  imported, and an automation removed from the repository leaves its reusable
-  sandbox to the runtime's own cleanup.
 - **Encryption**: set the org's encryption key (or, in local mode,
   `AUTOMATION_GIT_SYNC_ENCRYPTION_KEY`) to encrypt file contents (via the
   SDK's Fernet-based `Cipher`, same primitive as the KV store) before they're

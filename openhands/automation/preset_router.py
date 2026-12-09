@@ -54,7 +54,6 @@ from openhands.automation.git_sync import mark_git_sync_dirty
 from openhands.automation.models import (
     Automation,
     AutomationRunAsKind,
-    AutomationSandboxPolicy,
     AutomationVisibility,
     TarballUpload,
     UploadStatus,
@@ -77,7 +76,6 @@ from openhands.automation.plugin_specs import (
 from openhands.automation.schemas import (
     FACTORY_ID_DESCRIPTION,
     RUN_AS_USER_ID_DESCRIPTION,
-    SANDBOX_POLICY_DESCRIPTION,
     VISIBILITY_DESCRIPTION,
     AutomationResponse,
     PublicAutomationState,
@@ -87,7 +85,6 @@ from openhands.automation.schemas import (
     normalize_automation_state_enabled,
     reject_private_service_account,
     reject_public_draft_state,
-    require_reusable_sandbox_policy,
 )
 from openhands.automation.storage import FileStore, ObjectNotFoundError, get_file_store
 from openhands.automation.telemetry import (
@@ -271,9 +268,6 @@ class CreatePromptAutomationRequest(BaseModel):
             "completion (or after post-run callbacks, when configured)."
         ),
     )
-    sandbox_policy: AutomationSandboxPolicy = Field(
-        default=AutomationSandboxPolicy.NEW, description=SANDBOX_POLICY_DESCRIPTION
-    )
     repos: list[RepoSource] | None = Field(
         default=None,
         description=(
@@ -352,7 +346,6 @@ class CreatePromptAutomationRequest(BaseModel):
         self.keep_alive = continue_conversation_keep_alive(
             self.trigger, self.keep_alive
         )
-        require_reusable_sandbox_policy(self.sandbox_policy, self.keep_alive)
         return self
 
 
@@ -801,7 +794,6 @@ async def create_automation_from_prompt(
             entrypoint=_get_preset_entrypoint(),
             timeout=default_automation_timeout(body.timeout),
             keep_alive=body.keep_alive,
-            sandbox_policy=body.sandbox_policy,
             enabled=automation_state_enabled(state),
             state=state,
             telemetry_distinct_id=get_request_telemetry_context(
@@ -964,9 +956,6 @@ class CreatePluginAutomationRequest(BaseModel):
             "completion (or after post-run callbacks, when configured)."
         ),
     )
-    sandbox_policy: AutomationSandboxPolicy = Field(
-        default=AutomationSandboxPolicy.NEW, description=SANDBOX_POLICY_DESCRIPTION
-    )
     repos: list[RepoSource] | None = Field(
         default=None,
         description=(
@@ -1080,7 +1069,6 @@ class CreatePluginAutomationRequest(BaseModel):
         self.keep_alive = continue_conversation_keep_alive(
             self.trigger, self.keep_alive
         )
-        require_reusable_sandbox_policy(self.sandbox_policy, self.keep_alive)
         return self
 
 
@@ -1391,7 +1379,6 @@ async def create_automation_from_plugin(
             entrypoint=_get_preset_entrypoint(),
             timeout=default_automation_timeout(body.timeout),
             keep_alive=body.keep_alive,
-            sandbox_policy=body.sandbox_policy,
             enabled=automation_state_enabled(state),
             state=state,
             telemetry_distinct_id=get_request_telemetry_context(

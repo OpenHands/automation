@@ -9,7 +9,6 @@ from openhands.automation.utils.sandbox import (
     SandboxApiTransientError,
     find_agent_server_url,
     get_sandbox_agent_url,
-    get_sandbox_status,
     pause_sandbox,
     verify_run_status,
 )
@@ -235,43 +234,3 @@ async def test_pause_sandbox_reports_whether_the_api_accepted(
         str(seen[0].url) == "https://app.example.com/api/v1/sandboxes/sandbox-123/pause"
     )
     assert seen[0].headers["Authorization"] == "Bearer test-key"
-
-
-def _paused(request: httpx.Request) -> httpx.Response:
-    return httpx.Response(
-        200, json=[{"id": "sandbox-123", "status": "PAUSED"}], request=request
-    )
-
-
-def _unknown(request: httpx.Request) -> httpx.Response:
-    return httpx.Response(200, json=[None], request=request)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("respond", "expected"),
-    [(_paused, "PAUSED"), (_unknown, None), (_refuse, None)],
-)
-async def test_get_sandbox_status_reports_none_when_it_cannot_be_read(
-    monkeypatch, respond, expected
-):
-    # Arrange
-    transport = httpx.MockTransport(respond)
-
-    class TransportAsyncClient(httpx.AsyncClient):
-        def __init__(self, *args, **kwargs):
-            kwargs["transport"] = transport
-            super().__init__(*args, **kwargs)
-
-    monkeypatch.setattr(
-        "openhands.automation.utils.sandbox.httpx.AsyncClient",
-        TransportAsyncClient,
-    )
-
-    # Act
-    status = await get_sandbox_status(
-        api_url="https://app.example.com/", api_key="test-key", sandbox_id="sandbox-123"
-    )
-
-    # Assert
-    assert status == expected

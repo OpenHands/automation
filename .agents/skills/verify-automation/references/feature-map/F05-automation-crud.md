@@ -20,7 +20,6 @@ Routes: `POST /api/automation/v1`, `GET /api/automation/v1`,
 `DELETE /api/automation/v1/{automation_id}`,
 `GET /api/automation/v1/{automation_id}/tarball`,
 `POST /api/automation/v1/{automation_id}/run-as`,
-`POST /api/automation/v1/{automation_id}/reset-sandbox`,
 `GET /api/automation/v1/{automation_id}/changes`
 
 ## Sub-features
@@ -49,7 +48,6 @@ Routes: `POST /api/automation/v1`, `GET /api/automation/v1`,
 - `F05.tarball-external`: an `https://` tarball answers 302 to the URL; `s3://` and `gs://` answer 422 `Cannot proxy s3:// tarball URLs...`.
 - `F05.changes`: create, PATCH, enable, disable, run-as change and DELETE each add one audit row (`create`, `update`, `enable`, `disable`, `run_as_change`, `delete`) holding field names only, with `actor_kind` `user`, `service`, `git_sync` or `system`; `GET /v1/{id}/changes` answers `{changes, total}` newest first and pages with `limit`/`offset`; after a DELETE it answers 404.
 - `F05.run-as`: `POST /v1/{id}/run-as` with `{to: "self"}` on an automation that already runs as the caller answers 409, `{to: "service", service_account_id}` answers 422 in local mode (no service accounts), and a body missing `service_account_id` answers 422.
-- `F05.sandbox-policy`: `sandbox_policy` defaults to `new`; `reuse` is stored on create and PATCH; together with `keep_alive: true` it answers 422 on create and 400 on PATCH; `POST /v1/{id}/reset-sandbox` answers 204 (in local mode, which has no sandboxes, there is nothing to discard) and 404 for an unknown id.
 - `F05.auth`: every route answers 401 without a key or with a wrong key.
 
 ## How to get to it (agent POV)
@@ -322,19 +320,6 @@ Preconditions:
   control-automation api POST "/v1/$TRID/run-as" --json '{"to":"service"}' --expect 422
   control-automation api GET "/v1/$TRID" --expect 200 --check state eq ACTIVE --check run_as_kind eq user
   ```
-- **Sandbox policy and reset (`F05.sandbox-policy`).** Local mode has no sandboxes, so the policy is only stored and a reset has nothing to discard.
-  ```sh
-  SPID=$(control-automation api POST /v1 --json '{"name":"qa-sandbox-policy","trigger":{"type":"cron","schedule":"0 0 1 1 *"},"tarball_path":"https://qa.invalid/x.tgz","entrypoint":"bash run.sh"}' --expect 201 --check sandbox_policy eq new --field id)
-  control-automation api PATCH "/v1/$SPID" --json '{"sandbox_policy":"reuse"}' --expect 200 --check sandbox_policy eq reuse --save F05.sandbox-policy/reuse
-  control-automation api PATCH "/v1/$SPID" --json '{"keep_alive":true}' --expect 400 --check detail contains "sandbox_policy cannot be 'reuse' when keep_alive is true"
-  control-automation api POST "/v1/$SPID/reset-sandbox" --expect 204 --save F05.sandbox-policy/reset
-  control-automation api PATCH "/v1/$SPID" --json '{"sandbox_policy":"new"}' --expect 200 --check sandbox_policy eq new
-  control-automation api POST /v1 --json '{"name":"qa-sandbox-policy-ka","trigger":{"type":"cron","schedule":"0 0 1 1 *"},"tarball_path":"https://qa.invalid/x.tgz","entrypoint":"bash run.sh","sandbox_policy":"reuse","keep_alive":true}' --expect 422 --check detail.0.msg contains "sandbox_policy cannot be 'reuse' when keep_alive is true"
-  control-automation api POST /v1/00000000-0000-4000-8000-000000000000/reset-sandbox --expect 404 --check detail eq 'Automation not found'
-  ```
-  Reuse itself needs sandboxes, so cloud mode only: a run resumes the
-  automation's sandbox, an overlapping run gets a temporary one, and a reset
-  or a change back to `new` deletes it.
 - **Key required (`F05.auth`).** No key or a wrong key gets 401 on every route.
   ```sh
   control-automation api GET /v1 --auth none --expect 401 --check detail contains 'Authentication required' --save F05.auth/list

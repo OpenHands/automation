@@ -17,10 +17,9 @@ from openhands.automation.models import (
     Automation,
     AutomationRun,
     AutomationRunStatus,
-    AutomationSandboxPolicy,
     IntegrationEvent,
 )
-from openhands.automation.utils import sandbox_reuse, utcnow
+from openhands.automation.utils import utcnow
 from openhands.automation.utils.agent_server import VerificationResult
 from openhands.automation.watchdog import (
     PRUNE_BATCH_SIZE,
@@ -1018,103 +1017,6 @@ class TestSubjectOwningRunsKeepTheirSandbox:
             # about, and nothing has released it.
             assert run.subject_key == "T06P212QSEA/C123/1755000000.000100"
             assert run.subject_released_at is None
-
-
-class TestReusableSandbox:
-    """A ``reuse`` automation's sandbox outlives a run whose command is known
-    to have ended; after any other end the command may still be alive in it."""
-
-    @staticmethod
-    async def _hold_reusable_sandbox(
-        async_session_factory, run_id, bash_command_id: str | None = "cmd-1"
-    ) -> uuid.UUID:
-        """Make the stale run the holder of its automation's reusable sandbox."""
-        async with async_session_factory() as session:
-            run = await session.get(AutomationRun, run_id)
-            run.bash_command_id = bash_command_id
-            automation = await session.get(Automation, run.automation_id)
-            automation.sandbox_policy = AutomationSandboxPolicy.REUSE
-            automation.reusable_sandbox_id = run.sandbox_id
-            automation.reusable_sandbox_run_id = run.id
-            await session.commit()
-            return automation.id
-
-    @staticmethod
-    async def _verify(async_session_factory, run_id, mock_backend, mock_settings):
-        with (
-            patch(
-                "openhands.automation.watchdog.get_backend", return_value=mock_backend
-            ),
-            patch.object(
-                sandbox_reuse, "get_sandbox_status", AsyncMock(return_value="RUNNING")
-            ),
-            patch.object(
-                sandbox_reuse, "cleanup_sandbox", AsyncMock()
-            ) as delete_sandbox,
-        ):
-            async with async_session_factory() as session:
-                run = await session.get(AutomationRun, run_id)
-                await _verify_and_mark_run(session, run, mock_settings)
-                await session.commit()
-        return delete_sandbox
-
-    @pytest.mark.parametrize(
-        ("verification", "kept"),
-        [
-            (VerificationResult(verified=True, success=True, exit_code=0), True),
-            (VerificationResult(verified=False, error="Sandbox not available"), False),
-            (RuntimeError("agent server unreachable"), False),
-        ],
-        ids=["exit-verified", "timed-out", "verification-raised"],
-    )
-    async def test_sandbox_is_kept_only_when_the_command_is_known_to_have_ended(
-        self,
-        async_session_factory,
-        automation_with_run,
-        mock_settings,
-        verification,
-        kept,
-    ):
-        # Arrange
-        run_id = automation_with_run["run_id"]
-        automation_id = await self._hold_reusable_sandbox(async_session_factory, run_id)
-        mock_backend = _create_mock_backend(verification)
-        if isinstance(verification, Exception):
-            mock_backend.verify_run = AsyncMock(side_effect=verification)
-
-        # Act
-        delete_sandbox = await self._verify(
-            async_session_factory, run_id, mock_backend, mock_settings
-        )
-
-        # Assert: a discarded sandbox is forgotten, so the next run starts a new one.
-        async with async_session_factory() as session:
-            automation = await session.get(Automation, automation_id)
-            assert (automation.reusable_sandbox_id == "test-sandbox-123") is kept
-        assert delete_sandbox.await_count == (0 if kept else 1)
-        mock_backend.cleanup_after_verification.assert_not_called()
-
-    async def test_run_with_no_recorded_command_is_not_read_from_an_earlier_runs_output(
-        self, async_session_factory, automation_with_run, mock_settings
-    ):
-        # Arrange: without the command id, the verifier would read the
-        # sandbox's latest command, which an earlier run left.
-        run_id = automation_with_run["run_id"]
-        await self._hold_reusable_sandbox(
-            async_session_factory, run_id, bash_command_id=None
-        )
-        mock_backend = _create_mock_backend(
-            VerificationResult(verified=True, success=True, exit_code=0)
-        )
-
-        # Act
-        await self._verify(async_session_factory, run_id, mock_backend, mock_settings)
-
-        # Assert
-        mock_backend.verify_run.assert_not_called()
-        async with async_session_factory() as session:
-            run = await session.get(AutomationRun, run_id)
-            assert run.status == AutomationRunStatus.FAILED
 
 
 class TestLocalRunsReachTerminalCleanup:
