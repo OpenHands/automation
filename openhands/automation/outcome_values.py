@@ -7,6 +7,8 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, Literal
 
+from openhands.automation.utils.time import to_utc
+
 
 # Persisted factory registries and parser configs depend on this cap; lowering it
 # would make existing saved outcome definitions invalid.
@@ -96,11 +98,15 @@ def validate_outcome_datetime(value: Any, key: str) -> datetime:
     if not isinstance(value, str):
         raise ValueError(f"Outcome value '{key}' is not an ISO datetime string")
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as exc:
         raise ValueError(
             f"Outcome value '{key}' is not an ISO datetime string"
         ) from exc
+    try:
+        return to_utc(parsed)
+    except ValueError as exc:
+        raise ValueError(f"Outcome value '{key}': {exc}") from None
 
 
 def _validate_json_value(value: Any, key: str) -> Any:

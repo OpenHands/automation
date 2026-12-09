@@ -3,7 +3,7 @@
 The no-code way to create an automation: the client sends a prompt (and,
 for the plugin preset, the plugins or A/B variants to load) plus a trigger,
 and the service builds the tarball itself. It packs the SDK boilerplate
-(`main.py`, `finish_tool_hook.py`, `setup.sh`) with the prompt in
+(`main.py`, `finish_tool_hook.py`, `outcome_prompt.py`, `setup.sh`) with the prompt in
 `prompt.txt` and optional `repos_config.json`, `plugins_config.json` or
 `experiment_config.json`, stores it as an internal upload, and creates an
 automation with `setup_script_path: setup.sh` and
@@ -18,7 +18,7 @@ Routes: `POST /api/automation/v1/preset/prompt`, `POST /api/automation/v1/preset
 ## Sub-features
 
 - `F06.prompt-create`: a minimal prompt preset answers 201 with `preset_metadata {preset_type: prompt, prompt}`, `prompt`, `setup_script_path: setup.sh`, `entrypoint: .venv/bin/python main.py`, `timeout: 600`, an `oh-internal://uploads/<id>` tarball path, and a `COMPLETED` upload named `prompt-automation-<name>`.
-- `F06.prompt-tarball`: the generated tarball (a gzip archive served as `application/x-tar`) holds exactly `finish_tool_hook.py`, `main.py`, `prompt.txt` and `setup.sh`; `prompt.txt` is the prompt verbatim and `setup.sh` is mode 0755.
+- `F06.prompt-tarball`: the generated tarball (a gzip archive served as `application/x-tar`) holds exactly `finish_tool_hook.py`, `main.py`, `outcome_prompt.py` (#794), `prompt.txt` and `setup.sh`; `prompt.txt` is the prompt verbatim and `setup.sh` is mode 0755.
 - `F06.repos`: `repos` (a list, a single object or a string) is normalized, stored in `preset_metadata.repos` and written to `repos_config.json`; `http://` URLs become `https://`; a short `owner/repo` needs `provider`; other schemes answer 422.
 - `F06.prompt-validation`: an empty or missing `prompt`, a missing `trigger`, an unknown field and `state: DRAFT` answer 422; `state: INACTIVE` creates an inactive automation.
 - `F06.preset-agent-profile`: prompt and plugin presets take an optional `agent_profile_id`. It is stored with `model: null`; with a `model` it answers 422 `An agent profile already specifies the model`, with plugin `variants` 422 `'agent_profile_id' cannot be used with 'variants'.`, and an id the caller's organization does not have answers 422 in cloud mode. A local run starts its conversation from the profile on the agent server; a cloud run passes it to the app server.
@@ -80,7 +80,7 @@ Preconditions:
   ```sh
   TBID=$(control-automation api POST /v1/preset/prompt --json '{"name":"qa-prompt-tar","prompt":"Line one\nLine two with \"quotes\" and ünïcode","trigger":{"type":"cron","schedule":"0 0 1 1 *"}}' --expect 201 --field id)
   control-automation api GET "/v1/$TBID/tarball" --expect 200 --quiet --check-header content-type eq application/x-tar --check-header content-disposition eq 'attachment; filename="qa-prompt-tar.tar"' --raw-out "$AUTOMATION_VERIFY_RUN/qa-prompt.tar" --save F06.prompt-tarball/download
-  test "$(tar tzf "$AUTOMATION_VERIFY_RUN/qa-prompt.tar" | sort | paste -sd, -)" = finish_tool_hook.py,main.py,prompt.txt,setup.sh
+  test "$(tar tzf "$AUTOMATION_VERIFY_RUN/qa-prompt.tar" | sort | paste -sd, -)" = finish_tool_hook.py,main.py,outcome_prompt.py,prompt.txt,setup.sh
   test "$(tar xzOf "$AUTOMATION_VERIFY_RUN/qa-prompt.tar" prompt.txt)" = "$(printf 'Line one\nLine two with "quotes" and ünïcode')"
   tar tvzf "$AUTOMATION_VERIFY_RUN/qa-prompt.tar" setup.sh | grep '^-rwxr-xr-x' >/dev/null
   tar xzOf "$AUTOMATION_VERIFY_RUN/qa-prompt.tar" setup.sh | grep 'sdk-version' >/dev/null
@@ -151,7 +151,7 @@ Preconditions:
   PLTP=$(control-automation api GET "/v1/$PLID" --expect 200 --field tarball_path)
   control-automation api GET "/v1/uploads/${PLTP#oh-internal://uploads/}" --expect 200 --check name eq plugin-automation-qa-plugin
   control-automation api GET "/v1/$PLID/tarball" --expect 200 --quiet --raw-out "$AUTOMATION_VERIFY_RUN/qa-plugin.tar" --save F06.plugin-create/download
-  test "$(tar tzf "$AUTOMATION_VERIFY_RUN/qa-plugin.tar" | sort | paste -sd, -)" = finish_tool_hook.py,main.py,plugins_config.json,prompt.txt,setup.sh
+  test "$(tar tzf "$AUTOMATION_VERIFY_RUN/qa-plugin.tar" | sort | paste -sd, -)" = finish_tool_hook.py,main.py,outcome_prompt.py,plugins_config.json,prompt.txt,setup.sh
   tar xzOf "$AUTOMATION_VERIFY_RUN/qa-plugin.tar" plugins_config.json | grep '"ref": "v1"' >/dev/null
   control-automation api POST /v1/preset/plugin --json '{"name":"qa-plugin-one","prompt":"hi","plugins":{"source":"github:qa-org/qa-plugin"},"trigger":{"type":"cron","schedule":"0 0 1 1 *"}}' --expect 201 --check preset_metadata.plugins len-eq 1 --check preset_metadata.plugins.0.source eq github:qa-org/qa-plugin
   ```
@@ -187,7 +187,7 @@ Preconditions:
   ```sh
   VRID=$(control-automation api POST /v1/preset/plugin --json '{"name":"qa-variants","prompt":"hi","model":"qa-default-model","experiment_id":"qa-exp","variants":[{"name":"control","weight":3,"plugins":[{"source":"github:qa-org/a"}]},{"name":"treatment","weight":1,"model":"qa-other-model","plugins":[{"source":"github:qa-org/b","ref":"v2"}]}],"trigger":{"type":"cron","schedule":"0 0 1 1 *"}}' --expect 201 --check preset_metadata.preset_type eq plugin --check preset_metadata.plugins missing --check model eq qa-default-model --save F06.plugin-variants/create --field id)
   control-automation api GET "/v1/$VRID/tarball" --expect 200 --quiet --raw-out "$AUTOMATION_VERIFY_RUN/qa-variants.tar"
-  test "$(tar tzf "$AUTOMATION_VERIFY_RUN/qa-variants.tar" | sort | paste -sd, -)" = experiment_config.json,finish_tool_hook.py,main.py,prompt.txt,setup.sh
+  test "$(tar tzf "$AUTOMATION_VERIFY_RUN/qa-variants.tar" | sort | paste -sd, -)" = experiment_config.json,finish_tool_hook.py,main.py,outcome_prompt.py,prompt.txt,setup.sh
   tar xzOf "$AUTOMATION_VERIFY_RUN/qa-variants.tar" experiment_config.json > "$AUTOMATION_VERIFY_RUN/qa-experiment.json"
   control-automation state cat qa-experiment.json --check experiment_id eq qa-exp --check variants.0.name eq control --check variants.0.weight eq 3 --check variants.0.model eq qa-default-model --check variants.1.model eq qa-other-model --check variants.1.plugins.0.ref eq v2
   ```
