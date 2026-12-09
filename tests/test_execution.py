@@ -408,10 +408,7 @@ class TestSetupScriptPathWiring:
         assert f"&& {_setup_step('scripts/install.sh')} && python3 main.py" in command
 
 
-@pytest.mark.skipif(
-    os.name == "nt",
-    reason="runs the POSIX env-file prefix with bash; Windows uses windows_runner.py",
-)
+@pytest.mark.skipif(os.name == "nt", reason="runs the POSIX command with bash")
 class TestWorkDirRemoval:
     @pytest.mark.asyncio
     @patch("openhands.automation.execution._upload", new_callable=AsyncMock)
@@ -445,6 +442,10 @@ class TestWorkDirRemoval:
         assert not work_dir.exists()
 
 
+@pytest.mark.skipif(
+    os.name == "nt",
+    reason="runs the POSIX env-file prefix with bash; Windows uses windows_runner.py",
+)
 class TestPrivateEnvironmentInjection:
     def test_env_file_is_loaded_and_removed(self, tmp_path):
         env_path = tmp_path / "private.env"
