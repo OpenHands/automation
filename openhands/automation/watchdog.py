@@ -186,6 +186,19 @@ def _should_cleanup_after_terminal(
     return bool(run.sandbox_id) or backend.is_local_mode
 
 
+def _defers_sandbox_cleanup(run: AutomationRun, settings: Settings) -> bool:
+    """Whether the run's sandbox is paused now and deleted after the delay.
+
+    Never one shared with other conversations: the backend stops the run's
+    own work in it instead.
+    """
+    return bool(
+        settings.sandbox_cleanup_delay_seconds > 0
+        and run.sandbox_id
+        and run.sandbox_shared is not True
+    )
+
+
 async def _defer_sandbox_cleanup(
     session: AsyncSession,
     run: AutomationRun,
@@ -422,7 +435,7 @@ async def _verify_and_mark_run(
         if result.rowcount > 0:
             keep_alive = await _get_automation_keep_alive(session, run)
             if _should_cleanup_after_terminal(run, keep_alive, backend):
-                if settings.sandbox_cleanup_delay_seconds > 0 and run.sandbox_id:
+                if _defers_sandbox_cleanup(run, settings):
                     await _defer_sandbox_cleanup(session, run, backend, settings, now)
                 else:
                     try:
@@ -498,7 +511,7 @@ async def _verify_and_mark_run(
     if not skip_local_cleanup and _should_cleanup_after_terminal(
         run, keep_alive, backend
     ):
-        if settings.sandbox_cleanup_delay_seconds > 0 and run.sandbox_id:
+        if _defers_sandbox_cleanup(run, settings):
             await _defer_sandbox_cleanup(session, run, backend, settings, now)
         else:
             try:

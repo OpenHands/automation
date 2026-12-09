@@ -8,6 +8,7 @@ local agent servers.
 import logging
 from enum import StrEnum
 
+import httpx
 from pydantic.dataclasses import dataclass
 
 from openhands.automation.utils.log_context import log_extra
@@ -50,6 +51,32 @@ async def stop_bash_command(agent_url: str, session_key: str, command_id: str) -
         logger.warning("Failed to stop bash command %s", command_id, exc_info=True)
         return False
     logger.info("Stopped bash command %s", command_id)
+    return True
+
+
+async def pause_conversation(
+    agent_url: str, session_key: str, conversation_id: str
+) -> bool:
+    """Pause a conversation on the agent server, so its agent stops working.
+
+    Stopping a run's command only stops the script that drives the
+    conversation; the agent loop runs in the agent server. A finished
+    conversation is left as it is. A failure is logged, not raised, and
+    returns False.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                f"{agent_url.rstrip('/')}/api/conversations/{conversation_id}/pause",
+                headers={"X-Session-API-Key": session_key},
+            )
+            resp.raise_for_status()
+    except Exception:
+        logger.warning(
+            "Failed to pause conversation %s", conversation_id, exc_info=True
+        )
+        return False
+    logger.info("Paused conversation %s", conversation_id)
     return True
 
 

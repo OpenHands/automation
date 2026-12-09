@@ -6,6 +6,10 @@ so the sandbox and conversation starts are the requests production sends
 ``POST /api/v1/sandboxes/start-with-agent-profile``; an app server without that
 route answers 404/405 before allocating anything. A run without a profile
 keeps the plain ``POST /api/v1/sandboxes``.
+
+A run whose conversation the app server starts also follows the profile's
+sandbox option (OHE-4321): the app server may answer with a sandbox the
+owner's other conversations use.
 """
 
 import json
@@ -28,6 +32,7 @@ from openhands.automation.models import Automation, AutomationRun, AutomationRun
 from openhands.automation.storage import get_file_store
 from openhands.automation.storage.local import LocalFileStore
 from openhands.automation.utils import utcnow
+from openhands.automation.utils.tarball_validation import build_internal_url
 
 
 API = "https://app.test"
@@ -37,6 +42,14 @@ PROFILE_ID = "0a1b2c3d-0000-4000-8000-000000000197"
 PROFILE_NAME = "plugin-agent"
 USER_ID = uuid.UUID("0a1b2c3d-0000-4000-8000-0000000000bb")
 ORG_ID = uuid.UUID("0a1b2c3d-0000-4000-8000-0000000000aa")
+EXTERNAL_TARBALL = "https://tarballs.test/run.tar.gz"
+# A prompt preset the service stores; its runner is replaced at dispatch.
+STORED_PRESET = (
+    Path(__file__).parent / "fixtures" / "preset_tarballs" / "prompt-1.27.0.tar.gz"
+).read_bytes()
+# What the app server answers when the profile shares and a sandbox was running.
+JOINED = {"shared": True, "reused": True}
+CONVERSATION_FOLDER = "/workspace/project/0a1b2c3d000040008000000000000c01"
 
 
 class FakeOpenHandsApi:
@@ -46,13 +59,19 @@ class FakeOpenHandsApi:
     the profile, ``"profiles_off"`` echoes null (Agent Profiles off),
     ``"older"`` is an app server
     without the route (FastAPI's plain 405), or a ``(status, detail)`` reply.
+    ``sandbox_answer`` is what the profile route adds about the sandbox, and
+    ``conversation_folder`` the folder the started conversation reports.
     """
 
     def __init__(
         self,
         profile_start: str | tuple[int, object] = "current",
+        sandbox_answer: dict | None = None,
+        conversation_folder: str | None = None,
     ):
         self.profile_start = profile_start
+        self.sandbox_answer = sandbox_answer or {}
+        self.conversation_folder = conversation_folder
         self.plain_starts: list[httpx.Request] = []
         self.profile_starts: list[dict] = []
         self.conversation_starts: list[dict] = []
@@ -74,7 +93,9 @@ class FakeOpenHandsApi:
             "current": body["agent_profile_id"],
             "profiles_off": None,
         }[self.profile_start]
-        return httpx.Response(200, json=self._sandbox(agent_profile_id=echo))
+        return httpx.Response(
+            200, json=self._sandbox(agent_profile_id=echo, **self.sandbox_answer)
+        )
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path, method = request.url.path, request.method
@@ -116,6 +137,11 @@ class FakeOpenHandsApi:
                         "launched_agent_profile": (
                             {"agent_profile_id": profile} if profile else None
                         ),
+                        "tags": (
+                            {"archiveworkspacepath": self.conversation_folder}
+                            if self.conversation_folder
+                            else {}
+                        ),
                     }
                 ],
             )
@@ -154,6 +180,8 @@ async def _run(
     agent_profile_id: str | None,
     preset_type: str | None = "prompt",
     plugin_spec: dict | None = None,
+    tarball_path: str = EXTERNAL_TARBALL,
+    subject_key: str | None = None,
 ):
     async with session_factory() as session:
         automation = Automation(
@@ -161,11 +189,7 @@ async def _run(
             org_id=ORG_ID,
             name="Profile sandbox",
             trigger={"type": "cron", "schedule": "* * * * *", "timezone": "UTC"},
-            tarball_path=(
-                "plugin-spec://runtime"
-                if plugin_spec
-                else "https://tarballs.test/run.tar.gz"
-            ),
+            tarball_path="plugin-spec://runtime" if plugin_spec else tarball_path,
             entrypoint="python main.py",
             preset_metadata={"preset_type": preset_type} if preset_type else None,
             plugin_spec=plugin_spec,
@@ -178,6 +202,7 @@ async def _run(
             automation_id=automation.id,
             status=AutomationRunStatus.RUNNING,
             started_at=utcnow(),
+            subject_key=subject_key,
         )
         session.add(run)
         await session.commit()
@@ -200,6 +225,10 @@ async def _dispatch(run, settings, session_factory, api: FakeOpenHandsApi):
                 new=mint_key,
             ),
             patch("openhands.automation.dispatcher.upload_files", new=AsyncMock()),
+            patch(
+                "openhands.automation.dispatcher._download_internal_tarball",
+                new=AsyncMock(return_value=STORED_PRESET),
+            ),
             patch(
                 "openhands.automation.dispatcher.execute_in_context",
                 new=AsyncMock(return_value=executed),
@@ -235,7 +264,7 @@ async def test_the_selected_profile_picks_the_sandbox_and_the_conversation(
 
     result = await _dispatch(run, mock_settings, async_session_factory, api)
 
-    assert api.profile_starts == [{"agent_profile_id": PROFILE_ID}]
+    assert [start["agent_profile_id"] for start in api.profile_starts] == [PROFILE_ID]
     assert api.plain_starts == []
     if preset_type:
         [start] = api.conversation_starts
@@ -245,6 +274,109 @@ async def test_the_selected_profile_picks_the_sandbox_and_the_conversation(
         assert api.conversation_starts == []
     assert result.run.status == AutomationRunStatus.RUNNING
     result.execute.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("preset_type", "subject_key", "follows"),
+    [("prompt", None, True), (None, None, False), ("prompt", "acme/api/1", False)],
+    ids=["preset", "custom", "continues-a-conversation"],
+)
+async def test_only_a_new_conversation_the_app_server_starts_follows_the_sandbox_option(
+    async_session_factory, mock_settings, preset_type, subject_key, follows
+):
+    api = FakeOpenHandsApi()
+    run = await _run(
+        async_session_factory,
+        agent_profile_id=PROFILE_ID,
+        preset_type=preset_type,
+        subject_key=subject_key,
+    )
+
+    await _dispatch(run, mock_settings, async_session_factory, api)
+
+    [start] = api.profile_starts
+    assert start.get("allow_shared_sandbox", False) is follows
+
+
+async def test_a_run_in_a_shared_sandbox_keeps_to_folders_of_its_own(
+    async_session_factory, mock_settings
+):
+    api = FakeOpenHandsApi(
+        sandbox_answer=JOINED, conversation_folder=CONVERSATION_FOLDER
+    )
+    run = await _run(
+        async_session_factory,
+        agent_profile_id=PROFILE_ID,
+        tarball_path=build_internal_url(uuid.uuid4()),
+    )
+
+    result = await _dispatch(run, mock_settings, async_session_factory, api)
+
+    started = result.execute.await_args.kwargs
+    assert started["work_dir"] == f"/workspace/.automation/runs/{run.id}"
+    assert started["remove_work_dir_on_exit"] is True
+    assert started["env_vars"]["AUTOMATION_WORKSPACE_DIR"] == CONVERSATION_FOLDER
+
+
+async def test_a_run_in_a_shared_sandbox_is_recorded_with_its_conversation(
+    async_session_factory, mock_settings
+):
+    """Ending the run later stops its own work and leaves the sandbox."""
+    api = FakeOpenHandsApi(
+        sandbox_answer=JOINED, conversation_folder=CONVERSATION_FOLDER
+    )
+    run = await _run(
+        async_session_factory,
+        agent_profile_id=PROFILE_ID,
+        tarball_path=build_internal_url(uuid.uuid4()),
+    )
+
+    result = await _dispatch(run, mock_settings, async_session_factory, api)
+
+    recorded = result.run
+    assert (recorded.sandbox_id, recorded.sandbox_shared) == ("sb-1", True)
+    assert recorded.conversation_id == "c-1"
+
+
+@pytest.mark.parametrize(
+    ("conversation_folder", "stored", "code"),
+    [
+        (None, True, "shared_sandbox_folder_missing"),
+        (CONVERSATION_FOLDER, False, "shared_sandbox_runner_unsupported"),
+    ],
+    ids=["no-folder-reported", "runner-the-service-cannot-read"],
+)
+async def test_a_run_that_cannot_keep_to_its_own_folder_fails_and_the_sandbox_stays(
+    async_session_factory, mock_settings, conversation_folder, stored, code
+):
+    api = FakeOpenHandsApi(
+        sandbox_answer=JOINED, conversation_folder=conversation_folder
+    )
+    run = await _run(
+        async_session_factory,
+        agent_profile_id=PROFILE_ID,
+        tarball_path=build_internal_url(uuid.uuid4()) if stored else EXTERNAL_TARBALL,
+    )
+
+    result = await _dispatch(run, mock_settings, async_session_factory, api)
+
+    assert result.run.status == AutomationRunStatus.FAILED
+    assert result.run.status_detail["code"] == code
+    assert api.deleted == []
+    result.execute.assert_not_awaited()
+
+
+async def test_an_app_server_that_ignores_the_option_gives_the_run_its_own_sandbox(
+    async_session_factory, mock_settings
+):
+    """An earlier app server answers without ``shared``: nothing changes."""
+    api = FakeOpenHandsApi()
+    run = await _run(async_session_factory, agent_profile_id=PROFILE_ID)
+
+    result = await _dispatch(run, mock_settings, async_session_factory, api)
+
+    assert result.execute.await_args.kwargs["work_dir"] == "/workspace/project"
+    assert result.run.sandbox_shared is None
 
 
 async def test_without_a_profile_the_sandbox_start_is_unchanged(
