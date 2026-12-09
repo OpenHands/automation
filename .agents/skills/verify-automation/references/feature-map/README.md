@@ -8,7 +8,7 @@ contract between a dispatched run and the Agent Server it runs on. Read this
 index before driving the service, then use the matching family file as the
 recipe.
 
-Maintenance baseline: `7cda26ab0f60158a2a6dc74964e9aaf84008e04a` (first pass, 2026-10-12).
+Maintenance baseline: `6fd57ca10fe086892049482fae0b6aa7701e18d3` (1.39.0, pass of 2026-12-06).
 
 The map has **287 sub-features**.
 

@@ -1706,6 +1706,12 @@ class TestBuildEventPayload:
 class TestExecuteRunConcurrencyLimit:
     """Quota-limited runs are skipped without disabling their automation."""
 
+    @pytest.fixture(autouse=True)
+    def _fast_retries(self, monkeypatch):
+        sandbox_cfg = get_config().sandbox
+        monkeypatch.setattr(sandbox_cfg, "sandbox_provision_retry_delay", 0)
+        monkeypatch.setattr(sandbox_cfg, "sandbox_provision_max_attempts", 3)
+
     async def _make_running_run(self, async_session_factory):
         """Create an automation + a RUNNING run (as the dispatcher leaves it
         right before calling get_execution_context), with the automation
@@ -2109,10 +2115,11 @@ class TestExecuteRunConcurrencyLimit:
         transient,
         kind,
     ):
-        """A 401/403/404 from the key mint is a permanent run failure; a 5xx is
-        transient. The run fails either way and no sandbox is created. A 403/404
-        is kind ``auth`` (the run-as identity), which the unhealthy check counts;
-        a 401 (the shared service key) stays ``unknown``."""
+        """A 401/403/404 from the key mint is a permanent run failure; a 5xx or
+        429 is transient and retried before the run fails. No sandbox is created
+        either way. A 403/404 is kind ``auth`` (the run-as identity), which the
+        unhealthy check counts; a 401 (the shared service key) stays
+        ``unknown``."""
         from openhands.automation.utils.api_key import APIKeyError
 
         run, run_id, automation_id = await self._make_running_run(async_session_factory)
@@ -2128,6 +2135,7 @@ class TestExecuteRunConcurrencyLimit:
             await _execute_run(run, mock_settings, async_session_factory, mock_client)
 
         backend.release_context.assert_not_called()
+        assert backend.get_execution_context.await_count == (3 if transient else 1)
         async with async_session_factory() as session:
             updated = await session.get(AutomationRun, run_id)
             assert updated.status == AutomationRunStatus.FAILED
@@ -2149,7 +2157,8 @@ class TestExecuteRunConcurrencyLimit:
     async def test_run_as_key_mint_network_error_is_transient(
         self, async_session_factory, mock_settings, mock_client
     ):
-        """A network failure reaching the key mint has no status and is transient."""
+        """A network failure reaching the key mint has no status, is transient
+        and is retried before the run fails."""
         import httpx
 
         from openhands.automation.utils.api_key import APIKeyError
@@ -2166,6 +2175,8 @@ class TestExecuteRunConcurrencyLimit:
         with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
             await _execute_run(run, mock_settings, async_session_factory, mock_client)
 
+        attempts = backend.get_execution_context.await_count
+        assert attempts == 3, f"key mint attempts: {attempts}"
         async with async_session_factory() as session:
             updated = await session.get(AutomationRun, run_id)
             assert updated.status == AutomationRunStatus.FAILED
@@ -2649,7 +2660,8 @@ class TestDispatchConcurrencyGate:
                     .where(AutomationRun.id == ids[0])
                     .values(
                         created_at=utcnow() - timedelta(hours=7),
-                        deferred_until=utcnow() - timedelta(seconds=1),
+                        # Due long enough ago that the claim grace has passed.
+                        deferred_until=utcnow() - timedelta(minutes=5),
                     )
                 )
                 await session.commit()
@@ -3300,6 +3312,205 @@ class TestExpireAgedDeferredRuns:
             assert updated.status == AutomationRunStatus.PENDING
 
 
+class TestExpireAgedDeferredRunsClaimGrace:
+    """The sweep leaves a just-due run to the dispatch claim for a grace period."""
+
+    async def _seed(self, async_session_factory, *, due_seconds_ago: int):
+        async with async_session_factory() as session:
+            automation = Automation(
+                user_id=TEST_USER_ID,
+                org_id=TEST_ORG_ID,
+                name="Test",
+                trigger={"type": "cron", "schedule": "* * * * *", "timezone": "UTC"},
+                tarball_path="s3://bucket/code.tar.gz",
+                entrypoint="uv run main.py",
+                enabled=True,
+            )
+            session.add(automation)
+            await session.commit()
+            run = AutomationRun(
+                automation_id=automation.id,
+                status=AutomationRunStatus.PENDING,
+                created_at=utcnow() - timedelta(hours=7),
+                deferred_until=utcnow() - timedelta(seconds=due_seconds_ago),
+            )
+            session.add(run)
+            await session.commit()
+            return run.id
+
+    @pytest.mark.parametrize(
+        ("due_seconds_ago", "expected_status"),
+        [(5, AutomationRunStatus.PENDING), (30, AutomationRunStatus.SKIPPED)],
+    )
+    async def test_grace_delays_only_just_due_runs(
+        self, async_session_factory, due_seconds_ago, expected_status
+    ):
+        run_id = await self._seed(
+            async_session_factory, due_seconds_ago=due_seconds_ago
+        )
+
+        await expire_aged_deferred_runs(
+            async_session_factory,
+            max_age_seconds=6 * 3600,
+            status_detail={"kind": "defer_expired"},
+            claim_grace_seconds=20,
+        )
+
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            assert run.status == expected_status
+
+
+class TestDeferredRunFinalAttempt:
+    """A run whose last deferral is capped at the max age still gets that attempt.
+
+    Runs the real ``dispatch_pending_runs``, ``_execute_run``, deferral and
+    expiry sweep with the default deferral settings. Only the sandbox API and
+    the key mint are stubbed. "Time passing" moves the run's timestamps back.
+    """
+
+    @pytest.fixture
+    def sandbox_api(self, monkeypatch):
+        state = {"capacity": False, "creates": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and request.url.path == "/api/v1/sandboxes":
+                state["creates"] += 1
+                if not state["capacity"]:
+                    return httpx.Response(
+                        429,
+                        json={
+                            "detail": {
+                                "error": "CONCURRENCY_LIMIT_REACHED",
+                                "message": "Concurrency limit reached",
+                            }
+                        },
+                    )
+                return httpx.Response(200, json={"id": "sb-ok"})
+            if request.method == "GET" and request.url.path == "/api/v1/sandboxes":
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "id": "sb-ok",
+                            "status": "RUNNING",
+                            "session_api_key": "sess",
+                            "exposed_urls": [
+                                {"name": "AGENT_SERVER", "url": "http://agent.test"}
+                            ],
+                        }
+                    ],
+                )
+            return httpx.Response(200, json={})
+
+        async def mint(_run):
+            return "sk-user"
+
+        monkeypatch.setattr(
+            "openhands.automation.backends.cloud.get_api_key_for_automation_run", mint
+        )
+        monkeypatch.setattr(get_config().sandbox, "sandbox_poll_interval", 0)
+        monkeypatch.setattr(
+            "openhands.automation.dispatcher.get_backend",
+            lambda run: CloudSandboxBackend(api_url="https://api.test", run=run),
+        )
+        state["transport"] = httpx.MockTransport(handler)
+        return state
+
+    async def _poll(self, async_session_factory, mock_settings, transport):
+        async with httpx.AsyncClient(transport=transport) as client:
+            await dispatch_pending_runs(async_session_factory, mock_settings, client)
+            tasks = [
+                t
+                for t in asyncio.all_tasks()
+                if t.get_name().startswith("execute-run-")
+            ]
+            await asyncio.gather(*tasks)
+
+    async def _seed_late_run(self, async_session_factory, max_age: int):
+        """A run blocked for most of its window: its next backoff is past the
+        deadline, so this deferral is capped at it."""
+        async with async_session_factory() as session:
+            automation = Automation(
+                user_id=TEST_USER_ID,
+                org_id=TEST_ORG_ID,
+                name="Test",
+                trigger={"type": "cron", "schedule": "* * * * *", "timezone": "UTC"},
+                tarball_path="https://example.com/code.tar.gz",
+                entrypoint="uv run main.py",
+                enabled=True,
+            )
+            session.add(automation)
+            await session.commit()
+            run = AutomationRun(
+                automation_id=automation.id,
+                status=AutomationRunStatus.PENDING,
+                created_at=utcnow() - timedelta(seconds=max_age - 600),
+                deferral_count=8,
+            )
+            session.add(run)
+            await session.commit()
+            return run.id
+
+    async def _defer_to_deadline_then_let_it_pass(
+        self, async_session_factory, mock_settings, sandbox_api
+    ):
+        max_age = get_config().service.defer_max_age_seconds
+        run_id = await self._seed_late_run(async_session_factory, max_age)
+
+        await self._poll(async_session_factory, mock_settings, sandbox_api["transport"])
+
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            assert run.status == AutomationRunStatus.PENDING
+            assert run.status_detail["kind"] == "concurrency_limit"
+            deadline = run.created_at + timedelta(seconds=max_age)
+            assert abs(run.deferred_until - deadline) < timedelta(seconds=1)
+            # The deadline passes: shift the run back as far as the clock moved.
+            elapsed = run.deferred_until - utcnow() + timedelta(seconds=1)
+            run.created_at -= elapsed
+            run.deferred_until -= elapsed
+            await session.commit()
+        assert sandbox_api["creates"] == 1
+        return run_id
+
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_run_starts_when_capacity_is_back_at_its_deadline(
+        self, mock_execute, async_session_factory, mock_settings, sandbox_api
+    ):
+        mock_execute.return_value = MagicMock(
+            success=True, bash_command_id="cmd-1", error=None
+        )
+        run_id = await self._defer_to_deadline_then_let_it_pass(
+            async_session_factory, mock_settings, sandbox_api
+        )
+        sandbox_api["capacity"] = True
+
+        await self._poll(async_session_factory, mock_settings, sandbox_api["transport"])
+
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            assert run.status == AutomationRunStatus.RUNNING, run.status_detail["kind"]
+            assert run.sandbox_id == "sb-ok"
+        assert sandbox_api["creates"] == 2
+        mock_execute.assert_awaited_once()
+
+    async def test_still_blocked_final_attempt_expires_the_run(
+        self, async_session_factory, mock_settings, sandbox_api
+    ):
+        run_id = await self._defer_to_deadline_then_let_it_pass(
+            async_session_factory, mock_settings, sandbox_api
+        )
+
+        await self._poll(async_session_factory, mock_settings, sandbox_api["transport"])
+
+        assert sandbox_api["creates"] == 2, "no final sandbox attempt was made"
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            assert run.status == AutomationRunStatus.SKIPPED
+            assert run.status_detail["kind"] == "defer_expired"
+
+
 class TestExecuteRunProvisioningRetry:
     """A sandbox that fails to start before the entrypoint runs is retried with
     a fresh sandbox, as long as the run is still RUNNING."""
@@ -3501,6 +3712,46 @@ class TestExecuteRunProvisioningRetry:
         assert updated.error_detail == error
         assert updated.status_detail is None
 
+    @pytest.mark.parametrize(
+        "terminal_status", [AutomationRunStatus.CANCELLED, AutomationRunStatus.FAILED]
+    )
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_no_retry_if_run_becomes_terminal_during_backoff(
+        self,
+        mock_execute,
+        async_session_factory,
+        mock_settings,
+        mock_client,
+        terminal_status,
+    ):
+        run, run_id = await self._make_running_run(async_session_factory)
+        request = httpx.Request("POST", "https://api.test/api/v1/sandboxes")
+        unavailable = httpx.HTTPStatusError(
+            "unavailable", request=request, response=httpx.Response(503)
+        )
+        backend = self._backend([unavailable, self._ctx()])
+
+        async def backoff(_delay):
+            await self._set_status(
+                async_session_factory, run_id, terminal_status, "Stopped during backoff"
+            )
+
+        with (
+            patch("openhands.automation.dispatcher.get_backend", return_value=backend),
+            patch(
+                "openhands.automation.dispatcher.asyncio",
+                SimpleNamespace(sleep=backoff),
+            ),
+        ):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        backend.get_execution_context.assert_awaited_once()
+        mock_execute.assert_not_awaited()
+        updated = await self._load(async_session_factory, run_id)
+        assert updated.status == terminal_status
+        assert updated.error_detail == "Stopped during backoff"
+        assert updated.sandbox_id is None
+
     @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
     async def test_cancel_during_provisioning_releases_sandbox(
         self, mock_execute, async_session_factory, mock_settings, mock_client
@@ -3562,6 +3813,85 @@ class TestExecuteRunProvisioningRetry:
         assert updated.status == AutomationRunStatus.FAILED
         assert updated.status_detail is not None
         assert updated.status_detail["kind"] == "unknown"
+
+    async def test_client_error_from_sandbox_api_is_not_retried(
+        self, async_session_factory, mock_settings, mock_client
+    ):
+        request = httpx.Request("POST", "https://api.test/api/v1/sandboxes")
+        error = httpx.HTTPStatusError(
+            "bad request", request=request, response=httpx.Response(400)
+        )
+        run, run_id = await self._make_running_run(async_session_factory)
+        backend = self._backend(error)
+
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        assert backend.get_execution_context.await_count == 1
+        updated = await self._load(async_session_factory, run_id)
+        assert updated.status == AutomationRunStatus.FAILED
+
+    @pytest.mark.parametrize("fault", ["create_503", "create_connect", "poll_502"])
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_transient_sandbox_api_error_gets_a_fresh_sandbox(
+        self, mock_execute, fault, async_session_factory, mock_settings, monkeypatch
+    ):
+        """One 5xx or dropped connection from the sandbox API before the
+        entrypoint starts is retried through the real cloud backend."""
+        calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            call = f"{request.method} {request.url.path}"
+            calls.append(call)
+            first = calls.count(call) == 1
+            if call == "POST /api/v1/sandboxes":
+                if first and fault == "create_503":
+                    return httpx.Response(503, text="unavailable")
+                if first and fault == "create_connect":
+                    raise httpx.ConnectError("connection reset", request=request)
+                return httpx.Response(200, json={"id": "sb-ok"})
+            if call == "GET /api/v1/sandboxes":
+                if first and fault == "poll_502":
+                    return httpx.Response(502, text="bad gateway")
+                return httpx.Response(
+                    200,
+                    json=[
+                        {
+                            "id": "sb-ok",
+                            "status": "RUNNING",
+                            "session_api_key": "sess",
+                            "exposed_urls": [
+                                {"name": "AGENT_SERVER", "url": "http://agent.test"}
+                            ],
+                        }
+                    ],
+                )
+            return httpx.Response(200, json={})
+
+        async def mint(_run):
+            return "sk-user"
+
+        monkeypatch.setattr(
+            "openhands.automation.backends.cloud.get_api_key_for_automation_run", mint
+        )
+        monkeypatch.setattr(get_config().sandbox, "sandbox_poll_interval", 0)
+        mock_execute.return_value = MagicMock(
+            success=True, bash_command_id="cmd-1", error=None
+        )
+        run, run_id = await self._make_running_run(async_session_factory)
+        backend = CloudSandboxBackend(api_url="https://api.test", run=run)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with patch(
+                "openhands.automation.dispatcher.get_backend", return_value=backend
+            ):
+                await _execute_run(run, mock_settings, async_session_factory, client)
+
+        updated = await self._load(async_session_factory, run_id)
+        assert updated.status == AutomationRunStatus.RUNNING, updated.error_detail
+        assert updated.sandbox_id == "sb-ok"
+        assert calls.count("POST /api/v1/sandboxes") == 2
+        mock_execute.assert_awaited_once()
 
 
 class TestExecuteRunDerivedConversationId:
