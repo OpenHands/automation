@@ -7,6 +7,7 @@ import asyncio
 import base64
 import io
 import logging
+import shutil
 import subprocess
 import tarfile
 import uuid
@@ -455,16 +456,180 @@ class TestRunSyncCycle:
                 sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
             )
 
-        # The push failed, but the export bookkeeping must already be committed
+        # The push failed, but the cycle's DB writes must already be committed
         # and queryable from a fresh session -- proving the transaction wasn't
         # held open across the push.
         async with sqlite_session_factory() as session:
+            org_config = await get_or_create_org_config(session, LOCAL_ORG_ID)
+            assert org_config.last_synced_path == "automations"
             states = (
                 (await session.execute(select(AutomationGitSyncState))).scalars().all()
             )
             assert len(states) == 1
-            assert states[0].dirty is False
-            assert states[0].content_hash is not None
+            # Git never got the export, so the row stays dirty for a retry.
+            assert states[0].dirty is True
+
+    async def test_failed_push_is_exported_again_from_a_fresh_checkout(
+        self,
+        sqlite_session_factory,
+        file_store,
+        git_settings,
+        service_settings,
+        monkeypatch,
+        origin,
+    ):
+        """A push rejected by the remote, followed by a pod restart that wipes
+        the checkout, must not lose the export.
+        """
+        await _create_internal_automation(sqlite_session_factory, file_store)
+
+        import openhands.automation.git_sync.loop as loop_module
+
+        real_commit_and_push = loop_module.commit_and_push
+
+        async def failing_commit_and_push(*args, **kwargs):
+            raise GitSyncError("simulated push failure")
+
+        monkeypatch.setattr(loop_module, "commit_and_push", failing_commit_and_push)
+        with pytest.raises(GitSyncError):
+            await run_sync_cycle(
+                sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+            )
+
+        monkeypatch.setattr(loop_module, "commit_and_push", real_commit_and_push)
+        shutil.rmtree(git_settings.git_sync_local_workdir)
+        result = await run_sync_cycle(
+            sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+        )
+
+        assert result.exported == 1
+        assert result.pushed_commit is not None
+        verify_dir = origin.parent / "verify_after_failed_push"
+        subprocess.run(
+            ["git", "clone", f"file://{origin}", str(verify_dir)],
+            check=True,
+            capture_output=True,
+        )
+        slug_dir = verify_dir / "automations" / "my-first-automation"
+        assert (slug_dir / "tarball" / "main.py").read_text() == "print(1)"
+        async with sqlite_session_factory() as session:
+            state = (await session.execute(select(AutomationGitSyncState))).scalar_one()
+            assert state.dirty is False
+
+    async def test_edit_during_the_push_stays_dirty(
+        self,
+        sqlite_session_factory,
+        file_store,
+        git_settings,
+        service_settings,
+        monkeypatch,
+        origin,
+    ):
+        """An API edit that lands while the push runs was not in that push, so
+        the cycle must not clear its mark.
+        """
+        automation_id = await _create_internal_automation(
+            sqlite_session_factory, file_store
+        )
+
+        import openhands.automation.git_sync.loop as loop_module
+
+        real_commit_and_push = loop_module.commit_and_push
+
+        async def edit_then_push(*args, **kwargs):
+            async with sqlite_session_factory() as session:
+                automation = await session.get(Automation, automation_id)
+                automation.entrypoint = "python main.py --edited-mid-push"
+                await mark_git_sync_dirty(session, automation)
+                await session.commit()
+            return await real_commit_and_push(*args, **kwargs)
+
+        monkeypatch.setattr(loop_module, "commit_and_push", edit_then_push)
+        await run_sync_cycle(
+            sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+        )
+
+        async with sqlite_session_factory() as session:
+            state = (await session.execute(select(AutomationGitSyncState))).scalar_one()
+            assert state.dirty is True
+
+        monkeypatch.setattr(loop_module, "commit_and_push", real_commit_and_push)
+        result = await run_sync_cycle(
+            sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+        )
+        assert result.pushed_commit is not None
+        verify_dir = origin.parent / "verify_mid_push_edit"
+        subprocess.run(
+            ["git", "clone", f"file://{origin}", str(verify_dir)],
+            check=True,
+            capture_output=True,
+        )
+        exported = (
+            verify_dir / "automations" / "my-first-automation" / "automation.yaml"
+        ).read_text()
+        assert "--edited-mid-push" in exported
+
+    async def test_delete_with_a_failed_push_keeps_the_row_until_pushed(
+        self,
+        sqlite_session_factory,
+        file_store,
+        git_settings,
+        service_settings,
+        monkeypatch,
+        origin,
+    ):
+        """Dropping the state row before the push lands would let a later
+        import read the still-present directory as a new automation.
+        """
+        automation_id = await _create_internal_automation(
+            sqlite_session_factory, file_store
+        )
+        await run_sync_cycle(
+            sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+        )
+        async with sqlite_session_factory() as session:
+            automation = await session.get(Automation, automation_id)
+            automation.enabled = False
+            automation.deleted_at = utcnow()
+            await mark_git_sync_dirty(session, automation)
+            await session.commit()
+
+        import openhands.automation.git_sync.loop as loop_module
+
+        real_commit_and_push = loop_module.commit_and_push
+
+        async def failing_commit_and_push(*args, **kwargs):
+            raise GitSyncError("simulated push failure")
+
+        monkeypatch.setattr(loop_module, "commit_and_push", failing_commit_and_push)
+        with pytest.raises(GitSyncError):
+            await run_sync_cycle(
+                sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+            )
+        async with sqlite_session_factory() as session:
+            state = (await session.execute(select(AutomationGitSyncState))).scalar_one()
+            assert state.dirty is True
+
+        monkeypatch.setattr(loop_module, "commit_and_push", real_commit_and_push)
+        shutil.rmtree(git_settings.git_sync_local_workdir)
+        result = await run_sync_cycle(
+            sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+        )
+
+        assert result.imported == 0
+        assert result.pushed_commit is not None
+        verify_dir = origin.parent / "verify_failed_delete"
+        subprocess.run(
+            ["git", "clone", f"file://{origin}", str(verify_dir)],
+            check=True,
+            capture_output=True,
+        )
+        assert not (verify_dir / "automations" / "my-first-automation").exists()
+        async with sqlite_session_factory() as session:
+            remaining = (
+                (await session.execute(select(AutomationGitSyncState))).scalars().all()
+            )
+            assert remaining == []
 
     async def test_second_cycle_is_a_noop(
         self, sqlite_session_factory, file_store, git_settings, service_settings

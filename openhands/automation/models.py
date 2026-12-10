@@ -1149,9 +1149,15 @@ class AutomationGitSyncState(Base):
         DateTime(timezone=True), nullable=True
     )
 
-    # Set on every API create/update/delete, cleared once exported. While
-    # dirty, the DB side wins over a conflicting git-side change.
+    # Set on every API create/update/delete, cleared once the export is
+    # pushed. While dirty, the DB side wins over a conflicting git-side change.
     dirty: Mapped[bool] = mapped_column(default=True, nullable=False, index=True)
+
+    # Bumped whenever `dirty` is set, so clearing it after a push can tell
+    # whether the row was marked again while that push was running.
+    dirty_generation: Mapped[int] = mapped_column(
+        default=0, server_default=text("0"), nullable=False
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
