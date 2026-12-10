@@ -278,7 +278,8 @@ async def _cloud_dispatch(
     backend = MagicMock()
     backend.is_local_mode = True
     backend.get_work_dir = MagicMock(return_value="/workspace/project")
-    backend.plugin_source_secrets = secrets
+    backend.plugin_preflight_secrets = AsyncMock(side_effect=secrets)
+    backend.plugin_fetch_secrets = AsyncMock(side_effect=secrets)
     ctx = SimpleNamespace(
         agent_url="http://sandbox-agent",
         sandbox_id="sbx-1",
@@ -331,8 +332,16 @@ async def test_cloud_run_asks_for_fresh_references_at_each_fetch(
     )
     secrets = AsyncMock(return_value=_cloud_references(lookup_endpoint))
 
-    await _cloud_dispatch(run, mock_settings, async_session_factory, agent, secrets)
+    backend = await _cloud_dispatch(
+        run, mock_settings, async_session_factory, agent, secrets
+    )
 
+    backend.plugin_preflight_secrets.assert_awaited_once()
+    backend.plugin_fetch_secrets.assert_awaited_once()
+    assert (
+        backend.plugin_fetch_secrets.await_args.args[2]
+        is backend.get_execution_context.return_value
+    )
     assert [call.args[1] for call in secrets.await_args_list] == [
         ["PLUGIN_TOKEN"],
         ["PLUGIN_TOKEN"],

@@ -109,7 +109,8 @@ async def _dispatch(run, settings, session_factory, agent, secrets):
     backend = MagicMock()
     backend.is_local_mode = True
     backend.get_work_dir = MagicMock(return_value="/workspace/project")
-    backend.plugin_source_secrets = secrets
+    backend.plugin_preflight_secrets = AsyncMock(side_effect=secrets)
+    backend.plugin_fetch_secrets = AsyncMock(side_effect=secrets)
     ctx = SimpleNamespace(
         agent_url="http://sandbox-agent",
         sandbox_id="sbx-1",
@@ -168,6 +169,12 @@ async def test_the_app_server_gets_the_placeholder_source_after_the_fetch(
 
     # #696 unchanged: fresh references at the preflight and at the fetch, and
     # the agent server fetched the source unexpanded, with those references.
+    backend.plugin_preflight_secrets.assert_awaited_once()
+    backend.plugin_fetch_secrets.assert_awaited_once()
+    assert (
+        backend.plugin_fetch_secrets.await_args.args[2]
+        is backend.get_execution_context.return_value
+    )
     assert [call.args[1] for call in secrets.await_args_list] == [
         ["PLUGIN_TOKEN"],
         ["PLUGIN_TOKEN"],
