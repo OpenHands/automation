@@ -20,7 +20,7 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import ColumnElement, and_, func, literal, or_, select
+from sqlalchemy import ColumnElement, and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.auth import (
@@ -34,7 +34,7 @@ from openhands.automation.capabilities_router import (
     _schema_errors,
     factory_id_errors,
 )
-from openhands.automation.db import get_session, using_sqlite
+from openhands.automation.db import get_session
 from openhands.automation.draft_schemas import (
     FINAL_DRAFT_MODELS,
     DraftModel,
@@ -116,8 +116,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1/drafts", tags=["Automation Drafts"])
 
 # As with creating an automation, any org member may work with their own
-# drafts: a draft belongs to whoever saved it, and edit, dispatch and delete
-# check that the caller is its creator.
+# drafts: a draft belongs to whoever saved it, and every route reads only the
+# caller's own drafts (``_draft_visible_to``).
 _require_view_automations = require_permission("view_automations")
 
 
@@ -136,30 +136,15 @@ async def _assert_org_automation_exists(
 
 
 def _draft_visible_to(user: AuthenticatedUser) -> ColumnElement[bool]:
-    """Filter for the drafts of the user's org that the user may see.
+    """Filter for the drafts the user may see: the ones they saved.
 
-    The draft of a private automation is hidden like the automation itself
-    (``visible_to``): from everyone but its creator and holders of
-    ``manage_automations``.
-
-    JSON extraction mirrors ``find_existing_template_automation``. A draft
-    that does not set ``visibility`` yields NULL on both databases and is not
-    private.
+    A draft is hidden from everyone else in the org, whatever its
+    ``visibility`` and whatever the caller's permissions, so nobody is shown a
+    draft they may not edit, dispatch or delete.
     """
-    in_org = AutomationDraft.org_id == user.org_id
-    if "manage_automations" in user.permissions:
-        return in_org
-    if using_sqlite():
-        visibility = func.json_extract(AutomationDraft.draft_body, "$.visibility")
-    else:
-        visibility = AutomationDraft.draft_body.op("->>")("visibility")
     return and_(
-        in_org,
-        or_(
-            AutomationDraft.user_id == user.user_id,
-            visibility.is_(None),
-            visibility != literal(AutomationVisibility.PRIVATE.value),
-        ),
+        AutomationDraft.org_id == user.org_id,
+        AutomationDraft.user_id == user.user_id,
     )
 
 
@@ -179,15 +164,6 @@ async def _get_org_draft(
             status.HTTP_404_NOT_FOUND, detail="Automation draft not found"
         )
     return draft
-
-
-def _assert_draft_creator(draft: AutomationDraft, user: AuthenticatedUser) -> None:
-    if draft.user_id == user.user_id:
-        return
-    raise HTTPException(
-        status_code=status.HTTP_403_FORBIDDEN,
-        detail="Only the draft creator can modify or dispatch it",
-    )
 
 
 def _draft_run_as_user_id(draft: AutomationDraft) -> uuid.UUID:
@@ -745,7 +721,6 @@ async def update_draft(
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> AutomationDraftResponse:
     draft = await _get_org_draft(session, draft_id, user)
-    _assert_draft_creator(draft, user)
     endpoint = cast(DraftEndpoint, body.endpoint or draft.endpoint)
     draft_body = body.draft if body.draft is not None else draft.draft_body
     draft_body = _normalize_draft_body_or_422(endpoint, draft_body)
@@ -788,7 +763,6 @@ async def delete_draft(
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> None:
     draft = await _get_org_draft(session, draft_id, user)
-    _assert_draft_creator(draft, user)
     deleted_at = utcnow()
     draft.deleted_at = deleted_at
     await _delete_materialized_draft_automation(
@@ -813,7 +787,6 @@ async def dispatch_draft(
 ) -> AutomationRunResponse:
     del background_tasks
     draft = await _get_org_draft(session, draft_id, user)
-    _assert_draft_creator(draft, user)
     validated = await _refresh_validation(draft, request, user, session)
     if validated is None:
         await session.flush()
