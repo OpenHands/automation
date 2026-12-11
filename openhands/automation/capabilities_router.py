@@ -31,6 +31,7 @@ from openhands.automation.event_schemas.catalog import (
 from openhands.automation.factory_router import authorize_factory_change
 from openhands.automation.filter_eval import FilterFunctions
 from openhands.automation.providers import builtin_sources
+from openhands.automation.runtime_policy import runtime_setting
 from openhands.automation.scheduler import POLL_INTERVAL_SECONDS
 from openhands.automation.schemas import (
     CapabilitiesResponse,
@@ -113,7 +114,9 @@ async def get_capabilities(
     if not (config.service.is_local_mode or config.service.service_key):
         return CapabilitiesResponse(
             ready=False,
-            max_automation_timeout_seconds=config.sandbox.max_run_duration,
+            max_automation_timeout_seconds=runtime_setting(
+                "max_run_duration", config.sandbox.max_run_duration
+            ),
             trigger_kinds=[],
             event_sources=[],
             event_types=[],
@@ -146,7 +149,9 @@ async def get_capabilities(
 
     return CapabilitiesResponse(
         ready=True,
-        max_automation_timeout_seconds=config.sandbox.max_run_duration,
+        max_automation_timeout_seconds=runtime_setting(
+            "max_run_duration", config.sandbox.max_run_duration
+        ),
         trigger_kinds=["cron", "event"] if event_sources else ["cron"],
         event_sources=event_sources,
         event_types=(

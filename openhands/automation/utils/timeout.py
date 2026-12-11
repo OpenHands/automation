@@ -1,16 +1,22 @@
 """Automation timeout policy helpers."""
 
 from openhands.automation.config import get_config
+from openhands.automation.runtime_policy import runtime_setting
 
 
 def get_default_automation_timeout_seconds() -> int:
     """Return the configured default run timeout in seconds."""
-    return get_config().sandbox.default_run_duration
+    return min(
+        runtime_setting(
+            "default_run_duration", get_config().sandbox.default_run_duration
+        ),
+        get_max_automation_timeout_seconds(),
+    )
 
 
 def get_max_automation_timeout_seconds() -> int:
     """Return the configured maximum user-provided run timeout in seconds."""
-    return get_config().sandbox.max_run_duration
+    return runtime_setting("max_run_duration", get_config().sandbox.max_run_duration)
 
 
 def build_automation_timeout_description(*, include_default: bool) -> str:

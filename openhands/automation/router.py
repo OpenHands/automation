@@ -82,6 +82,7 @@ from openhands.automation.preset_router import (
     regenerate_preset_tarball,
     repos_config_json,
 )
+from openhands.automation.runtime_policy import runtime_setting
 from openhands.automation.schemas import (
     PRIVATE_SERVICE_ACCOUNT_ERROR,
     AutomationChangeListResponse,
@@ -1851,7 +1852,9 @@ async def complete_run(
     from openhands.automation.config import get_settings
 
     settings = get_settings()
-    cleanup_delay = settings.sandbox_cleanup_delay_seconds
+    cleanup_delay = runtime_setting(
+        "sandbox_cleanup_delay_seconds", settings.sandbox_cleanup_delay_seconds
+    )
     flush_grace = settings.sandbox_event_flush_grace_seconds
     tear_down = bool(run.sandbox_id) and automation.keep_alive is not True
     defer_cleanup = tear_down and (cleanup_delay > 0 or flush_grace > 0)

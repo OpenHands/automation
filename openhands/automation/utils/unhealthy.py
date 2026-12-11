@@ -33,6 +33,7 @@ from openhands.automation.models import (
     AutomationRunStatus,
     AutomationState,
 )
+from openhands.automation.runtime_policy import runtime_setting
 from openhands.automation.utils.change_events import (
     SYSTEM_ACTOR,
     record_core_disable,
@@ -305,10 +306,22 @@ async def maybe_disable_unhealthy_automation(
     """
     service = get_config().service
     if threshold is None:
-        threshold = service.failure_disable_threshold
+        threshold = runtime_setting(
+            "failure_disable_threshold", service.failure_disable_threshold
+        )
     threshold = max(threshold, 0)
-    consecutive = max(service.consecutive_failure_disable_threshold or 0, 0)
-    window_hours = service.consecutive_failure_disable_window_hours
+    consecutive = max(
+        runtime_setting(
+            "consecutive_failure_disable_threshold",
+            service.consecutive_failure_disable_threshold,
+        )
+        or 0,
+        0,
+    )
+    window_hours = runtime_setting(
+        "consecutive_failure_disable_window_hours",
+        service.consecutive_failure_disable_window_hours,
+    )
 
     limit = max(threshold, consecutive)
     if limit <= 0:

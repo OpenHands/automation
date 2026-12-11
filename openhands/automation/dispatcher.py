@@ -75,6 +75,7 @@ from openhands.automation.plugin_specs import (
     plugin_secret_names,
 )
 from openhands.automation.preset_router import with_current_preset_runner
+from openhands.automation.runtime_policy import RUN_TIMEOUT_METADATA_KEY
 from openhands.automation.subjects import conversation_id_for, service_account_id_of
 from openhands.automation.telemetry import (
     capture_automation_event,
@@ -1064,7 +1065,9 @@ async def _execute_run(
 
     # 1. Calculate effective timeout (doesn't depend on ctx). This same value
     # drives both the bash command timeout and the watchdog cleanup deadline.
-    effective_timeout = resolve_automation_timeout_seconds(automation.timeout)
+    effective_timeout = (run.run_metadata or {}).get(RUN_TIMEOUT_METADATA_KEY)
+    if effective_timeout is None:
+        effective_timeout = resolve_automation_timeout_seconds(automation.timeout)
 
     # 2. Preflight plugin automations before creating a sandbox. The agent server
     # performs the real fetch after it is ready, but this catches bad sources,
@@ -1711,6 +1714,7 @@ async def _execute_run(
             work_dir=work_dir,
             env_vars=env_vars,
             timeout=effective_timeout,
+            timeout_is_resolved=True,
             run_id=run_id,
             sandbox_id=ctx.sandbox_id,
             # A plugin spec stores its manifest's setup script, which lives in
@@ -1902,6 +1906,10 @@ async def dispatch_pending_runs(
                 # runs that die during provisioning. Once the bash command
                 # actually starts, _execute_run resets timeout_at to
                 # bash-start + run budget + margin (phase 2).
+                run.run_metadata = {
+                    **(run.run_metadata or {}),
+                    RUN_TIMEOUT_METADATA_KEY: run_timeout_seconds,
+                }
                 provisioning_deadline = _provisioning_deadline_seconds(
                     run_timeout_seconds
                 )

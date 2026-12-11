@@ -43,6 +43,10 @@ from openhands.automation.models import (
     AutomationRunStatus,
     IntegrationEvent,
 )
+from openhands.automation.runtime_policy import (
+    RUN_TIMEOUT_METADATA_KEY,
+    runtime_setting,
+)
 from openhands.automation.telemetry import capture_automation_event
 from openhands.automation.utils import log_extra
 from openhands.automation.utils.agent_server import VerificationOutcome
@@ -129,9 +133,11 @@ async def _defer_still_running(
     """
     extra = log_extra(run_id=str(run.id), sandbox_id=run.sandbox_id)
     sandbox_cfg = get_config().sandbox
-    effective_timeout = resolve_automation_timeout_seconds(
-        await _get_automation_timeout(session, run)
-    )
+    effective_timeout = (run.run_metadata or {}).get(RUN_TIMEOUT_METADATA_KEY)
+    if effective_timeout is None:
+        effective_timeout = resolve_automation_timeout_seconds(
+            await _get_automation_timeout(session, run)
+        )
     anchor = ensure_utc(run.started_at or run.created_at)
     hard_deadline = anchor + timedelta(
         seconds=sandbox_cfg.sandbox_ready_timeout
@@ -209,7 +215,12 @@ async def _defer_sandbox_cleanup(
         .where(AutomationRun.id == run.id)
         .values(
             sandbox_cleanup_due_at=now
-            + timedelta(seconds=settings.sandbox_cleanup_delay_seconds)
+            + timedelta(
+                seconds=runtime_setting(
+                    "sandbox_cleanup_delay_seconds",
+                    settings.sandbox_cleanup_delay_seconds,
+                )
+            )
         )
     )
     try:
@@ -422,7 +433,14 @@ async def _verify_and_mark_run(
         if result.rowcount > 0:
             keep_alive = await _get_automation_keep_alive(session, run)
             if _should_cleanup_after_terminal(run, keep_alive, backend):
-                if settings.sandbox_cleanup_delay_seconds > 0 and run.sandbox_id:
+                if (
+                    runtime_setting(
+                        "sandbox_cleanup_delay_seconds",
+                        settings.sandbox_cleanup_delay_seconds,
+                    )
+                    > 0
+                    and run.sandbox_id
+                ):
                     await _defer_sandbox_cleanup(session, run, backend, settings, now)
                 else:
                     try:
@@ -498,7 +516,13 @@ async def _verify_and_mark_run(
     if not skip_local_cleanup and _should_cleanup_after_terminal(
         run, keep_alive, backend
     ):
-        if settings.sandbox_cleanup_delay_seconds > 0 and run.sandbox_id:
+        if (
+            runtime_setting(
+                "sandbox_cleanup_delay_seconds", settings.sandbox_cleanup_delay_seconds
+            )
+            > 0
+            and run.sandbox_id
+        ):
             await _defer_sandbox_cleanup(session, run, backend, settings, now)
         else:
             try:

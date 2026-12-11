@@ -35,6 +35,7 @@ from openhands.automation.observability import init_observability
 from openhands.automation.outcome_router import router as outcome_router
 from openhands.automation.preset_router import router as preset_router
 from openhands.automation.router import router
+from openhands.automation.runtime_policy import refresh_policy, runtime_policy_loop
 from openhands.automation.scheduler import scheduler_loop
 from openhands.automation.service_router import router as service_router
 from openhands.automation.streams import stream_supervisor_loop
@@ -142,6 +143,10 @@ async def lifespan(app: FastAPI):
     # Start the background scheduler and dispatcher
     shutdown_event = asyncio.Event()
     app.state.shutdown_event = shutdown_event
+    await refresh_policy(app.state.http_client, settings)
+    runtime_policy_task = asyncio.create_task(
+        runtime_policy_loop(app.state.http_client, settings, shutdown_event)
+    )
 
     # Scheduler: polls automations and creates PENDING runs
     scheduler_task = asyncio.create_task(
@@ -235,6 +240,7 @@ async def lifespan(app: FastAPI):
 
     # Wait for all tasks to exit gracefully
     shutdown_tasks: list[tuple[str, asyncio.Task]] = [
+        ("runtime_policy", runtime_policy_task),
         ("scheduler", scheduler_task),
         ("dispatcher", dispatcher_task),
         ("watchdog", watchdog_task),
