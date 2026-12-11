@@ -592,9 +592,11 @@ exactly one org, the deterministic local org from `auth.py`'s
   `state`; and the import keeps an existing automation's status and starts a
   new folder INACTIVE, whatever the YAML says. Drafts are exempt from all
   three: DRAFT exports, imports and validates as before. Turning the option
-  off marks the org's automations dirty, so the next cycle writes their
-  current status back; turning it on rewrites nothing, and activation lines
-  already in the repo are ignored until that automation is next exported.
+  off clears the org's automations' `content_hash` rather than marking them
+  dirty: the next cycle first imports git edits not yet imported, then
+  re-exports every one of them with its current status. Turning it on
+  rewrites nothing, and activation lines already in the repo are ignored
+  until that automation is next exported.
 - Automations that predate git sync being switched on have no state row, and the
   export only reads dirty ones. `_backfill_missing_states` creates them (dirty)
   for the org at the start of every cycle, so the first sync exports everything

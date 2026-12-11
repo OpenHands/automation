@@ -960,7 +960,11 @@ async def _import_from_git(
                         head,
                         pending_storage_deletes,
                         commit_author,
-                        keep_activation_local,
+                        # A cleared hash means the option was just turned off
+                        # (`_forgotten_exports`): the file still carries the
+                        # status from before it was on, and the status kept
+                        # locally is the one the repo is brought in line with.
+                        keep_activation_local or state.content_hash is None,
                     )
         except (ValidationError, ValueError) as e:
             del pending_storage_deletes[pending_snapshot:]
@@ -1043,6 +1047,46 @@ async def _handle_path_change(
         new_path,
         leftover,
         old_path,
+    )
+
+
+async def _forgotten_exports(
+    session: AsyncSession, org_id: uuid.UUID
+) -> list[uuid.UUID]:
+    """Synced automations whose `content_hash` was cleared, not marked dirty.
+
+    Turning `git_sync_keep_activation_local` off does this (see
+    `apply_git_sync_config_override`): their activation status was never
+    exported, but nothing else changed in the DB, so a git edit not yet
+    imported must not be overwritten. Read before the import, which sets the
+    hash of any directory it imports.
+    """
+    return list(
+        (
+            await session.execute(
+                select(AutomationGitSyncState.automation_id).where(
+                    AutomationGitSyncState.org_id == org_id,
+                    AutomationGitSyncState.dirty.is_(False),
+                    AutomationGitSyncState.content_hash.is_(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+
+async def _mark_forgotten_exports_dirty(
+    session: AsyncSession, automation_ids: list[uuid.UUID]
+) -> None:
+    """After the import, so the export writes the DB copy with any pending git
+    edits already applied, plus the activation status."""
+    if not automation_ids:
+        return
+    await session.execute(
+        update(AutomationGitSyncState)
+        .where(AutomationGitSyncState.automation_id.in_(automation_ids))
+        .values(dirty=True)
     )
 
 
@@ -1468,6 +1512,8 @@ async def _run_sync_cycle_leased(
             await _handle_path_change(session, org_id, workdir, last_path, sync_path)
         org_config.last_synced_path = sync_path
 
+        forgotten_exports = await _forgotten_exports(session, org_id)
+
         if head is not None and head != last_commit:
             await _import_from_git(
                 session,
@@ -1484,6 +1530,11 @@ async def _run_sync_cycle_leased(
                 result,
                 pending_storage_deletes,
             )
+
+        # Left alone while activation is local: that export would only drop
+        # activation lines from the repo, which turning the option on never does.
+        if not keep_activation_local:
+            await _mark_forgotten_exports_dirty(session, forgotten_exports)
 
         # After the import, so automations that arrived from git this cycle
         # already have their state row and aren't re-created here.
