@@ -1424,7 +1424,9 @@ class TestEffectiveTimeout:
             ) as start_bash,
         ):
             await _execute_run(run, mock_settings, async_session_factory, mock_client)
-        assert start_bash.await_args.kwargs["timeout"] == 120
+        bash_call = start_bash.await_args
+        assert bash_call is not None
+        assert bash_call.kwargs["timeout"] == 120
 
         async with async_session_factory() as session:
             run = await session.get(AutomationRun, run_id)
