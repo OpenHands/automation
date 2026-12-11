@@ -12,7 +12,7 @@ from openhands.automation.config import ServiceSettings, get_config
 
 logger = logging.getLogger(__name__)
 POLICY_PATH = "/api/service/automation/runtime-policy"
-REFRESH_INTERVAL = 5.0
+REFRESH_INTERVAL = 30.0
 REQUEST_TIMEOUT = 2.0
 RUN_TIMEOUT_METADATA_KEY = "effective_timeout_seconds"
 
