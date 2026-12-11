@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import ColumnElement, func, select
+from sqlalchemy import ColumnElement, exists, func, select
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,6 +38,7 @@ from openhands.automation.outcome_values import (
     normalize_outcome_values,
 )
 from openhands.automation.utils import UtcInstant, utcnow
+from openhands.automation.utils.visibility import visible_to
 
 
 logger = logging.getLogger(__name__)
@@ -195,7 +196,7 @@ async def submit_outcome(
 
 
 def _fact_conditions(
-    org_id: uuid.UUID,
+    user: AuthenticatedUser,
     factory_id: uuid.UUID,
     *,
     key: str | None,
@@ -205,9 +206,18 @@ def _fact_conditions(
     since: datetime | None,
     until: datetime | None,
 ) -> list[ColumnElement[bool]]:
+    # A private automation's facts are as hidden as the automation itself
+    # (``visible_to``), so a hidden ``automation_id`` reads as no rows. Only an
+    # automation that exists can hide a fact: soft-deleted visible automations
+    # and facts with no automation row read as before. One primary-key probe
+    # per fact.
     conditions = [
         AutomationOutcomeValue.factory_id == factory_id,
-        AutomationOutcomeValue.org_id == org_id,
+        AutomationOutcomeValue.org_id == user.org_id,
+        ~exists().where(
+            Automation.id == AutomationOutcomeValue.automation_id,
+            ~visible_to(user),
+        ),
     ]
     if key is not None:
         conditions.append(AutomationOutcomeValue.key == key)
@@ -253,7 +263,7 @@ async def list_factory_outcome_values(
     await get_org_factory(session, user.org_id, factory_id)
 
     conditions = _fact_conditions(
-        user.org_id,
+        user,
         factory_id,
         key=key,
         automation_id=automation_id,
@@ -315,7 +325,7 @@ async def aggregate_factory_outcome_values(
     semantics, _ = factory.outcome_semantics(key)
 
     conditions = _fact_conditions(
-        user.org_id,
+        user,
         factory_id,
         key=key,
         automation_id=automation_id,

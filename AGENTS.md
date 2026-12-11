@@ -293,7 +293,8 @@ holders of `manage_automations`, and the person it runs as.
 - `visible_to(user)` (`utils/visibility.py`) is the one filter. Every read of
   an automation for a user goes through it: the list, `_get_org_automation`
   (so a hidden automation is a 404 on every `/v1/{id}` route), the tag counts,
-  the KV store's user path, and a draft's `source_automation_id`.
+  the KV store's user path, a draft's `source_automation_id`, and a factory's
+  outcome values and aggregates (a hidden automation's rows are left out).
 - Only an automation that runs as a person can be private. The create schemas
   refuse `private` together with `run_as_user_id` (422), `PATCH` refuses it on
   an automation that runs as a service account, and `POST /v1/{id}/run-as` to a
