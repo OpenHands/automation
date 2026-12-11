@@ -230,6 +230,7 @@ Completion is handled asynchronously:
 | `AUTOMATION_FACTORY_TOKEN` | Dispatcher, cloud mode only, when the automation belongs to a factory and the service key is set | Run token naming the run's factory, for services that hold the service key (see Factory references from other services). Absent in local mode, for an automation with no factory, and without a service key; the run starts anyway |
 | `AUTOMATION_CALLBACK_URL` | Constructed by dispatcher | SDK posts completion status here |
 | `AUTOMATION_RUN_ID` | Run ID | Included in callback payload |
+| `AUTOMATION_RUN_TIMEOUT` | Resolved run timeout in seconds (same value as the bash command timeout) | Preset scripts bound `conversation.run()` with it (via the shared `presets/run_timeout.py`), less time already spent and a safety margin, so a timeout is reported through the completion callback before the command is killed |
 | `AUTOMATION_EVENT_PAYLOAD` | Trigger context JSON | Available to user's script; preset scripts also use it to set a descriptive conversation title |
 | `AUTOMATION_CONVERSATION_ID` | Derived by the service for `continue_conversation` runs; the started conversation's id when the app server started it | The id the script must give its conversation, so a later event on the same subject reaches it. A custom script that ignores it gets a fresh conversation per event |
 | `AUTOMATION_CONVERSATION_STARTED` | `app_server`, cloud mode, when the service started the conversation | The stock runners attach to `AUTOMATION_CONVERSATION_ID` with `RemoteConversation.attach` instead of building an agent and creating it, and register it with the workspace so the completion callback reports it as the run's conversation. Absent otherwise |
@@ -418,6 +419,7 @@ Each run swaps in the current `main.py`, `setup.sh` and `finish_tool_hook.py`, s
 - `openhands/automation/preset_router.py` - Endpoint and tarball generation logic
 - `openhands/automation/presets/prompt/sdk_main.py` - SDK boilerplate that fetches LLM, secrets, and MCP config
 - `openhands/automation/presets/prompt/setup.sh` - SDK installation script (installs from PyPI)
+- `openhands/automation/presets/finish_tool_hook.py`, `openhands/automation/presets/run_timeout.py` - Helpers shared by the prompt and plugin presets; the tarball builders bundle them next to `main.py` so each preset imports them instead of duplicating the code
 
 #### Request Schema
 
