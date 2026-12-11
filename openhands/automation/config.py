@@ -745,6 +745,18 @@ class ServiceSettings(BaseSettings):
     # Required in cloud mode, not needed in local mode.
     service_key: str = ""
 
+    # Opt in to installation-wide timeout overrides from the configured app API.
+    # Local workers always use their deployment settings.
+    runtime_timeout_policy_enabled: bool = False
+
+    @property
+    def uses_runtime_timeout_policy(self) -> bool:
+        return (
+            self.runtime_timeout_policy_enabled
+            and not self.is_local_mode
+            and bool(self.service_key)
+        )
+
     # Lifetime of AUTOMATION_FACTORY_TOKEN. Enterprise checks only `exp`, so
     # this can change without a contract change.
     factory_token_ttl_seconds: int = Field(default=24 * 60 * 60, gt=0)

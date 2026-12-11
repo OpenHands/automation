@@ -143,10 +143,12 @@ async def lifespan(app: FastAPI):
     # Start the background scheduler and dispatcher
     shutdown_event = asyncio.Event()
     app.state.shutdown_event = shutdown_event
-    await refresh_policy(app.state.http_client, settings)
-    runtime_policy_task = asyncio.create_task(
-        runtime_policy_loop(app.state.http_client, settings, shutdown_event)
-    )
+    runtime_policy_task = None
+    if settings.uses_runtime_timeout_policy:
+        await refresh_policy(app.state.http_client, settings)
+        runtime_policy_task = asyncio.create_task(
+            runtime_policy_loop(app.state.http_client, settings, shutdown_event)
+        )
 
     # Scheduler: polls automations and creates PENDING runs
     scheduler_task = asyncio.create_task(
@@ -240,12 +242,13 @@ async def lifespan(app: FastAPI):
 
     # Wait for all tasks to exit gracefully
     shutdown_tasks: list[tuple[str, asyncio.Task]] = [
-        ("runtime_policy", runtime_policy_task),
         ("scheduler", scheduler_task),
         ("dispatcher", dispatcher_task),
         ("watchdog", watchdog_task),
         ("git_sync", git_sync_task),
     ]
+    if runtime_policy_task is not None:
+        shutdown_tasks.append(("runtime_policy", runtime_policy_task))
     if streams_task is not None:
         shutdown_tasks.append(("streams", streams_task))
 

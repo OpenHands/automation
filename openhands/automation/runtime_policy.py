@@ -1,4 +1,4 @@
-"""Instance automation overrides from the authenticated Enterprise service API."""
+"""Optional automation timeouts from the configured app service API."""
 
 import asyncio
 import logging
@@ -7,7 +7,7 @@ from typing import Annotated, cast
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
-from openhands.automation.config import ServiceSettings
+from openhands.automation.config import ServiceSettings, get_config
 
 
 logger = logging.getLogger(__name__)
@@ -17,24 +17,19 @@ REQUEST_TIMEOUT = 2.0
 RUN_TIMEOUT_METADATA_KEY = "effective_timeout_seconds"
 
 Positive = Annotated[int, Field(strict=True, gt=0)]
-Nonnegative = Annotated[int, Field(strict=True, ge=0)]
 
 
 class AutomationRuntimePolicy(BaseModel):
     max_run_duration: Positive | None = None
     default_run_duration: Positive | None = None
-    failure_disable_threshold: Nonnegative | None = None
-    consecutive_failure_disable_threshold: Nonnegative | None = None
-    consecutive_failure_disable_window_hours: (
-        Annotated[float, Field(gt=0, le=87600)] | None
-    ) = None
-    sandbox_cleanup_delay_seconds: Nonnegative | None = None
 
 
 _policy = AutomationRuntimePolicy()
 
 
 def runtime_setting[Number](name: str, deployment_value: Number) -> Number:
+    if not get_config().service.uses_runtime_timeout_policy:
+        return deployment_value
     value = getattr(_policy, name)
     return deployment_value if value is None else cast(Number, value)
 
@@ -57,7 +52,7 @@ async def fetch_policy(
 
 async def refresh_policy(client: httpx.AsyncClient, settings: ServiceSettings) -> None:
     global _policy
-    if settings.is_local_mode or not settings.service_key:
+    if not settings.uses_runtime_timeout_policy:
         return
     try:
         policy = await fetch_policy(client, settings)
@@ -72,7 +67,7 @@ async def refresh_policy(client: httpx.AsyncClient, settings: ServiceSettings) -
 async def runtime_policy_loop(
     client: httpx.AsyncClient, settings: ServiceSettings, shutdown_event: asyncio.Event
 ) -> None:
-    if settings.is_local_mode or not settings.service_key:
+    if not settings.uses_runtime_timeout_policy:
         return
     while not shutdown_event.is_set():
         try:
