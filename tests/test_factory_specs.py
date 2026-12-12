@@ -1,0 +1,1235 @@
+import asyncio
+import json
+import os
+import subprocess
+import uuid
+from pathlib import Path
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+from openhands.automation.app import app
+from openhands.automation.auth import (
+    AuthenticatedUser,
+    AuthMethod,
+    authenticate_request,
+    create_http_client,
+)
+from openhands.automation.db import get_session, set_sqlite_mode, using_sqlite
+from openhands.automation.factory_spec_protection import (
+    assert_factory_spec_member_generic_delete_allowed,
+    assert_factory_spec_member_generic_update_allowed,
+    assert_generic_factory_detach_allowed,
+)
+from openhands.automation.factory_specs import (
+    FACTORY_DESCRIPTION_MAX_BYTES,
+    FactorySpecPreflightRequest,
+    preflight_factory_spec,
+)
+from openhands.automation.models import (
+    Automation,
+    AutomationRun,
+    Base,
+    Factory,
+    TarballUpload,
+)
+from openhands.automation.utils import utcnow
+from openhands.automation.utils.change_events import bind_request
+
+
+@pytest.fixture
+async def async_engine(tmp_path):
+    previous_sqlite_mode = using_sqlite()
+    set_sqlite_mode(True)
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        yield engine
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.drop_all)
+    finally:
+        await engine.dispose()
+        set_sqlite_mode(previous_sqlite_mode)
+
+
+def _preflight_request(
+    plugin: dict[str, str], inputs: dict | None = None
+) -> FactorySpecPreflightRequest:
+    data = {"plugin": plugin}
+    if inputs is not None:
+        data["inputs"] = inputs
+    return FactorySpecPreflightRequest.model_validate(data)
+
+
+def _write_automation_plugin(
+    root: Path,
+    name: str,
+    *,
+    config_schema: dict | None = None,
+    suggested_trigger_template: dict | None = None,
+    runtime: dict | None = None,
+) -> Path:
+    plugin = root / name
+    (plugin / ".plugin").mkdir(parents=True)
+    (plugin / "scripts").mkdir()
+    (plugin / "scripts" / "main.py").write_text("print('hello')\n")
+    automation = {
+        "schema_version": "openhands.automation.plugin.v1",
+        "entrypoint": {"command": "python3 scripts/main.py"},
+        "config_schema": config_schema
+        or {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["repository"],
+            "properties": {
+                "repository": {"type": "string"},
+                "label": {"type": "string"},
+            },
+        },
+        "runtime": runtime
+        or {
+            "agent_profile": {
+                "required": True,
+                "default_name": "agent-default",
+                "allowed_tools": ["terminal"],
+                "allowed_mcp_server_refs": ["github"],
+                "allowed_secret_refs": ["GITHUB_TOKEN"],
+            },
+            "llm_profile": {"required": True, "default_name": "default"},
+        },
+    }
+    if suggested_trigger_template is not None:
+        automation["suggested_trigger_template"] = suggested_trigger_template
+    (plugin / ".plugin" / "plugin.json").write_text(
+        json.dumps({"name": name, "version": "0.1.0", "automation": automation})
+    )
+    return plugin
+
+
+def _write_factory_plugin(
+    root: Path,
+    factory: dict,
+    *,
+    name: str = "factory",
+    factory_md: str | bytes | None = None,
+) -> Path:
+    plugin = root / name
+    (plugin / ".plugin").mkdir(parents=True)
+    (plugin / ".plugin" / "plugin.json").write_text(
+        json.dumps({"name": name, "version": "0.1.0", "factory": factory})
+    )
+    if isinstance(factory_md, bytes):
+        (plugin / "Factory.MD").write_bytes(factory_md)
+    elif factory_md is not None:
+        (plugin / "Factory.MD").write_text(factory_md)
+    return plugin
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_returns_success_preview(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_automation_plugin(
+        repo,
+        "review",
+        suggested_trigger_template={
+            "type": "event",
+            "source": "github",
+            "on": "pull_request.labeled",
+            "filter": "repository.full_name == {{ json config.repository }}",
+        },
+    )
+    external = _write_automation_plugin(tmp_path, "external")
+    factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "inputs_schema": {
+                "type": "object",
+                "required": ["repository"],
+                "properties": {
+                    "repository": {"type": "string"},
+                    "label": {"type": "string", "default": "ready-for-review"},
+                },
+            },
+            "automations": [
+                {
+                    "id": "review",
+                    "plugin": {"repo_path": "review"},
+                    "config_template": {
+                        "repository": "{{ inputs.repository }}",
+                        "label": "{{ inputs.label }}",
+                    },
+                },
+                {
+                    "id": "external",
+                    "plugin": {"source": str(external)},
+                    "config_template": {"repository": "{{ inputs.repository }}"},
+                    "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+                },
+            ],
+        },
+    )
+
+    response = await preflight_factory_spec(
+        _preflight_request(
+            {
+                "source": str(repo),
+                "repo_path": factory.relative_to(repo).as_posix(),
+            },
+            inputs={"repository": "OpenHands/automation"},
+        ),
+        allow_local_sources=True,
+    )
+
+    assert response.valid is True
+    assert response.errors == []
+    assert response.inputs == {
+        "repository": "OpenHands/automation",
+        "label": "ready-for-review",
+    }
+    assert response.factory is not None
+    assert response.factory.source == str(repo)
+    assert response.factory.repo_path == "factory"
+    assert [member.id for member in response.members] == ["review", "external"]
+
+    review = response.members[0]
+    assert review.plugin.same_repository is True
+    assert review.plugin.source == str(repo)
+    assert review.plugin.repo_path == "review"
+    assert review.config == {
+        "repository": "OpenHands/automation",
+        "label": "ready-for-review",
+    }
+    assert review.trigger is not None
+    assert review.trigger.model_dump() == {
+        "type": "event",
+        "source": "github",
+        "on": "pull_request.labeled",
+        "filter": 'repository.full_name == "OpenHands/automation"',
+        "destination": "dispatch_run",
+        "subject_key_expr": None,
+        "turn_text_expr": None,
+        "wake_agent": True,
+    }
+    assert review.runtime.required_tools == ["terminal"]
+    assert review.runtime.required_mcp_servers == ["github"]
+    assert review.runtime.required_secrets == ["GITHUB_TOKEN"]
+
+    external_preview = response.members[1]
+    assert external_preview.plugin.same_repository is False
+    assert external_preview.plugin.source == str(external)
+    assert external_preview.trigger is not None
+    assert external_preview.trigger.model_dump() == {
+        "type": "cron",
+        "schedule": "0 9 * * *",
+        "timezone": "UTC",
+    }
+
+
+def _one_member_factory_manifest() -> dict:
+    return {
+        "schema_version": "openhands.factory.plugin.v1",
+        "automations": [
+            {
+                "id": "member",
+                "plugin": {"repo_path": "member"},
+                "config_template": {"repository": "OpenHands/automation"},
+                "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+            }
+        ],
+    }
+
+
+async def _preflight_one_member_factory(
+    repo: Path, factory: Path, *, ref: str | None = None, source: str | None = None
+):
+    return await preflight_factory_spec(
+        _preflight_request(
+            {
+                "source": source or str(repo),
+                "repo_path": factory.relative_to(repo).as_posix(),
+                **({"ref": ref} if ref is not None else {}),
+            }
+        ),
+        allow_local_sources=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_reads_factory_description_markdown(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_automation_plugin(repo, "member")
+    markdown = '# Human title\n\nUse [docs](./docs.md).\n\n<img src="image.png">\n'
+    factory = _write_factory_plugin(
+        repo,
+        _one_member_factory_manifest(),
+        factory_md=markdown,
+    )
+
+    response = await _preflight_one_member_factory(repo, factory)
+
+    assert response.valid is True
+    assert response.factory is not None
+    assert response.factory.description == markdown
+    assert response.factory.manifest.name == "factory"
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_allows_missing_factory_description(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_automation_plugin(repo, "member")
+    factory = _write_factory_plugin(repo, _one_member_factory_manifest())
+
+    response = await _preflight_one_member_factory(repo, factory)
+
+    assert response.valid is True
+    assert response.factory is not None
+    assert response.factory.description is None
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_rejects_factory_description_over_limit(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_automation_plugin(repo, "member")
+    factory = _write_factory_plugin(
+        repo,
+        _one_member_factory_manifest(),
+        factory_md=b"a" * (FACTORY_DESCRIPTION_MAX_BYTES + 1),
+    )
+
+    response = await _preflight_one_member_factory(repo, factory)
+
+    assert response.valid is False
+    assert response.factory is not None
+    assert response.errors[0].code == "factory_description_too_large"
+    assert response.errors[0].location == "Factory.MD"
+    assert "64 KiB" in response.errors[0].message
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_rejects_invalid_factory_description_text(
+    tmp_path,
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_automation_plugin(repo, "member")
+    factory = _write_factory_plugin(
+        repo,
+        _one_member_factory_manifest(),
+        factory_md=b"# ok\n\xff\xfe",
+    )
+
+    response = await _preflight_one_member_factory(repo, factory)
+
+    assert response.valid is False
+    assert response.factory is not None
+    assert response.errors[0].code == "factory_description_unreadable"
+    assert response.errors[0].location == "Factory.MD"
+    assert "UTF-8" in response.errors[0].message
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "OpenHands Test",
+        "GIT_AUTHOR_EMAIL": "openhands@example.com",
+        "GIT_COMMITTER_NAME": "OpenHands Test",
+        "GIT_COMMITTER_EMAIL": "openhands@example.com",
+    }
+    result = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_description_tracks_resolved_git_refs(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _write_automation_plugin(repo, "member")
+    factory = _write_factory_plugin(
+        repo,
+        _one_member_factory_manifest(),
+        factory_md="# Version one\n",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "version one")
+    first_ref = _git(repo, "rev-parse", "HEAD")
+
+    (factory / "Factory.MD").write_text("# Version two\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "version two")
+    second_ref = _git(repo, "rev-parse", "HEAD")
+
+    (factory / "Factory.MD").unlink()
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "remove description")
+    removed_ref = _git(repo, "rev-parse", "HEAD")
+
+    source = f"file://{repo}"
+    first = await _preflight_one_member_factory(
+        repo, factory, ref=first_ref, source=source
+    )
+    second = await _preflight_one_member_factory(
+        repo, factory, ref=second_ref, source=source
+    )
+    removed = await _preflight_one_member_factory(
+        repo, factory, ref=removed_ref, source=source
+    )
+
+    assert first.factory is not None
+    assert second.factory is not None
+    assert removed.factory is not None
+    assert first.factory.description == "# Version one\n"
+    assert second.factory.description == "# Version two\n"
+    assert removed.factory.description is None
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_rejects_manifest_kinds(tmp_path):
+    both = tmp_path / "both"
+    (both / ".plugin").mkdir(parents=True)
+    (both / ".plugin" / "plugin.json").write_text(
+        json.dumps(
+            {
+                "name": "both",
+                "version": "0.1.0",
+                "factory": {
+                    "schema_version": "openhands.factory.plugin.v1",
+                    "automations": [{"id": "a", "plugin": {"repo_path": "a"}}],
+                },
+                "automation": {
+                    "schema_version": "openhands.automation.plugin.v1",
+                    "entrypoint": {"command": "python3 scripts/main.py"},
+                },
+            }
+        )
+    )
+
+    response = await preflight_factory_spec(
+        _preflight_request({"source": str(both)}),
+        allow_local_sources=True,
+    )
+
+    assert response.valid is False
+    assert response.errors[0].code == "manifest_declares_factory_and_automation"
+
+    neither = tmp_path / "neither"
+    (neither / ".plugin").mkdir(parents=True)
+    (neither / ".plugin" / "plugin.json").write_text(
+        json.dumps({"name": "neither", "version": "0.1.0"})
+    )
+
+    response = await preflight_factory_spec(
+        _preflight_request({"source": str(neither)}),
+        allow_local_sources=True,
+    )
+
+    assert response.valid is False
+    assert response.errors[0].code == "manifest_declares_neither_factory_nor_automation"
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_collects_member_errors(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_automation_plugin(repo, "bad-config")
+    _write_automation_plugin(repo, "bad-template")
+    factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "inputs_schema": {
+                "type": "object",
+                "required": ["repository"],
+                "properties": {"repository": {"type": "string"}},
+            },
+            "automations": [
+                {
+                    "id": "bad-config",
+                    "plugin": {"repo_path": "bad-config"},
+                    "config_template": {"repository": 42},
+                },
+                {
+                    "id": "bad-template",
+                    "plugin": {"repo_path": "bad-template"},
+                    "config_template": {"repository": "{{ inputs.missing }}"},
+                },
+            ],
+        },
+    )
+
+    response = await preflight_factory_spec(
+        _preflight_request(
+            {
+                "source": str(repo),
+                "repo_path": factory.relative_to(repo).as_posix(),
+            },
+            inputs={"repository": "OpenHands/automation"},
+        ),
+        allow_local_sources=True,
+    )
+
+    assert response.valid is False
+    assert {error.code for error in response.errors} == {
+        "member_config_invalid",
+        "member_config_template_invalid",
+    }
+    assert all(error.message for error in response.errors)
+    assert all(
+        error.location.startswith("factory.automations.") for error in response.errors
+    )
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_rejects_nested_duplicate_and_limit(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "automations": [{"id": "inner", "plugin": {"repo_path": "unused"}}],
+        },
+        name="nested",
+    )
+    duplicate_factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "automations": [
+                {"id": "dup", "plugin": {"repo_path": "nested"}},
+                {"id": "dup", "plugin": {"repo_path": "nested"}},
+            ],
+        },
+        name="duplicate-factory",
+    )
+
+    duplicate_only_response = await preflight_factory_spec(
+        _preflight_request(
+            {
+                "source": str(repo),
+                "repo_path": duplicate_factory.relative_to(repo).as_posix(),
+            }
+        ),
+        allow_local_sources=True,
+        max_members=3,
+    )
+
+    assert duplicate_only_response.valid is False
+    assert {error.code for error in duplicate_only_response.errors} == {
+        "duplicate_member_id"
+    }
+
+    factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "automations": [
+                {"id": "nested", "plugin": {"repo_path": "nested"}},
+                {"id": "other", "plugin": {"repo_path": "nested"}},
+            ],
+        },
+    )
+
+    duplicate_response = await preflight_factory_spec(
+        _preflight_request(
+            {
+                "source": str(repo),
+                "repo_path": factory.relative_to(repo).as_posix(),
+            }
+        ),
+        allow_local_sources=True,
+        max_members=1,
+    )
+
+    assert duplicate_response.valid is False
+    assert {error.code for error in duplicate_response.errors} == {
+        "factory_member_limit_exceeded"
+    }
+
+    nested_response = await preflight_factory_spec(
+        _preflight_request(
+            {
+                "source": str(repo),
+                "repo_path": factory.relative_to(repo).as_posix(),
+            }
+        ),
+        allow_local_sources=True,
+        max_members=2,
+    )
+
+    assert nested_response.valid is False
+    assert {error.code for error in nested_response.errors} == {"nested_factory_member"}
+
+
+@pytest.mark.asyncio
+async def test_factory_spec_preflight_endpoint_is_read_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_automation_plugin(repo, "member")
+    factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "automations": [
+                {
+                    "id": "member",
+                    "plugin": {"repo_path": "member"},
+                    "config_template": {"repository": "OpenHands/automation"},
+                }
+            ],
+        },
+    )
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    session = session_factory()
+
+    async def override_get_session(request):
+        bind_request(session, request)
+        yield session
+
+    user = AuthenticatedUser(
+        user_id=uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        org_id=uuid.UUID("87654321-4321-8765-4321-876543218765"),
+        email="test@example.com",
+        role="owner",
+        permissions=["view_automations", "manage_automations"],
+        auth_method=AuthMethod.API_KEY,
+        api_key="test-api-key",
+    )
+
+    async def override_authenticate():
+        return user
+
+    app.dependency_overrides[get_session] = override_get_session
+    app.dependency_overrides[authenticate_request] = override_authenticate
+    app.state.http_client = create_http_client()
+
+    async def count(model):
+        return await session.scalar(select(func.count()).select_from(model))
+
+    try:
+        before = {
+            "automations": await count(Automation),
+            "runs": await count(AutomationRun),
+            "uploads": await count(TarballUpload),
+        }
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/api/automation/v1/factory-spec/preflight",
+                json={
+                    "plugin": {
+                        "source": str(repo),
+                        "repo_path": factory.relative_to(repo).as_posix(),
+                    },
+                    "inputs": {},
+                },
+            )
+        after = {
+            "automations": await count(Automation),
+            "runs": await count(AutomationRun),
+            "uploads": await count(TarballUpload),
+        }
+    finally:
+        await app.state.http_client.aclose()
+        await session.close()
+        await engine.dispose()
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    assert response.json()["valid"] is True
+    assert after == before
+
+
+@pytest.mark.asyncio
+async def test_factory_spec_preflight_requires_view_permission(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "automations": [{"id": "missing", "plugin": {"repo_path": "missing"}}],
+        },
+    )
+
+    user = AuthenticatedUser(
+        user_id=uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        org_id=uuid.UUID("87654321-4321-8765-4321-876543218765"),
+        email="test@example.com",
+        role="member",
+        permissions=[],
+        auth_method=AuthMethod.API_KEY,
+        api_key="test-api-key",
+    )
+
+    async def override_authenticate():
+        return user
+
+    app.dependency_overrides[authenticate_request] = override_authenticate
+    app.state.http_client = create_http_client()
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/api/automation/v1/factory-spec/preflight",
+                json={"plugin": {"source": str(repo), "repo_path": "factory"}},
+            )
+    finally:
+        await app.state.http_client.aclose()
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 403
+
+
+BASE = "/api/automation/v1"
+FACTORY_SPEC = f"{BASE}/factory-spec"
+AUTH_HEADERS = {"Authorization": "Bearer test-api-key"}
+
+
+def _install_runtime() -> dict:
+    return {"llm_profile": {"required": False}}
+
+
+def _single_repo_factory(
+    tmp_path: Path, *, members: int = 2, factory_md: str | None = None
+) -> tuple[Path, Path, dict]:
+    repo = tmp_path / "install-repo"
+    repo.mkdir()
+    automations = []
+    for index in range(members):
+        name = f"member-{index}"
+        _write_automation_plugin(
+            repo,
+            name,
+            config_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["repository"],
+                "properties": {"repository": {"type": "string"}},
+            },
+            runtime=_install_runtime(),
+        )
+        automations.append(
+            {
+                "id": name,
+                "plugin": {"repo_path": name},
+                "config_template": {"repository": "{{ inputs.repository }}"},
+                "trigger": {"type": "cron", "schedule": f"{index} 9 * * *"},
+            }
+        )
+    factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "inputs_schema": {
+                "type": "object",
+                "required": ["repository"],
+                "properties": {"repository": {"type": "string"}},
+            },
+            "automations": automations,
+        },
+        factory_md=factory_md,
+    )
+    body = {
+        "name": "PR Review Factory",
+        "identifier": "openhands-pr-review-factory",
+        "plugin": {
+            "source": str(repo),
+            "repo_path": factory.relative_to(repo).as_posix(),
+        },
+        "inputs": {"repository": "OpenHands/automation"},
+    }
+    return repo, factory, body
+
+
+async def _install_single_repo_factory(
+    async_client, tmp_path, monkeypatch, *, members=2
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    _repo, _factory, body = _single_repo_factory(tmp_path, members=members)
+    response = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+    assert response.status_code == 201, response.text
+    return response.json(), body
+
+
+def _factory_spec_conflict_detail(identifier: str) -> str:
+    return (
+        f"This automation is managed by factory spec {identifier}. "
+        "Update the factory spec instance instead of editing this automation directly."
+    )
+
+
+async def _count(session, model) -> int:
+    return await session.scalar(select(func.count()).select_from(model)) or 0
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_creates_factory_members_and_attribution(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    _repo, _factory, body = _single_repo_factory(tmp_path)
+
+    response = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+
+    assert response.status_code == 201, response.text
+    payload = response.json()
+    factory = payload["factory"]
+    assert factory["name"] == "PR Review Factory"
+    assert factory["spec_managed"] is True
+    assert factory["spec_identifier"] == body["identifier"]
+    assert factory["automation_count"] == 2
+    assert factory["description"] is None
+
+    assert factory["spec_metadata"]["factory_plugin"] == {
+        "source": body["plugin"]["source"],
+        "repo_path": "factory",
+        "requested_ref": None,
+        "resolved_ref": None,
+    }
+    assert [item["id"] for item in factory["spec_metadata"]["automations"]] == [
+        "member-0",
+        "member-1",
+    ]
+    assert {item["automation_id"] for item in factory["spec_metadata"]["automations"]}
+
+    automations = payload["automations"]
+    assert {automation["factory_id"] for automation in automations} == {factory["id"]}
+    assert {automation["factory_spec_member_id"] for automation in automations} == {
+        "member-0",
+        "member-1",
+    }
+    first = automations[0]
+    assert first["plugin_spec"]["config"] == {"repository": "OpenHands/automation"}
+    assert (
+        first["factory_spec_metadata"]["member_id"] == first["factory_spec_member_id"]
+    )
+    assert first["factory_spec_metadata"]["config_template"] == {
+        "repository": "{{ inputs.repository }}"
+    }
+    assert first["factory_spec_metadata"]["config"] == {
+        "repository": "OpenHands/automation"
+    }
+    assert first["factory_spec_metadata"]["plugin"]["same_repository"] is True
+    assert await _count(async_session, Factory) == 1
+    assert await _count(async_session, Automation) == 2
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_stores_factory_description_markdown(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    markdown = "# PR Review Factory\n\nKeep **links** like [docs](./docs.md).\n"
+    _repo, _factory, body = _single_repo_factory(
+        tmp_path, members=1, factory_md=markdown
+    )
+
+    response = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+
+    assert response.status_code == 201, response.text
+    factory = response.json()["factory"]
+    assert factory["name"] == "PR Review Factory"
+    assert factory["description"] == markdown
+    row = await async_session.get(Factory, uuid.UUID(factory["id"]))
+    assert row is not None
+    assert row.description == markdown
+
+    fetched = await async_client.get(f"{BASE}/factories/{factory['id']}")
+    listed = await async_client.get(f"{BASE}/factories")
+
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["description"] == markdown
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["factories"][0]["description"] == markdown
+
+
+@pytest.mark.asyncio
+async def test_generic_delete_rejects_factory_spec_member(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    payload, body = await _install_single_repo_factory(
+        async_client, tmp_path, monkeypatch, members=1
+    )
+    automation = payload["automations"][0]
+
+    response = await async_client.delete(f"{BASE}/{automation['id']}")
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == _factory_spec_conflict_detail(
+        body["identifier"]
+    )
+    row = await async_session.get(Automation, uuid.UUID(automation["id"]))
+    assert row is not None
+    assert row.deleted_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "patch_body",
+    [
+        {"factory_id": None},
+        {"plugin": {"source": "changed", "repo_path": "member-0", "ref": "main"}},
+        {"config": {"repository": "Other/repo"}},
+        {"trigger": {"type": "cron", "schedule": "5 9 * * *"}},
+        {"entrypoint": "python changed.py"},
+        {"setup_script_path": "scripts/setup.sh"},
+        {"model": "other-model"},
+        {"agent_profile_id": str(uuid.UUID("00000000-0000-4000-8000-000000000123"))},
+        {"tarball_path": "https://example.com/other.tar.gz"},
+        {"prompt": "changed prompt"},
+    ],
+)
+async def test_generic_patch_rejects_protected_factory_spec_member_fields(
+    async_client, tmp_path, monkeypatch, patch_body
+):
+    payload, body = await _install_single_repo_factory(
+        async_client, tmp_path, monkeypatch, members=1
+    )
+    automation = payload["automations"][0]
+
+    response = await async_client.patch(f"{BASE}/{automation['id']}", json=patch_body)
+
+    assert response.status_code == 409, (patch_body, response.text)
+    assert response.json()["detail"] == _factory_spec_conflict_detail(
+        body["identifier"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_generic_patch_rejects_factory_spec_member_move(
+    async_client, tmp_path, monkeypatch
+):
+    payload, body = await _install_single_repo_factory(
+        async_client, tmp_path, monkeypatch, members=1
+    )
+    other_factory = await async_client.post(
+        f"{BASE}/factories", json={"name": "Other factory"}
+    )
+    assert other_factory.status_code == 201, other_factory.text
+    automation = payload["automations"][0]
+
+    response = await async_client.patch(
+        f"{BASE}/{automation['id']}",
+        json={"factory_id": other_factory.json()["id"]},
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == _factory_spec_conflict_detail(
+        body["identifier"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_spec_member_creator_without_manage_gets_conflict_for_protected_edit(
+    readonly_client, async_session
+):
+    identifier = "openhands-pr-review-factory"
+    factory = Factory(
+        org_id=uuid.UUID("87654321-4321-8765-4321-876543218765"),
+        name="Spec factory",
+        spec_identifier=identifier,
+        spec_metadata={"kind": "factory_spec", "identifier": identifier},
+    )
+    async_session.add(factory)
+    await async_session.flush()
+    automation = Automation(
+        user_id=uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        created_by_user_id=uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        org_id=uuid.UUID("87654321-4321-8765-4321-876543218765"),
+        name="Member",
+        trigger={"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+        tarball_path="plugin-spec://runtime",
+        entrypoint="python main.py",
+        factory_id=factory.id,
+        factory_spec_member_id="member-0",
+        factory_spec_metadata={"identifier": identifier, "trigger": {}},
+    )
+    async_session.add(automation)
+    await async_session.commit()
+
+    response = await readonly_client.patch(
+        f"{BASE}/{automation.id}", json={"factory_id": None}
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == _factory_spec_conflict_detail(identifier)
+
+
+@pytest.mark.asyncio
+async def test_generic_patch_allows_unprotected_and_noop_spec_member_edits(
+    async_client, tmp_path, monkeypatch
+):
+    payload, _body = await _install_single_repo_factory(
+        async_client, tmp_path, monkeypatch, members=1
+    )
+    automation = payload["automations"][0]
+
+    response = await async_client.patch(
+        f"{BASE}/{automation['id']}",
+        json={
+            "name": "Renamed member",
+            "factory_id": automation["factory_id"],
+            "trigger": automation["trigger"],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["name"] == "Renamed member"
+    assert data["factory_id"] == automation["factory_id"]
+    assert data["trigger"] == automation["trigger"]
+
+
+@pytest.mark.asyncio
+async def test_generic_patch_still_allows_non_spec_managed_detach_and_runtime_edit(
+    async_client,
+):
+    factory = await async_client.post(f"{BASE}/factories", json={"name": "Plain"})
+    assert factory.status_code == 201, factory.text
+    automation = await async_client.post(
+        BASE,
+        json={
+            "name": "Plain automation",
+            "trigger": {"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+            "tarball_path": "https://example.com/automation.tar.gz",
+            "entrypoint": "python main.py",
+            "factory_id": factory.json()["id"],
+        },
+    )
+    assert automation.status_code == 201, automation.text
+
+    response = await async_client.patch(
+        f"{BASE}/{automation.json()['id']}",
+        json={"factory_id": None, "entrypoint": "python changed.py"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["factory_id"] is None
+    assert response.json()["entrypoint"] == "python changed.py"
+
+
+@pytest.mark.asyncio
+async def test_generic_factory_delete_rejects_detaching_soft_deleted_spec_member(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    payload, body = await _install_single_repo_factory(
+        async_client, tmp_path, monkeypatch, members=1
+    )
+    automation_id = uuid.UUID(payload["automations"][0]["id"])
+    automation = await async_session.get(Automation, automation_id)
+    assert automation is not None
+    automation.deleted_at = utcnow()
+    await async_session.commit()
+
+    response = await async_client.delete(f"{BASE}/factories/{payload['factory']['id']}")
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == _factory_spec_conflict_detail(
+        body["identifier"]
+    )
+    await async_session.refresh(automation)
+    assert automation.factory_id == uuid.UUID(payload["factory"]["id"])
+
+
+@pytest.mark.asyncio
+async def test_internal_factory_spec_flow_can_bypass_member_protections(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    payload, _body = await _install_single_repo_factory(
+        async_client, tmp_path, monkeypatch, members=1
+    )
+    automation = await async_session.get(
+        Automation, uuid.UUID(payload["automations"][0]["id"])
+    )
+    factory = await async_session.get(Factory, uuid.UUID(payload["factory"]["id"]))
+    assert automation is not None
+    assert factory is not None
+    update_data = {
+        "factory_id": None,
+        "trigger": {"type": "cron", "schedule": "10 10 * * *", "timezone": "UTC"},
+        "entrypoint": "python changed.py",
+    }
+
+    assert_factory_spec_member_generic_update_allowed(
+        automation, update_data, allow_factory_spec_managed=True
+    )
+    assert_factory_spec_member_generic_delete_allowed(
+        automation, allow_factory_spec_managed=True
+    )
+    assert_generic_factory_detach_allowed(
+        factory, automation, allow_factory_spec_managed=True
+    )
+    for field, value in update_data.items():
+        setattr(automation, field, value)
+    automation.deleted_at = utcnow()
+    await async_session.commit()
+
+    await async_session.refresh(automation)
+    assert automation.factory_id is None
+    assert automation.entrypoint == "python changed.py"
+    assert automation.deleted_at is not None
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_failed_preflight_leaves_no_partial_rows(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    _repo, _factory, body = _single_repo_factory(tmp_path)
+    body["inputs"] = {}
+
+    response = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["errors"][0]["code"] == "factory_inputs_invalid"
+    assert await _count(async_session, Factory) == 0
+    assert await _count(async_session, Automation) == 0
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_retry_same_identifier_is_idempotent(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    _repo, _factory, body = _single_repo_factory(tmp_path)
+
+    first = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+    second = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 200, second.text
+    assert first.json()["factory"]["id"] == second.json()["factory"]["id"]
+    assert [a["id"] for a in first.json()["automations"]] == [
+        a["id"] for a in second.json()["automations"]
+    ]
+    assert await _count(async_session, Factory) == 1
+    assert await _count(async_session, Automation) == 2
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_same_identifier_changed_commit_conflicts(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    _repo, _factory, body = _single_repo_factory(tmp_path)
+    first = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+    assert first.status_code == 201, first.text
+    factory = await async_session.scalar(select(Factory))
+    assert factory is not None
+    metadata = dict(factory.spec_metadata or {})
+    metadata["factory_plugin"] = {
+        **metadata["factory_plugin"],
+        "resolved_ref": "a" * 40,
+    }
+    factory.spec_metadata = metadata
+    await async_session.commit()
+
+    response = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+
+    assert response.status_code == 409, response.text
+    assert "update flow" in response.json()["detail"]
+    assert await _count(async_session, Factory) == 1
+    assert await _count(async_session, Automation) == 2
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_different_identifier_creates_separate_factory(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    _repo, _factory, body = _single_repo_factory(tmp_path, members=1)
+    other = {**body, "identifier": "openhands-pr-review-factory-copy"}
+
+    first = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+    second = await async_client.post(FACTORY_SPEC, json=other, headers=AUTH_HEADERS)
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 201, second.text
+    assert first.json()["factory"]["id"] != second.json()["factory"]["id"]
+    assert await _count(async_session, Factory) == 2
+    assert await _count(async_session, Automation) == 2
+
+
+@pytest.mark.asyncio
+async def test_concurrent_factory_spec_installs_create_one_factory(
+    mock_authenticated_user, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    _repo, _factory, body = _single_repo_factory(tmp_path, members=1)
+    previous_sqlite_mode = using_sqlite()
+    set_sqlite_mode(True)
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/race.db")
+    app.state.engine = engine
+    app.state.session_factory = async_sessionmaker(
+        engine, class_=AsyncSession, expire_on_commit=False
+    )
+    app.state.http_client = create_http_client()
+    app.dependency_overrides[authenticate_request] = lambda: mock_authenticated_user
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            first, second = await asyncio.gather(
+                client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS),
+                client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS),
+            )
+        assert sorted([first.status_code, second.status_code]) == [200, 201], (
+            first.text,
+            second.text,
+        )
+        async with app.state.session_factory() as session:
+            assert await _count(session, Factory) == 1
+            assert await _count(session, Automation) == 1
+    finally:
+        await app.state.http_client.aclose()
+        app.dependency_overrides.pop(authenticate_request, None)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.drop_all)
+        await engine.dispose()
+        set_sqlite_mode(previous_sqlite_mode)

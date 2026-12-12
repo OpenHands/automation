@@ -19,6 +19,9 @@ from openhands.automation.auth import (
     require_permission,
 )
 from openhands.automation.db import get_session, using_sqlite
+from openhands.automation.factory_spec_protection import (
+    assert_generic_factory_detach_allowed,
+)
 from openhands.automation.models import Automation, AutomationOutcomeValue, Factory
 from openhands.automation.outcome_values import MAX_OUTCOME_KEYS, validate_outcome_key
 from openhands.automation.schemas import (
@@ -61,6 +64,10 @@ def _to_response(factory: Factory, automation_count: int) -> FactoryResponse:
     return FactoryResponse(
         id=factory.id,
         name=factory.name,
+        description=factory.description,
+        spec_identifier=factory.spec_identifier,
+        spec_metadata=factory.spec_metadata,
+        spec_managed=factory.spec_metadata is not None,
         outcome_keys=_outcome_key_definitions(factory),
         automation_count=automation_count,
         created_at=factory.created_at,
@@ -390,6 +397,7 @@ async def delete_factory(
         )
     )
     for automation in detached:
+        assert_generic_factory_detach_allowed(factory, automation)
         automation.factory_id = None
     await session.flush()
 
