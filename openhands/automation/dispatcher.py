@@ -1914,6 +1914,10 @@ async def dispatch_pending_runs(
                         **(run.run_metadata or {}),
                         RUN_TIMEOUT_METADATA_KEY: run_timeout_seconds,
                     }
+                elif run.run_metadata and RUN_TIMEOUT_METADATA_KEY in run.run_metadata:
+                    metadata = dict(run.run_metadata)
+                    metadata.pop(RUN_TIMEOUT_METADATA_KEY)
+                    run.run_metadata = metadata
                 provisioning_deadline = _provisioning_deadline_seconds(
                     run_timeout_seconds
                 )

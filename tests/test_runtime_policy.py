@@ -101,3 +101,44 @@ async def test_unconfigured_or_local_service_does_not_fetch_policy(monkeypatch, 
     async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected)) as client:
         await runtime_policy.refresh_policy(client, settings)
     assert runtime_policy.runtime_setting("max_run_duration", 1800) == 1800
+
+
+@pytest.mark.asyncio
+async def test_loop_recovers_after_unexpected_failure_and_keeps_snapshot_on_404(
+    monkeypatch, caplog
+):
+    import asyncio
+
+    settings = ServiceSettings(
+        openhands_api_base_url="https://enterprise.example",
+        service_key="synthetic-key",
+        runtime_timeout_policy_enabled=True,
+    )
+    old = runtime_policy.AutomationRuntimePolicy(max_run_duration=90)
+    monkeypatch.setattr(runtime_policy, "_policy", old)
+    monkeypatch.setattr(runtime_policy, "_endpoint_missing", False)
+    monkeypatch.setattr(runtime_policy, "REFRESH_INTERVAL", 0.01)
+    shutdown = asyncio.Event()
+    attempts = 0
+
+    def response(_request):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("synthetic transport failure")
+        if attempts in (2, 3):
+            assert runtime_policy._policy == old
+            return httpx.Response(404)
+        assert runtime_policy._policy == old
+        shutdown.set()
+        return httpx.Response(200, json={"max_run_duration": 60})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
+        await asyncio.wait_for(
+            runtime_policy.runtime_policy_loop(client, settings, shutdown), timeout=2
+        )
+
+    assert attempts == 4
+    assert runtime_policy._policy.max_run_duration == 60
+    assert "Unexpected error refreshing automation policy" in caplog.text
+    assert caplog.text.count("endpoint returned HTTP 404") == 1

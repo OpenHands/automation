@@ -1445,6 +1445,31 @@ class TestEffectiveTimeout:
             )
             await session.commit()
 
+        assert await requeue_deferred_run(
+            async_session_factory, run, deferred_until=utcnow() - timedelta(seconds=1)
+        )
+        monkeypatch.setattr(config.service, "runtime_timeout_policy_enabled", False)
+        monkeypatch.setattr(config.sandbox, "max_run_duration", 60)
+        with patch(
+            "openhands.automation.dispatcher._execute_run_safe", new_callable=AsyncMock
+        ):
+            redispatched = await dispatch_pending_runs(
+                async_session_factory, mock_settings, mock_client
+            )
+            await asyncio.sleep(0)
+
+        assert [claimed.id for claimed in redispatched] == [run_id]
+        async with async_session_factory() as session:
+            new_claim = await session.get(AutomationRun, run_id)
+            assert new_claim is not None
+            assert new_claim.run_metadata == {"unrelated": "preserved"}
+            assert new_claim.timeout_at is not None and new_claim.started_at is not None
+            assert (new_claim.timeout_at - new_claim.started_at).total_seconds() == (
+                60
+                + config.sandbox.sandbox_ready_timeout
+                + config.sandbox.run_timeout_margin
+            )
+
 
 class TestExecuteRunSetupScriptPath:
     @pytest.mark.parametrize("setup_script_path", ["scripts/install.sh", None])

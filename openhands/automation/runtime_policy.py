@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from typing import Annotated, cast
+from typing import Annotated, Literal
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError
@@ -25,13 +25,20 @@ class AutomationRuntimePolicy(BaseModel):
 
 
 _policy = AutomationRuntimePolicy()
+_endpoint_missing = False
 
 
-def runtime_setting[Number](name: str, deployment_value: Number) -> Number:
+def runtime_setting(
+    name: Literal["max_run_duration", "default_run_duration"], deployment_value: int
+) -> int:
     if not get_config().service.uses_runtime_timeout_policy:
         return deployment_value
-    value = getattr(_policy, name)
-    return deployment_value if value is None else cast(Number, value)
+    value = (
+        _policy.max_run_duration
+        if name == "max_run_duration"
+        else _policy.default_run_duration
+    )
+    return deployment_value if value is None else value
 
 
 async def fetch_policy(
@@ -51,17 +58,34 @@ async def fetch_policy(
 
 
 async def refresh_policy(client: httpx.AsyncClient, settings: ServiceSettings) -> None:
-    global _policy
+    global _policy, _endpoint_missing
     if not settings.uses_runtime_timeout_policy:
         return
     try:
         policy = await fetch_policy(client, settings)
+    except httpx.HTTPStatusError as exc:
+        logger.warning(
+            "Could not refresh automation policy (HTTP %s)", exc.response.status_code
+        )
+        return
     except (httpx.HTTPError, httpx.InvalidURL, ValidationError, ValueError) as exc:
         # Keep the last complete, validated snapshot during transient failures.
         logger.warning("Could not refresh automation policy (%s)", type(exc).__name__)
         return
-    if policy is not None:
-        _policy = policy
+    except Exception:
+        # Keep polling even if a collaborator raises an unexpected error.
+        logger.exception("Unexpected error refreshing automation policy")
+        return
+    if policy is None:
+        if not _endpoint_missing:
+            logger.warning(
+                "Automation policy endpoint returned HTTP 404. "
+                "Keeping last known or deployment timeouts."
+            )
+            _endpoint_missing = True
+        return
+    _endpoint_missing = False
+    _policy = policy
 
 
 async def runtime_policy_loop(
