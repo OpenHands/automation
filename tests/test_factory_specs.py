@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+import subprocess
 import uuid
 from pathlib import Path
 
@@ -22,6 +24,7 @@ from openhands.automation.factory_spec_protection import (
     assert_generic_factory_detach_allowed,
 )
 from openhands.automation.factory_specs import (
+    FACTORY_DESCRIPTION_MAX_BYTES,
     FactorySpecPreflightRequest,
     preflight_factory_spec,
 )
@@ -106,12 +109,22 @@ def _write_automation_plugin(
     return plugin
 
 
-def _write_factory_plugin(root: Path, factory: dict, *, name: str = "factory") -> Path:
+def _write_factory_plugin(
+    root: Path,
+    factory: dict,
+    *,
+    name: str = "factory",
+    factory_md: str | bytes | None = None,
+) -> Path:
     plugin = root / name
     (plugin / ".plugin").mkdir(parents=True)
     (plugin / ".plugin" / "plugin.json").write_text(
         json.dumps({"name": name, "version": "0.1.0", "factory": factory})
     )
+    if isinstance(factory_md, bytes):
+        (plugin / "Factory.MD").write_bytes(factory_md)
+    elif factory_md is not None:
+        (plugin / "Factory.MD").write_text(factory_md)
     return plugin
 
 
@@ -215,6 +228,174 @@ async def test_preflight_factory_spec_returns_success_preview(tmp_path):
         "schedule": "0 9 * * *",
         "timezone": "UTC",
     }
+
+
+def _one_member_factory_manifest() -> dict:
+    return {
+        "schema_version": "openhands.factory.plugin.v1",
+        "automations": [
+            {
+                "id": "member",
+                "plugin": {"repo_path": "member"},
+                "config_template": {"repository": "OpenHands/automation"},
+                "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+            }
+        ],
+    }
+
+
+async def _preflight_one_member_factory(
+    repo: Path, factory: Path, *, ref: str | None = None, source: str | None = None
+):
+    return await preflight_factory_spec(
+        _preflight_request(
+            {
+                "source": source or str(repo),
+                "repo_path": factory.relative_to(repo).as_posix(),
+                **({"ref": ref} if ref is not None else {}),
+            }
+        ),
+        allow_local_sources=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_reads_factory_description_markdown(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_automation_plugin(repo, "member")
+    markdown = '# Human title\n\nUse [docs](./docs.md).\n\n<img src="image.png">\n'
+    factory = _write_factory_plugin(
+        repo,
+        _one_member_factory_manifest(),
+        factory_md=markdown,
+    )
+
+    response = await _preflight_one_member_factory(repo, factory)
+
+    assert response.valid is True
+    assert response.factory is not None
+    assert response.factory.description == markdown
+    assert response.factory.manifest.name == "factory"
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_allows_missing_factory_description(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_automation_plugin(repo, "member")
+    factory = _write_factory_plugin(repo, _one_member_factory_manifest())
+
+    response = await _preflight_one_member_factory(repo, factory)
+
+    assert response.valid is True
+    assert response.factory is not None
+    assert response.factory.description is None
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_rejects_factory_description_over_limit(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_automation_plugin(repo, "member")
+    factory = _write_factory_plugin(
+        repo,
+        _one_member_factory_manifest(),
+        factory_md=b"a" * (FACTORY_DESCRIPTION_MAX_BYTES + 1),
+    )
+
+    response = await _preflight_one_member_factory(repo, factory)
+
+    assert response.valid is False
+    assert response.factory is not None
+    assert response.errors[0].code == "factory_description_too_large"
+    assert response.errors[0].location == "Factory.MD"
+    assert "64 KiB" in response.errors[0].message
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_rejects_invalid_factory_description_text(
+    tmp_path,
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_automation_plugin(repo, "member")
+    factory = _write_factory_plugin(
+        repo,
+        _one_member_factory_manifest(),
+        factory_md=b"# ok\n\xff\xfe",
+    )
+
+    response = await _preflight_one_member_factory(repo, factory)
+
+    assert response.valid is False
+    assert response.factory is not None
+    assert response.errors[0].code == "factory_description_unreadable"
+    assert response.errors[0].location == "Factory.MD"
+    assert "UTF-8" in response.errors[0].message
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "OpenHands Test",
+        "GIT_AUTHOR_EMAIL": "openhands@example.com",
+        "GIT_COMMITTER_NAME": "OpenHands Test",
+        "GIT_COMMITTER_EMAIL": "openhands@example.com",
+    }
+    result = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_description_tracks_resolved_git_refs(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _write_automation_plugin(repo, "member")
+    factory = _write_factory_plugin(
+        repo,
+        _one_member_factory_manifest(),
+        factory_md="# Version one\n",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "version one")
+    first_ref = _git(repo, "rev-parse", "HEAD")
+
+    (factory / "Factory.MD").write_text("# Version two\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "version two")
+    second_ref = _git(repo, "rev-parse", "HEAD")
+
+    (factory / "Factory.MD").unlink()
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "remove description")
+    removed_ref = _git(repo, "rev-parse", "HEAD")
+
+    source = f"file://{repo}"
+    first = await _preflight_one_member_factory(
+        repo, factory, ref=first_ref, source=source
+    )
+    second = await _preflight_one_member_factory(
+        repo, factory, ref=second_ref, source=source
+    )
+    removed = await _preflight_one_member_factory(
+        repo, factory, ref=removed_ref, source=source
+    )
+
+    assert first.factory is not None
+    assert second.factory is not None
+    assert removed.factory is not None
+    assert first.factory.description == "# Version one\n"
+    assert second.factory.description == "# Version two\n"
+    assert removed.factory.description is None
 
 
 @pytest.mark.asyncio
@@ -537,7 +718,7 @@ def _install_runtime() -> dict:
 
 
 def _single_repo_factory(
-    tmp_path: Path, *, members: int = 2
+    tmp_path: Path, *, members: int = 2, factory_md: str | None = None
 ) -> tuple[Path, Path, dict]:
     repo = tmp_path / "install-repo"
     repo.mkdir()
@@ -574,6 +755,7 @@ def _single_repo_factory(
             },
             "automations": automations,
         },
+        factory_md=factory_md,
     )
     body = {
         "name": "PR Review Factory",
@@ -628,6 +810,8 @@ async def test_install_factory_spec_creates_factory_members_and_attribution(
     assert factory["spec_managed"] is True
     assert factory["spec_identifier"] == body["identifier"]
     assert factory["automation_count"] == 2
+    assert factory["description"] is None
+
     assert factory["spec_metadata"]["factory_plugin"] == {
         "source": body["plugin"]["source"],
         "repo_path": "factory",
@@ -660,6 +844,37 @@ async def test_install_factory_spec_creates_factory_members_and_attribution(
     assert first["factory_spec_metadata"]["plugin"]["same_repository"] is True
     assert await _count(async_session, Factory) == 1
     assert await _count(async_session, Automation) == 2
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_stores_factory_description_markdown(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    markdown = "# PR Review Factory\n\nKeep **links** like [docs](./docs.md).\n"
+    _repo, _factory, body = _single_repo_factory(
+        tmp_path, members=1, factory_md=markdown
+    )
+
+    response = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+
+    assert response.status_code == 201, response.text
+    factory = response.json()["factory"]
+    assert factory["name"] == "PR Review Factory"
+    assert factory["description"] == markdown
+    row = await async_session.get(Factory, uuid.UUID(factory["id"]))
+    assert row is not None
+    assert row.description == markdown
+
+    fetched = await async_client.get(f"{BASE}/factories/{factory['id']}")
+    listed = await async_client.get(f"{BASE}/factories")
+
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["description"] == markdown
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["factories"][0]["description"] == markdown
 
 
 @pytest.mark.asyncio
