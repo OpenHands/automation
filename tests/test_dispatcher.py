@@ -19,6 +19,7 @@ from fastapi import HTTPException
 from sqlalchemy import select, update
 from sqlalchemy.orm import selectinload
 
+from openhands.automation import runtime_policy
 from openhands.automation.backends import CloudSandboxBackend
 from openhands.automation.config import clear_config_cache, get_config
 from openhands.automation.conversations import COALESCED_TURNS_KEY
@@ -60,6 +61,7 @@ from openhands.automation.utils.run import (
     update_run_timeout_at,
 )
 from openhands.automation.utils.tarball_validation import is_http_url
+from openhands.automation.watchdog import _defer_still_running
 
 
 # Test UUIDs
@@ -1329,6 +1331,144 @@ class TestEffectiveTimeout:
             remaining = (updated.timeout_at - utcnow()).total_seconds()
             expected = sandbox_cfg.default_run_duration + sandbox_cfg.run_timeout_margin
             assert expected - 30 < remaining <= expected
+
+    async def test_dispatched_timeout_survives_policy_refresh(
+        self, async_session_factory, mock_settings, mock_client, monkeypatch
+    ):
+        """A refreshed ceiling cannot change bash or watchdog time for a claimed run."""
+        config = get_config()
+        monkeypatch.setattr(config.service, "runtime_timeout_policy_enabled", True)
+        monkeypatch.setattr(config.service, "service_key", mock_settings.service_key)
+        monkeypatch.setattr(
+            runtime_policy,
+            "_policy",
+            runtime_policy.AutomationRuntimePolicy(max_run_duration=120),
+        )
+        async with async_session_factory() as session:
+            automation = Automation(
+                user_id=TEST_USER_ID,
+                org_id=TEST_ORG_ID,
+                name="Timeout snapshot",
+                trigger={"type": "cron", "schedule": "* * * * *", "timezone": "UTC"},
+                tarball_path="https://example.com/code.tar.gz",
+                entrypoint="uv run main.py",
+                enabled=True,
+                timeout=180,
+            )
+            session.add(automation)
+            await session.flush()
+            run = AutomationRun(
+                automation_id=automation.id,
+                status=AutomationRunStatus.PENDING,
+                run_metadata={"unrelated": "preserved"},
+            )
+            session.add(run)
+            await session.commit()
+            run_id = run.id
+
+        # Hold the background execution so the worker can read a new ceiling
+        # after dispatch commits the timeout snapshot but before bash starts.
+        with patch(
+            "openhands.automation.dispatcher._execute_run_safe", new_callable=AsyncMock
+        ):
+            dispatched = await dispatch_pending_runs(
+                async_session_factory, mock_settings, mock_client
+            )
+            await asyncio.sleep(0)
+        assert [run.id for run in dispatched] == [run_id]
+
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"max_run_duration": 30})
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            await runtime_policy.refresh_policy(
+                client,
+                mock_settings.model_copy(
+                    update={"runtime_timeout_policy_enabled": True}
+                ),
+            )
+        assert runtime_policy.runtime_setting("max_run_duration", 180) == 30
+
+        async with async_session_factory() as session:
+            run = await session.get(
+                AutomationRun, run_id, options=[selectinload(AutomationRun.automation)]
+            )
+            assert run is not None
+            assert run.run_metadata == {
+                "unrelated": "preserved",
+                runtime_policy.RUN_TIMEOUT_METADATA_KEY: 120,
+            }
+
+        backend = MagicMock()
+        backend.get_execution_context = AsyncMock(
+            return_value=MagicMock(
+                agent_url="http://agent.test",
+                sandbox_id="sbx-1",
+                session_key="synthetic",
+                api_key=None,
+            )
+        )
+        backend.build_env_vars.return_value = {}
+        backend.get_work_dir.return_value = "/workspace"
+        with (
+            patch("openhands.automation.dispatcher.get_backend", return_value=backend),
+            patch(
+                "openhands.automation.execution._download_in_sandbox",
+                new_callable=AsyncMock,
+            ),
+            patch("openhands.automation.execution._upload", new_callable=AsyncMock),
+            patch(
+                "openhands.automation.execution._start_bash",
+                new_callable=AsyncMock,
+                return_value="cmd-1",
+            ) as start_bash,
+        ):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+        bash_call = start_bash.await_args
+        assert bash_call is not None
+        assert bash_call.kwargs["timeout"] == 120
+
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            assert run is not None
+            assert run.started_at is not None
+            # 90 seconds into the hard-cap window is beyond the refreshed
+            # 30-second budget, but still within the original 120 seconds.
+            now = run.started_at + timedelta(
+                seconds=config.sandbox.sandbox_ready_timeout
+                + config.sandbox.run_timeout_hard_grace
+                + 90
+            )
+            assert await _defer_still_running(session, run, mock_settings, now)
+            assert not await _defer_still_running(
+                session, run, mock_settings, now + timedelta(seconds=30)
+            )
+            await session.commit()
+
+        assert await requeue_deferred_run(
+            async_session_factory, run, deferred_until=utcnow() - timedelta(seconds=1)
+        )
+        monkeypatch.setattr(config.service, "runtime_timeout_policy_enabled", False)
+        monkeypatch.setattr(config.sandbox, "max_run_duration", 60)
+        with patch(
+            "openhands.automation.dispatcher._execute_run_safe", new_callable=AsyncMock
+        ):
+            redispatched = await dispatch_pending_runs(
+                async_session_factory, mock_settings, mock_client
+            )
+            await asyncio.sleep(0)
+
+        assert [claimed.id for claimed in redispatched] == [run_id]
+        async with async_session_factory() as session:
+            new_claim = await session.get(AutomationRun, run_id)
+            assert new_claim is not None
+            assert new_claim.run_metadata == {"unrelated": "preserved"}
+            assert new_claim.timeout_at is not None and new_claim.started_at is not None
+            assert (new_claim.timeout_at - new_claim.started_at).total_seconds() == (
+                60
+                + config.sandbox.sandbox_ready_timeout
+                + config.sandbox.run_timeout_margin
+            )
 
 
 class TestExecuteRunSetupScriptPath:

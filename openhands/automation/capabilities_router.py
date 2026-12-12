@@ -56,6 +56,7 @@ from openhands.automation.utils.model_profiles import (
     validate_agent_profile_combination,
     validate_model_profile_for_user,
 )
+from openhands.automation.utils.timeout import get_max_automation_timeout_seconds
 from openhands.automation.webhook_policy import trigger_webhook_validation_errors
 from openhands.workspace import GitProvider
 
@@ -113,7 +114,7 @@ async def get_capabilities(
     if not (config.service.is_local_mode or config.service.service_key):
         return CapabilitiesResponse(
             ready=False,
-            max_automation_timeout_seconds=config.sandbox.max_run_duration,
+            max_automation_timeout_seconds=get_max_automation_timeout_seconds(),
             trigger_kinds=[],
             event_sources=[],
             event_types=[],
@@ -146,7 +147,7 @@ async def get_capabilities(
 
     return CapabilitiesResponse(
         ready=True,
-        max_automation_timeout_seconds=config.sandbox.max_run_duration,
+        max_automation_timeout_seconds=get_max_automation_timeout_seconds(),
         trigger_kinds=["cron", "event"] if event_sources else ["cron"],
         event_sources=event_sources,
         event_types=(

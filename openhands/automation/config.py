@@ -604,6 +604,9 @@ class ServiceSettings(BaseSettings):
 
         # Auth
         AUTOMATION_SERVICE_KEY: Service key for SaaS API (required in cloud mode)
+        AUTOMATION_RUNTIME_TIMEOUT_POLICY_ENABLED: Opt in to timeout policy from
+            the configured app API's /api/service/automation/runtime-policy endpoint.
+            Requires a service key and is ignored in local mode.
         AUTOMATION_FACTORY_TOKEN_TTL_SECONDS: Lifetime of the factory run token
             (default: 86400, the shared contract's 24 hours). Keep it above the
             longest possible run, or the token expires mid-run.
@@ -744,6 +747,18 @@ class ServiceSettings(BaseSettings):
     # API keys (called by the dispatcher before each automation run).
     # Required in cloud mode, not needed in local mode.
     service_key: str = ""
+
+    # Opt in to installation-wide timeout overrides from the configured app API.
+    # Local workers always use their deployment settings.
+    runtime_timeout_policy_enabled: bool = False
+
+    @property
+    def uses_runtime_timeout_policy(self) -> bool:
+        return (
+            self.runtime_timeout_policy_enabled
+            and not self.is_local_mode
+            and bool(self.service_key)
+        )
 
     # Lifetime of AUTOMATION_FACTORY_TOKEN. Enterprise checks only `exp`, so
     # this can change without a contract change.

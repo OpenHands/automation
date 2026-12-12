@@ -43,6 +43,7 @@ from openhands.automation.models import (
     AutomationRunStatus,
     IntegrationEvent,
 )
+from openhands.automation.runtime_policy import RUN_TIMEOUT_METADATA_KEY
 from openhands.automation.telemetry import capture_automation_event
 from openhands.automation.utils import log_extra
 from openhands.automation.utils.agent_server import VerificationOutcome
@@ -129,9 +130,11 @@ async def _defer_still_running(
     """
     extra = log_extra(run_id=str(run.id), sandbox_id=run.sandbox_id)
     sandbox_cfg = get_config().sandbox
-    effective_timeout = resolve_automation_timeout_seconds(
-        await _get_automation_timeout(session, run)
-    )
+    effective_timeout = (run.run_metadata or {}).get(RUN_TIMEOUT_METADATA_KEY)
+    if effective_timeout is None:
+        effective_timeout = resolve_automation_timeout_seconds(
+            await _get_automation_timeout(session, run)
+        )
     anchor = ensure_utc(run.started_at or run.created_at)
     hard_deadline = anchor + timedelta(
         seconds=sandbox_cfg.sandbox_ready_timeout
