@@ -33,9 +33,11 @@ from openhands.automation.outcome_schemas import (
 )
 from openhands.automation.outcome_shapes import validate_shape_value
 from openhands.automation.outcome_values import (
+    MAX_OUTCOME_STREAM_NAME_LENGTH,
     OutcomeAggregation,
     extract_outcome_value_columns,
     normalize_outcome_values,
+    validate_outcome_stream_name,
 )
 from openhands.automation.utils import UtcInstant, utcnow
 
@@ -168,6 +170,7 @@ async def submit_outcome(
             automation_id=automation.id,
             run_id=run_id,
             source=source,
+            stream_name=automation.outcome_stream_name,
             created_at=now,
             dedupe_key=body.dedupe_key,
             dimensions=body.dimensions,
@@ -202,6 +205,7 @@ def _fact_conditions(
     automation_id: uuid.UUID | None,
     run_id: uuid.UUID | None,
     source: str | None,
+    stream_name: str | None,
     since: datetime | None,
     until: datetime | None,
 ) -> list[ColumnElement[bool]]:
@@ -217,6 +221,8 @@ def _fact_conditions(
         conditions.append(AutomationOutcomeValue.run_id == run_id)
     if source is not None:
         conditions.append(AutomationOutcomeValue.source == source)
+    if stream_name is not None:
+        conditions.append(AutomationOutcomeValue.stream_name == stream_name)
     if since is not None:
         conditions.append(AutomationOutcomeValue.effective_at >= since)
     if until is not None:
@@ -231,6 +237,9 @@ async def list_factory_outcome_values(
     key: str | None = Query(default=None, min_length=1, max_length=100),
     run_id: uuid.UUID | None = None,
     source: Literal["agent", "user", "platform"] | None = None,
+    stream_name: str | None = Query(
+        default=None, min_length=1, max_length=MAX_OUTCOME_STREAM_NAME_LENGTH
+    ),
     since: UtcInstant | None = Query(
         default=None,
         description=(
@@ -251,6 +260,11 @@ async def list_factory_outcome_values(
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> OutcomeValuesResponse:
     await get_org_factory(session, user.org_id, factory_id)
+    if stream_name is not None:
+        try:
+            stream_name = validate_outcome_stream_name(stream_name)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     conditions = _fact_conditions(
         user.org_id,
@@ -259,6 +273,7 @@ async def list_factory_outcome_values(
         automation_id=automation_id,
         run_id=run_id,
         source=source,
+        stream_name=stream_name,
         since=since,
         until=until,
     )
@@ -293,6 +308,9 @@ async def aggregate_factory_outcome_values(
     automation_id: uuid.UUID | None = None,
     run_id: uuid.UUID | None = None,
     source: Literal["agent", "user", "platform"] | None = None,
+    stream_name: str | None = Query(
+        default=None, min_length=1, max_length=MAX_OUTCOME_STREAM_NAME_LENGTH
+    ),
     since: UtcInstant | None = Query(
         default=None,
         description=(
@@ -313,6 +331,11 @@ async def aggregate_factory_outcome_values(
 ) -> OutcomeAggregateResponse:
     factory = await get_org_factory(session, user.org_id, factory_id)
     semantics, _ = factory.outcome_semantics(key)
+    if stream_name is not None:
+        try:
+            stream_name = validate_outcome_stream_name(stream_name)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     conditions = _fact_conditions(
         user.org_id,
@@ -321,6 +344,7 @@ async def aggregate_factory_outcome_values(
         automation_id=automation_id,
         run_id=run_id,
         source=source,
+        stream_name=stream_name,
         since=since,
         until=until,
     )

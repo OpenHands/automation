@@ -1372,6 +1372,7 @@ class AutomationResponse(BaseModel):
     trigger: dict
     observability_associations: dict[str, str] | None = None
     outcome_parsers: list[OutcomeParserDefinition] | None = None
+    outcome_stream_name: str | None = None
     tags: list[str] = Field(default_factory=list)
     factory_id: uuid.UUID | None = None
     tarball_path: str

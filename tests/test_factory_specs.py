@@ -71,6 +71,7 @@ def _write_automation_plugin(
     config_schema: dict | None = None,
     suggested_trigger_template: dict | None = None,
     runtime: dict | None = None,
+    outcomes: dict | None = None,
 ) -> Path:
     plugin = root / name
     (plugin / ".plugin").mkdir(parents=True)
@@ -103,6 +104,8 @@ def _write_automation_plugin(
     }
     if suggested_trigger_template is not None:
         automation["suggested_trigger_template"] = suggested_trigger_template
+    if outcomes is not None:
+        automation["outcomes"] = outcomes
     (plugin / ".plugin" / "plugin.json").write_text(
         json.dumps({"name": name, "version": "0.1.0", "automation": automation})
     )
@@ -735,6 +738,7 @@ def _single_repo_factory(
                 "properties": {"repository": {"type": "string"}},
             },
             runtime=_install_runtime(),
+            outcomes={"stream_name": "code-review"} if index == 0 else None,
         )
         automations.append(
             {
@@ -831,6 +835,9 @@ async def test_install_factory_spec_creates_factory_members_and_attribution(
         "member-1",
     }
     first = automations[0]
+    assert first["outcome_stream_name"] == "code-review"
+    second = automations[1]
+    assert second["outcome_stream_name"] is None
     assert first["plugin_spec"]["config"] == {"repository": "OpenHands/automation"}
     assert (
         first["factory_spec_metadata"]["member_id"] == first["factory_spec_member_id"]

@@ -51,6 +51,7 @@ def effective_facts(
             .over(
                 partition_by=(
                     AutomationOutcomeValue.automation_id,
+                    func.coalesce(AutomationOutcomeValue.stream_name, ""),
                     func.coalesce(cast(AutomationOutcomeValue.dimensions, Text), ""),
                     AutomationOutcomeValue.effective_at,
                 ),

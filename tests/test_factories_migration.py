@@ -5,10 +5,7 @@ import sqlite3
 import subprocess
 import uuid
 
-from sqlalchemy import create_engine, inspect, select
-from sqlalchemy.orm import Session
-
-from openhands.automation.models import Automation, AutomationRun
+from sqlalchemy import create_engine, inspect
 
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -56,10 +53,14 @@ def test_existing_rows_survive_the_upgrade_with_no_factory(tmp_path):
         )
     _alembic(db_url, "upgrade", "046")
 
+    with sqlite3.connect(db_path) as con:
+        automation = con.execute(
+            "SELECT factory_id, factory_spec_member_id, factory_spec_metadata "
+            "FROM automations"
+        ).fetchone()
+        run_count = con.execute("SELECT count(*) FROM automation_runs").fetchone()[0]
+
     engine = create_engine(db_url)
-    with Session(engine) as session:
-        automation = session.scalars(select(Automation)).one()
-        runs = session.scalars(select(AutomationRun)).all()
     inspector = inspect(engine)
     indexes = {index["name"] for index in inspector.get_indexes("automations")}
     automation_columns = {
@@ -77,10 +78,8 @@ def test_existing_rows_survive_the_upgrade_with_no_factory(tmp_path):
 
     assert {"ix_outcomes_run_id", "ix_outcomes_factory_key_created"} <= outcome_indexes
     assert {"outcome_key", "outcome_source", "outcome_typed_value"} <= outcome_checks
-    assert automation.factory_id is None
-    assert automation.factory_spec_member_id is None
-    assert automation.factory_spec_metadata is None
-    assert len(runs) == 1
+    assert automation == (None, None, None)
+    assert run_count == 1
     assert "ix_automations_factory_id" in indexes
     assert "ix_automations_factory_member" in indexes
     assert "outcome_parsers" in automation_columns

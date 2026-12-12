@@ -460,6 +460,7 @@ async def create_automation_from_plugin_spec(
         prompt=None,
         preset_metadata=preset_metadata,
         plugin_spec=runtime_fields["plugin_spec"],
+        outcome_stream_name=runtime_fields["outcome_stream_name"],
         factory_id=body.factory_id,
         model=runtime_fields["model"],
         agent_profile_id=runtime_fields["agent_profile_id"],
@@ -1156,6 +1157,7 @@ async def _create_factory_spec_member_automation(
         prompt=None,
         preset_metadata={"preset_type": "plugin_spec", "factory_spec": True},
         plugin_spec=runtime_fields["plugin_spec"],
+        outcome_stream_name=runtime_fields["outcome_stream_name"],
         factory_id=factory.id,
         factory_spec_member_id=member.id,
         factory_spec_metadata=_member_metadata_for_update(
@@ -1200,6 +1202,7 @@ async def _update_factory_spec_member_automation(
     automation.name = member.manifest.name
     automation.description = member.manifest.description
     automation.plugin_spec = runtime_fields["plugin_spec"]
+    automation.outcome_stream_name = runtime_fields["outcome_stream_name"]
     automation.factory_id = factory.id
     automation.factory_spec_member_id = member.id
     automation.factory_spec_metadata = _member_metadata_for_update(
@@ -1584,20 +1587,15 @@ async def install_factory_spec(
     member_metadata_for_factory: list[dict[str, Any]] = []
     for member, runtime_fields, trigger, keep_alive in runtime_specs:
         declared = declared_members[member.id]
-        member_plugin = _member_provenance(member)
-        config = runtime_fields["plugin_spec"]["config"]
-        member_metadata = {
-            "kind": "factory_spec_member",
-            "identifier": body.identifier,
-            "member_id": member.id,
-            "factory_id": str(factory.id),
-            "factory_plugin": factory_plugin,
-            "plugin": member_plugin,
-            "config_template": declared.config_template,
-            "config": config,
-            "trigger": trigger.model_dump(),
-            "manifest": member.manifest.model_dump(mode="json"),
-        }
+        member_metadata = _member_metadata_for_update(
+            factory=factory,
+            identifier=body.identifier,
+            factory_plugin=factory_plugin,
+            member=member,
+            declared=declared,
+            runtime_fields=runtime_fields,
+            trigger=trigger,
+        )
         automation = Automation(
             user_id=user.user_id,
             run_as_kind=AutomationRunAsKind.USER,
@@ -1609,6 +1607,7 @@ async def install_factory_spec(
             prompt=None,
             preset_metadata={"preset_type": "plugin_spec", "factory_spec": True},
             plugin_spec=runtime_fields["plugin_spec"],
+            outcome_stream_name=runtime_fields["outcome_stream_name"],
             factory_id=factory.id,
             factory_spec_member_id=member.id,
             factory_spec_metadata=member_metadata,
@@ -1632,9 +1631,9 @@ async def install_factory_spec(
             {
                 "id": member.id,
                 "automation_id": None,
-                "plugin": member_plugin,
-                "config_template": declared.config_template,
-                "config": config,
+                "plugin": member_metadata["plugin"],
+                "config_template": member_metadata["config_template"],
+                "config": member_metadata["config"],
             }
         )
 
@@ -1752,12 +1751,16 @@ def _plugin_runtime_fields(
             }
             for item in pinned_required_plugins
         ]
+    stream_name = (
+        manifest.outcomes.stream_name if manifest.outcomes is not None else None
+    )
     return {
         "plugin_spec": {
             "plugin": plugin.model_dump(exclude_none=True),
             "config": plugin_config,
             **pins,
         },
+        "outcome_stream_name": stream_name,
         "manifest": manifest,
         "model": model,
         "agent_profile_id": agent_profile_id,
@@ -2252,13 +2255,16 @@ async def update_automation(
         plugin_source = AutomationPluginSource.model_validate(
             auto.plugin_spec["plugin"]
         )
-        resolved_config, _, _, _ = await _fetch_validated_plugin_manifest(
+        resolved_config, manifest, _, _ = await _fetch_validated_plugin_manifest(
             plugin_source,
             requested_config,
             _plugin_secrets_for(request, auto.user_id, auto.org_id),
         )
         # A config edit must not repin code or change the selected profiles.
         update_data["plugin_spec"] = {**auto.plugin_spec, "config": resolved_config}
+        update_data["outcome_stream_name"] = (
+            manifest.outcomes.stream_name if manifest.outcomes is not None else None
+        )
 
     # Handle trigger field mapping (only if trigger has a real value)
     if body.trigger is not None:
@@ -2548,6 +2554,7 @@ async def _pin_plugins_for_run_as_change(
             pinned_required_plugins=required_plugins,
         )
         auto.plugin_spec = runtime_fields["plugin_spec"]
+        auto.outcome_stream_name = runtime_fields["outcome_stream_name"]
         auto.entrypoint = runtime_fields["entrypoint"]
         auto.setup_script_path = runtime_fields["setup_script_path"]
     elif (auto.preset_metadata or {}).get("preset_type") == "plugin":

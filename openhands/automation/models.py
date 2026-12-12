@@ -221,6 +221,7 @@ class Automation(Base):
     outcome_parsers: Mapped[list[dict[str, Any]] | None] = mapped_column(
         JSON, nullable=True
     )
+    outcome_stream_name: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
     # User-facing labels for grouping and filtering, normalized by tags.py.
     # Never NULL, so the tag facet query can expand every row.
@@ -339,6 +340,7 @@ class AutomationOutcomeValue(Base):
         String(20), nullable=False, default="agent", server_default="agent"
     )
     key: Mapped[str] = mapped_column(String(100), nullable=False)
+    stream_name: Mapped[str | None] = mapped_column(String(50), nullable=True)
     value_type: Mapped[str] = mapped_column(String(20), nullable=False)
     numeric_value: Mapped[float | None] = mapped_column(Float, nullable=True)
     text_value: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -381,6 +383,13 @@ class AutomationOutcomeValue(Base):
             name="outcome_key",
         ),
         CheckConstraint(
+            "stream_name IS NULL OR (length(stream_name) BETWEEN 1 AND 50 AND "
+            "stream_name NOT LIKE '-%' AND stream_name NOT LIKE '%-' AND "
+            "stream_name NOT LIKE '%--%' AND "
+            "trim(stream_name, 'abcdefghijklmnopqrstuvwxyz0123456789-') = '')",
+            name="outcome_stream_name",
+        ),
+        CheckConstraint(
             " OR ".join(
                 f"(value_type = '{kind}' AND "
                 + " AND ".join(
@@ -405,6 +414,13 @@ class AutomationOutcomeValue(Base):
             name="outcome_typed_value",
         ),
         Index("ix_outcomes_factory_key_created", "factory_id", "key", "created_at"),
+        Index(
+            "ix_outcomes_factory_key_stream_created",
+            "factory_id",
+            "key",
+            "stream_name",
+            "created_at",
+        ),
         Index("ix_outcomes_org_factory_created", "org_id", "factory_id", "created_at"),
         Index(
             "ix_outcomes_factory_automation_created",

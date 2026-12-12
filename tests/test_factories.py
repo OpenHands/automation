@@ -1227,6 +1227,52 @@ async def test_used_outcome_key_cannot_be_retyped_or_removed(
     ).json() == {"score": NUMBER_KEY}
 
 
+async def test_git_sync_round_trips_plugin_spec_outcome_stream_name(
+    async_session: AsyncSession,
+):
+    row = _automation_row(
+        "Plugin spec",
+        id=uuid.uuid4(),
+        tarball_path="plugin-spec://runtime",
+        plugin_spec={"plugin": {"source": "github:example/plugin"}, "config": {}},
+        outcome_stream_name="code-review",
+    )
+    files = serialize_automation(row, None)
+    fields = yaml.safe_load(files["automation.yaml"].decode())
+    assert fields["outcome_stream_name"] == "code-review"
+    deserialized = deserialize_automation(files)
+    assert deserialized is not None
+
+    await _create_automation_from_git(
+        async_session,
+        _Owner(TEST_USER_ID, TEST_ORG_ID),
+        "plugin-spec",
+        deserialized,
+        files,
+        "head-1",
+        [],
+    )
+
+    imported = await async_session.scalar(select(Automation))
+    assert imported is not None
+    assert imported.outcome_stream_name == "code-review"
+
+
+async def test_git_sync_export_omits_absent_outcome_stream_name():
+    row = _automation_row(
+        "Plugin spec",
+        id=uuid.uuid4(),
+        tarball_path="plugin-spec://runtime",
+        plugin_spec={"plugin": {"source": "github:example/plugin"}, "config": {}},
+    )
+
+    files = serialize_automation(row, None)
+
+    assert "outcome_stream_name" not in yaml.safe_load(
+        files["automation.yaml"].decode()
+    )
+
+
 async def test_git_sync_import_rejects_outcome_parsers_on_a_plugin_spec(
     async_session: AsyncSession,
 ):

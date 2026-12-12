@@ -163,6 +163,8 @@ def _automation_yaml_fields(
     # existing automation on the first sync cycle.
     if automation.description is not None:
         fields["description"] = automation.description
+    if automation.outcome_stream_name is not None:
+        fields["outcome_stream_name"] = automation.outcome_stream_name
     # Omitted when nothing is executable, so upgrading doesn't rewrite every
     # already-synced automation.yaml just to add an empty list.
     if tarball_executables:
