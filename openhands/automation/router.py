@@ -41,6 +41,11 @@ from openhands.automation.factory_router import (
     lock_factory_for_assignment,
     reject_factory_conflict,
 )
+from openhands.automation.factory_specs import (
+    FactorySpecPreflightRequest,
+    FactorySpecPreflightResponse,
+    preflight_factory_spec,
+)
 from openhands.automation.git_sync import mark_git_sync_dirty
 from openhands.automation.models import (
     Automation,
@@ -511,6 +516,24 @@ async def preflight_plugin_spec(
         manifest=manifest,
         resolved_ref=resolved_ref,
         suggested_trigger=suggested_trigger,
+    )
+
+
+@router.post(
+    "/factory-spec/preflight",
+    response_model=FactorySpecPreflightResponse,
+)
+async def preflight_factory_spec_endpoint(
+    body: FactorySpecPreflightRequest,
+    request: Request,
+    user: AuthenticatedUser = Depends(_require_view_automations),
+) -> FactorySpecPreflightResponse:
+    """Read-only preflight of a factory plugin spec."""
+    return await preflight_factory_spec(
+        body,
+        allow_local_sources=_allow_local_plugin_sources(),
+        max_members=get_config().service.factory_spec_max_members,
+        secrets=_plugin_secrets_for(request, user.user_id, user.org_id),
     )
 
 
