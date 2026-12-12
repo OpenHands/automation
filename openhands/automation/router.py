@@ -42,6 +42,10 @@ from openhands.automation.factory_router import (
     lock_factory_for_assignment,
     reject_factory_conflict,
 )
+from openhands.automation.factory_spec_protection import (
+    assert_factory_spec_member_generic_delete_allowed,
+    assert_factory_spec_member_generic_update_allowed,
+)
 from openhands.automation.factory_specs import (
     FactorySpecInstallRequest,
     FactorySpecInstallResponse,
@@ -1232,6 +1236,8 @@ async def update_automation(
     """
     auto = await _get_org_automation(session, automation_id, user)
     await _assert_can_manage(auto, user)
+    update_data = body.model_dump(exclude_unset=True)
+    assert_factory_spec_member_generic_update_allowed(auto, update_data)
     # Membership gives an automation access to its factory's data, so the creator
     # exception of _assert_can_manage does not extend to editing what it runs.
     if auto.factory_id is not None and "manage_automations" not in user.permissions:
@@ -1240,7 +1246,6 @@ async def update_automation(
             detail="Only admins and owners can edit an automation in a factory",
         )
 
-    update_data = body.model_dump(exclude_unset=True)
     if (
         update_data.get("visibility") == AutomationVisibility.PRIVATE
         and auto.run_as_kind == AutomationRunAsKind.SERVICE
@@ -1605,6 +1610,7 @@ async def delete_automation(
     """Soft delete an automation."""
     auto = await _get_org_automation(session, automation_id, user)
     await _assert_can_manage(auto, user)
+    assert_factory_spec_member_generic_delete_allowed(auto)
     was_enabled = auto.enabled
     auto.enabled = False
     auto.state = ModelAutomationState.INACTIVE
