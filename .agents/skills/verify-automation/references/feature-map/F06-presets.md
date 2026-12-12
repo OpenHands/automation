@@ -13,7 +13,7 @@ what is stored and generated; F07 runs a prompt preset end to end.
 
 Source: `openhands/automation/preset_router.py`, `openhands/automation/presets/`, `openhands/automation/router.py`, `openhands/automation/factory_specs.py`, `openhands/automation/utils/templates.py`
 
-Routes: `POST /api/automation/v1/preset/prompt`, `POST /api/automation/v1/preset/plugin`, `POST /api/automation/v1/plugin-spec`, `GET /api/automation/v1/plugin-spec/preflight`, `POST /api/automation/v1/factory-spec/preflight`, `POST /api/automation/v1/factory-spec`
+Routes: `POST /api/automation/v1/preset/prompt`, `POST /api/automation/v1/preset/plugin`, `POST /api/automation/v1/plugin-spec`, `GET /api/automation/v1/plugin-spec/preflight`, `POST /api/automation/v1/factory-spec/preflight`, `POST /api/automation/v1/factory-spec`, `POST /api/automation/v1/factory-spec/{factory_id}/update/preflight`, `POST /api/automation/v1/factory-spec/{factory_id}/update`, `DELETE /api/automation/v1/factory-spec/{factory_id}`
 
 ## Sub-features
 
@@ -47,6 +47,7 @@ Routes: `POST /api/automation/v1/preset/prompt`, `POST /api/automation/v1/preset
   control-automation state sql "SELECT count(*) AS n FROM automations" --check rows.0.n eq "$A0"
   ```
   A real factory source answers 201 with `factory.spec_managed: true`, `factory.spec_identifier`, `factory.spec_metadata.factory_plugin`, `factory.spec_metadata.automations[].automation_id`, and member automations carrying `factory_id`, `factory_spec_member_id`, `factory_spec_metadata` and pinned `plugin_spec` fields; repeating the same request answers 200.
+- `F06.factory-spec-lifecycle`: an installed spec-managed factory supports `POST /v1/factory-spec/{factory_id}/update/preflight` for a read-only member diff, `POST /v1/factory-spec/{factory_id}/update` to re-pull or switch the factory plugin with destructive confirmation, and `DELETE /v1/factory-spec/{factory_id}` to archive spec-created members, preserve manual members, and delete the factory. Unknown, cross-org or non-spec factories answer 404, and callers without `manage_automations` answer 403.
 
 - `F06.continue-keep-alive`: a preset with an event trigger whose `destination` is `continue_conversation` stores `keep_alive: true` when it is omitted, as `POST /v1` does.
 - `F06.continue-keep-alive-false`: a preset with `continue_conversation` and `keep_alive: false` answers 422 with the message `POST /v1` uses.
@@ -58,10 +59,12 @@ Routes: `POST /api/automation/v1/preset/prompt`, `POST /api/automation/v1/preset
 - REST: `POST /v1/preset/prompt` (`CreatePromptAutomationRequest`),
   `POST /v1/preset/plugin` (`CreatePluginAutomationRequest`),
   `POST /v1/plugin-spec` (`CreatePluginSpecAutomationRequest`),
-  `POST /v1/factory-spec/preflight` (`FactorySpecPreflightRequest`), and
-  `POST /v1/factory-spec` (`FactorySpecInstallRequest`), all
-  `extra="forbid"`; create responses are the F05 `AutomationResponse` or
-  a factory plus member automation list for factory-spec installs. Reading,
+  `POST /v1/factory-spec/preflight` (`FactorySpecPreflightRequest`),
+  `POST /v1/factory-spec` (`FactorySpecInstallRequest`), and factory-spec
+  lifecycle updates (`FactorySpecUpdateRequest`: `mode: repull` or `plugin`,
+  plus `confirm_destructive` on apply), all `extra="forbid"`; create responses
+  are the F05 `AutomationResponse` or a factory plus member automation list for
+  factory-spec installs. Reading,
   editing, deleting and downloading a preset go through the F05 routes
   (`GET/PATCH/DELETE /v1/{id}`, `GET /v1/{id}/tarball`), which these recipes
   use as the second view.
@@ -199,6 +202,13 @@ Preconditions:
   control-automation state sql "SELECT count(*) AS n FROM automations" --check rows.0.n eq "$A0"
   ```
   A real factory source answers 201 with `factory.spec_managed: true`, `factory.spec_identifier`, factory/member attribution, and member automations linked to the factory; repeating the same identifier at the same resolved commit answers 200.
+- **Factory spec lifecycle not found (`F06.factory-spec-lifecycle`).** The managed update and delete routes are scoped to installed spec-managed factories.
+  ```sh
+  MISS=00000000-0000-4000-8000-000000000006
+  control-automation api POST "/v1/factory-spec/$MISS/update/preflight" --json '{"mode":"repull"}' --expect 404 --save F06.factory-spec-lifecycle/preflight-404
+  control-automation api POST "/v1/factory-spec/$MISS/update" --json '{"mode":"repull"}' --expect 404 --save F06.factory-spec-lifecycle/update-404
+  control-automation api DELETE "/v1/factory-spec/$MISS" --expect 404 --save F06.factory-spec-lifecycle/delete-404
+  ```
 
 - **Plugin preset validation (`F06.plugin-validation`).** One message per rule.
   ```sh

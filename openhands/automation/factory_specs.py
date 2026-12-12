@@ -167,6 +167,24 @@ class FactorySpecInstallRequest(FactorySpecPreflightRequest):
         return stripped
 
 
+class FactorySpecUpdateRequest(BaseModel):
+    """Update an installed factory spec by re-pulling or changing its plugin."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["repull"] | None = None
+    plugin: AutomationPluginSource | None = None
+    confirm_destructive: bool = False
+
+    @model_validator(mode="after")
+    def validate_update_target(self) -> FactorySpecUpdateRequest:
+        if self.mode is None and self.plugin is None:
+            raise ValueError("Either mode='repull' or plugin must be provided")
+        if self.mode is not None and self.plugin is not None:
+            raise ValueError("Only one of mode or plugin may be provided")
+        return self
+
+
 class FactoryPluginPreview(BaseModel):
     """Resolved factory plugin identity and manifest."""
 
@@ -226,6 +244,73 @@ class FactorySpecInstallResponse(BaseModel):
 
     factory: FactoryResponse
     automations: list[AutomationResponse]
+
+
+class FactorySpecChangeSource(BaseModel):
+    """Source identity shown in factory spec update previews."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: str
+    repo_path: str | None = None
+    requested_ref: str | None = None
+    resolved_sha: str | None = None
+
+
+class FactorySpecChangeEntry(BaseModel):
+    """Per-member update preview entry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal[
+        "member_added",
+        "member_updated",
+        "member_removed",
+        "member_unchanged",
+    ]
+    member_id: str
+    destructive: bool
+    message: str
+    before: FactorySpecChangeSource | None = None
+    after: FactorySpecChangeSource | None = None
+    changed_fields: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class FactorySpecChangeSummary(BaseModel):
+    """Summary counts for a factory spec update preview."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    added: int = 0
+    updated: int = 0
+    removed: int = 0
+    unchanged: int = 0
+    destructive: int = 0
+    warnings: int = 0
+
+
+class FactorySpecUpdatePreviewResponse(BaseModel):
+    """Preview of changes for an installed factory spec update."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    valid: bool
+    summary: FactorySpecChangeSummary = Field(default_factory=FactorySpecChangeSummary)
+    changes: list[FactorySpecChangeEntry] = Field(default_factory=list)
+    errors: list[FactorySpecPreflightError] = Field(default_factory=list)
+    factory: FactoryPluginPreview | None = None
+    inputs: dict[str, Any] = Field(default_factory=dict)
+
+
+class FactorySpecDeleteResponse(BaseModel):
+    """Result of deleting a spec-managed factory instance."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    factory_id: str
+    deleted_automation_ids: list[str] = Field(default_factory=list)
+    preserved_automation_ids: list[str] = Field(default_factory=list)
 
 
 class FactorySpecPreflightResponse(BaseModel):
