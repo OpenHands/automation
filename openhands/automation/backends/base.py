@@ -23,6 +23,10 @@ class ExecutionContext:
         sandbox_id: Sandbox ID (Cloud mode only, None for local mode)
         api_url: Cloud API URL (Cloud mode only, needed for sandbox cleanup)
         api_key: Cloud API key (Cloud mode only, needed for sandbox cleanup)
+        shared: The sandbox may hold other conversations, now or later (Cloud
+            mode, when the run's Agent Profile asks for a new workspace in an
+            existing sandbox). The run works in a directory of its own, and
+            the sandbox is never deleted or paused for it.
     """
 
     agent_url: str
@@ -30,6 +34,7 @@ class ExecutionContext:
     sandbox_id: str | None = None
     api_url: str | None = None
     api_key: str | None = None
+    shared: bool = False
 
 
 @dataclass
@@ -60,6 +65,9 @@ class StartedConversation:
     # Whether the app server reported the conversation's repositories. Before
     # it supported several (enterprise 1.81) it ignores all but the primary.
     reports_repositories: bool = True
+    # The folder the app server gave the conversation in its sandbox, when it
+    # reports one. In a shared sandbox it is the conversation's own.
+    workspace_dir: str | None = None
 
 
 class ExecutionBackend(ABC):
@@ -76,14 +84,21 @@ class ExecutionBackend(ABC):
 
     @abstractmethod
     async def get_execution_context(
-        self, client: httpx.AsyncClient, agent_profile_id: str | None = None
+        self,
+        client: httpx.AsyncClient,
+        agent_profile_id: str | None = None,
+        allow_shared_sandbox: bool = False,
     ) -> ExecutionContext:
         """Get the execution context (agent server URL + credentials).
 
         For Cloud mode: Creates a sandbox on the sandbox spec of
         ``agent_profile_id`` (the run's selected agent profile, if any), waits
         for it to be RUNNING, and extracts the agent server URL from
-        exposed_urls.
+        exposed_urls. With ``allow_shared_sandbox`` the profile's sandbox
+        option applies as it does to a conversation: a profile set to "New
+        workspace in an existing sandbox" gets a running sandbox started with
+        it, or a new one that later launches may join. The context is then
+        ``shared``.
 
         For Local mode: Returns the pre-configured agent server URL.
 
@@ -104,7 +119,7 @@ class ExecutionBackend(ABC):
     ) -> None:
         """Release the execution context (cleanup).
 
-        For Cloud mode: Deletes the sandbox.
+        For Cloud mode: Deletes the sandbox, unless it is shared.
         For Local mode: No-op (persistent server).
 
         Args:
@@ -191,6 +206,8 @@ class ExecutionBackend(ABC):
         """Clean up resources after verification fails.
 
         For Cloud mode: Deletes the sandbox when called by policy-aware callers.
+        A shared sandbox is kept; the run's command and conversation are
+        stopped in it instead.
         For Local mode: Deletes the run workspace (the agent server persists).
 
         Args:
@@ -201,7 +218,8 @@ class ExecutionBackend(ABC):
         """Stop a run's entrypoint command when the run is cancelled.
 
         For Cloud mode: a no-op; cancelling deletes the run's sandbox, which
-        kills every process in it.
+        kills every process in it. A shared sandbox is not deleted, so there
+        the run's command and conversation are stopped, as in local mode.
         For Local mode: the agent server is shared and persistent, so only
         this command (and its process group) is stopped.
         """
@@ -213,14 +231,16 @@ class ExecutionBackend(ABC):
         """Whether this backend operates in local mode."""
 
     @abstractmethod
-    def get_work_dir(self, run_id: str) -> str:
+    def get_work_dir(self, run_id: str, shared: bool = False) -> str:
         """Get the working directory for tarball extraction and execution.
 
-        For Cloud mode: Returns /workspace/project (container filesystem).
+        For Cloud mode: Returns /workspace/project (container filesystem), or
+        a directory of the run's own in a ``shared`` sandbox.
         For Local mode: Returns {workspace_base}/automation-runs/{run_id}/
 
         Args:
             run_id: The automation run ID (used for isolation in local mode)
+            shared: Whether other runs and conversations use the sandbox
 
         Returns:
             Absolute path to the working directory

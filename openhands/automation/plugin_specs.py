@@ -1251,12 +1251,7 @@ async def build_execution_payload(
             required_plugins=required_plugins,
             bundle_files=bundle_file_data,
         )
-    work_dir = work_dir.rstrip("/") or "/workspace/project"
-    env = {
-        "AUTOMATION_CONFIG_PATH": f"{work_dir}/.automation/config.json",
-        "AUTOMATION_EXECUTION_SPEC_PATH": f"{work_dir}/.automation/execution.json",
-        "AUTOMATION_REQUIRED_PLUGINS_PATH": f"{work_dir}/.automation/plugins.json",
-    }
+    env = runtime_metadata_env(work_dir)
     if agent_profile_id:
         env["AUTOMATION_AGENT_PROFILE_ID"] = agent_profile_id
     if agent_profile_name:
@@ -1354,6 +1349,16 @@ def _fetch_bundle_files(
                 raise PluginSpecError(f"Bundle file not found in repo: {src_path}")
             result[dest] = candidate.read_bytes()
         return result
+
+
+def runtime_metadata_env(work_dir: str) -> dict[str, str]:
+    """Where a run finds the runtime files its tarball unpacks in ``work_dir``."""
+    work_dir = work_dir.rstrip("/") or "/workspace/project"
+    return {
+        "AUTOMATION_CONFIG_PATH": f"{work_dir}/.automation/config.json",
+        "AUTOMATION_EXECUTION_SPEC_PATH": f"{work_dir}/.automation/execution.json",
+        "AUTOMATION_REQUIRED_PLUGINS_PATH": f"{work_dir}/.automation/plugins.json",
+    }
 
 
 def _build_runtime_metadata_tarball(

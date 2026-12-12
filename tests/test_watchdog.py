@@ -923,6 +923,50 @@ class TestDeferredSandboxCleanup:
             assert run.sandbox_cleanup_due_at is not None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "verification",
+        [
+            VerificationResult(
+                verified=True, success=True, exit_code=0, stdout="ok", stderr=""
+            ),
+            VerificationResult(verified=False, error="Sandbox not available"),
+        ],
+        ids=["verified-exit", "timed-out"],
+    )
+    async def test_a_shared_sandbox_is_neither_paused_nor_booked_for_deletion(
+        self, async_session_factory, automation_with_run, mock_settings, verification
+    ):
+        """Other conversations use it: the backend stops the run's work instead."""
+        run_id = automation_with_run["run_id"]
+        settings = mock_settings.model_copy(
+            update={"sandbox_cleanup_delay_seconds": 600}
+        )
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            run.sandbox_shared = True
+            await session.commit()
+
+        mock_backend = _create_mock_backend(verification)
+        with (
+            patch(
+                "openhands.automation.watchdog.get_backend", return_value=mock_backend
+            ),
+            patch(
+                "openhands.automation.watchdog.pause_sandbox", new_callable=AsyncMock
+            ) as mock_pause,
+        ):
+            async with async_session_factory() as session:
+                run = await session.get(AutomationRun, run_id)
+                await _verify_and_mark_run(session, run, settings)
+                await session.commit()
+
+        mock_pause.assert_not_awaited()
+        mock_backend.cleanup_after_verification.assert_awaited_once_with(str(run_id))
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            assert run.sandbox_cleanup_due_at is None
+
+    @pytest.mark.asyncio
     async def test_sweep_deletes_only_due_sandboxes_and_clears_their_stamp(
         self, async_session_factory, automation_with_run
     ):

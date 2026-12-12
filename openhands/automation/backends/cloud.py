@@ -43,11 +43,17 @@ from openhands.automation.plugin_secrets import (
     PluginSourceSecrets,
     cloud_plugin_source_secrets,
 )
+from openhands.automation.utils.agent_server import (
+    pause_conversation,
+    stop_bash_command,
+)
 from openhands.automation.utils.api_key import get_api_key_for_automation_run
+from openhands.automation.utils.finish_plugin import FINISH_PLUGIN_BASE_DIR
 from openhands.automation.utils.sandbox import (
     cleanup_sandbox,
     delete_sandbox,
     find_agent_server_url,
+    get_sandbox_agent_url,
     verify_run_status,
 )
 
@@ -193,6 +199,8 @@ def _lacks_conversation_start(resp: httpx.Response) -> bool:
 # app server without it answers 404/405 before allocating anything.
 AGENT_PROFILE_SANDBOX_START_PATH = "/api/v1/sandboxes/start-with-agent-profile"
 _REFUSAL_CODE = re.compile(r"[a-z][a-z0-9_]{0,79}")
+# The tag an app-server conversation carries its workspace folder under.
+_WORKSPACE_DIR_TAG = "archiveworkspacepath"
 _REFUSAL_MESSAGE_MAX_CHARS = 500
 
 
@@ -255,7 +263,10 @@ class CloudSandboxBackend(ExecutionBackend):
     """Execution backend that creates Cloud sandboxes per run.
 
     This is the default backend for OpenHands Cloud deployments.
-    Each automation run gets a fresh, isolated sandbox.
+    Each automation run gets a fresh, isolated sandbox, unless its Agent
+    Profile asks for a new workspace in an existing sandbox. Such a sandbox is
+    shared with other conversations: the run works in a directory of its own
+    there, and the sandbox is never deleted or paused for the run.
 
     The backend is instantiated per-run with an AutomationRun. The per-user
     API key is minted lazily on first use and cached. If an authentication
@@ -272,6 +283,9 @@ class CloudSandboxBackend(ExecutionBackend):
         self.api_url = api_url.rstrip("/")
         self._run = run
         self._api_key: str | None = None  # Lazily minted
+        # What the app server said about the sandbox this backend last got.
+        self._sandbox_shared = False
+        self._sandbox_reused = False
 
         # Load sandbox config for retry/timeout settings
         sandbox_config = get_config().sandbox
@@ -294,11 +308,15 @@ class CloudSandboxBackend(ExecutionBackend):
     def is_local_mode(self) -> bool:
         return False
 
-    def get_work_dir(self, run_id: str) -> str:  # noqa: ARG002
+    def get_work_dir(self, run_id: str, shared: bool = False) -> str:
         """Return the standard container working directory.
 
         In Cloud mode, sandboxes have a fresh filesystem with /workspace available.
+        A shared sandbox does not: the run gets a directory of its own, next
+        to its finish plugin and outside every conversation's workspace.
         """
+        if shared:
+            return f"{FINISH_PLUGIN_BASE_DIR}/runs/{run_id}"
         return "/workspace/project"
 
     async def _ensure_api_key(self) -> str:
@@ -334,16 +352,30 @@ class CloudSandboxBackend(ExecutionBackend):
             raise
 
     async def get_execution_context(
-        self, client: httpx.AsyncClient, agent_profile_id: str | None = None
+        self,
+        client: httpx.AsyncClient,
+        agent_profile_id: str | None = None,
+        allow_shared_sandbox: bool = False,
     ) -> ExecutionContext:
-        """Create a sandbox and wait for it to be ready."""
+        """Create a sandbox, or join a shared one, and wait for it to be ready."""
 
         async def _do_acquire() -> tuple[str, str, str]:
             return await self._create_and_wait(
-                client, await self._ensure_api_key(), agent_profile_id=agent_profile_id
+                client,
+                await self._ensure_api_key(),
+                agent_profile_id=agent_profile_id,
+                allow_shared_sandbox=allow_shared_sandbox,
             )
 
         sandbox_id, session_key, agent_url = await self._with_auth_retry(_do_acquire)
+        if self._sandbox_shared:
+            logger.info(
+                "Sandbox %s is shared (%s)",
+                sandbox_id,
+                "joined a running sandbox"
+                if self._sandbox_reused
+                else "none to join, started a new one",
+            )
 
         return ExecutionContext(
             agent_url=agent_url,
@@ -351,12 +383,15 @@ class CloudSandboxBackend(ExecutionBackend):
             sandbox_id=sandbox_id,
             api_url=self.api_url,
             api_key=await self._ensure_api_key(),
+            shared=self._sandbox_shared,
         )
 
     async def release_context(
         self, client: httpx.AsyncClient, ctx: ExecutionContext
     ) -> None:
-        """Delete the sandbox."""
+        """Delete the sandbox, unless other conversations may be using it."""
+        if ctx.shared is True:
+            return
         if ctx.sandbox_id and ctx.api_url and ctx.api_key:
             await delete_sandbox(client, ctx.api_url, ctx.api_key, ctx.sandbox_id)
 
@@ -423,10 +458,13 @@ class CloudSandboxBackend(ExecutionBackend):
                 f"Conversation {conversation_id} is not visible to its owner",
                 code="conversation_missing",
             )
+        tags = conversation.get("tags")
+        workspace_dir = tags.get(_WORKSPACE_DIR_TAG) if isinstance(tags, dict) else None
         return StartedConversation(
             conversation_id=conversation_id,
             agent_profile_id=launched_agent_profile_id(conversation),
             reports_repositories="additional_repositories" in conversation,
+            workspace_dir=workspace_dir if isinstance(workspace_dir, str) else None,
         )
 
     async def git_connections(
@@ -644,6 +682,19 @@ class CloudSandboxBackend(ExecutionBackend):
                 detail="No sandbox_id available for verification",
             )
 
+        if self._run.sandbox_shared is True and not self._run.bash_command_id:
+            # Without its command id the check reads the sandbox's latest
+            # command, which in a shared sandbox may be another run's.
+            from openhands.automation.utils.agent_server import (
+                VerificationOutcome,
+                VerificationResult,
+            )
+
+            return VerificationResult(
+                outcome=VerificationOutcome.VERIFICATION_ERROR,
+                detail="No command was recorded for this run",
+            )
+
         async def _do_verify() -> VerificationResult:
             return await verify_run_status(
                 api_url=self.api_url,
@@ -655,8 +706,50 @@ class CloudSandboxBackend(ExecutionBackend):
 
         return await self._with_auth_retry(_do_verify)
 
+    async def stop_command(self, command_id: str) -> None:
+        """Stop a cancelled run's work in a shared sandbox.
+
+        Deleting the sandbox is what stops any other cloud run, so there is
+        nothing to do for one.
+        """
+        if self._run.sandbox_shared is True:
+            await self._stop_run_work(command_id)
+
+    async def _stop_run_work(self, command_id: str | None) -> None:
+        """Stop the run's command and pause its conversation, best effort.
+
+        The sandbox stays up for the other conversations in it. Never raises.
+        """
+        sandbox_id = self._run.sandbox_id
+        if not sandbox_id:
+            return
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                agent = await get_sandbox_agent_url(
+                    client, self.api_url, await self._ensure_api_key(), sandbox_id
+                )
+        except Exception:
+            logger.warning(
+                "Could not reach shared sandbox %s to stop run %s",
+                sandbox_id,
+                self._run.id,
+                exc_info=True,
+            )
+            return
+        if agent is None:
+            # Not running: nothing of the run is running in it either.
+            return
+        agent_url, session_key = agent
+        if command_id:
+            await stop_bash_command(agent_url, session_key, command_id)
+        if self._run.conversation_id:
+            await pause_conversation(agent_url, session_key, self._run.conversation_id)
+
     async def cleanup_after_verification(self, run_id: str) -> None:
         """Clean up sandbox after verification failure."""
+        if self._run.sandbox_shared is True:
+            await self._stop_run_work(self._run.bash_command_id)
+            return
         sandbox_id = self._run.sandbox_id
         if sandbox_id:
 
@@ -676,25 +769,31 @@ class CloudSandboxBackend(ExecutionBackend):
         api_key: str,
         ready_timeout: float | None = None,
         agent_profile_id: str | None = None,
+        allow_shared_sandbox: bool = False,
     ) -> tuple[str, str, str]:
         """Create a sandbox and poll until RUNNING.
 
         Returns (sandbox_id, session_api_key, agent_server_url). If the sandbox
-        never becomes usable it is deleted before the error propagates.
+        never becomes usable it is deleted before the error propagates, unless
+        it was already running for other conversations.
         """
         if ready_timeout is None:
             ready_timeout = self._ready_timeout
 
         headers = {"Authorization": f"Bearer {api_key}"}
-        sandbox_id = await self._create_sandbox(client, headers, agent_profile_id)
+        sandbox_id = await self._create_sandbox(
+            client, headers, agent_profile_id, allow_shared_sandbox
+        )
         try:
             return await self._wait_until_running(
                 client, sandbox_id, headers, ready_timeout
             )
         except Exception:
-            # Nothing has run in it yet; don't leave it counting against the
-            # user's sandbox limit. delete_sandbox never raises.
-            await delete_sandbox(client, self.api_url, api_key, sandbox_id)
+            # Nothing has run in a sandbox this call started; don't leave it
+            # counting against the user's sandbox limit. delete_sandbox never
+            # raises. One that was already running holds other conversations.
+            if not self._sandbox_reused:
+                await delete_sandbox(client, self.api_url, api_key, sandbox_id)
             raise
 
     async def _wait_until_running(
@@ -761,14 +860,26 @@ class CloudSandboxBackend(ExecutionBackend):
         client: httpx.AsyncClient,
         headers: dict[str, str],
         agent_profile_id: str | None = None,
+        allow_shared_sandbox: bool = False,
     ) -> str:
-        """Create a sandbox and return its ID."""
+        """Create a sandbox and return its ID.
+
+        With ``allow_shared_sandbox`` the app server follows the profile's
+        sandbox option and may answer with a sandbox that is already running.
+        Whether the sandbox is shared, and whether it was reused, is kept for
+        the caller. An app server that predates the flag ignores it and starts
+        a sandbox of the run's own.
+        """
         path = (
             AGENT_PROFILE_SANDBOX_START_PATH
             if agent_profile_id
             else "/api/v1/sandboxes"
         )
-        body = {"agent_profile_id": agent_profile_id} if agent_profile_id else None
+        body: dict[str, Any] | None = (
+            {"agent_profile_id": agent_profile_id} if agent_profile_id else None
+        )
+        if body is not None and allow_shared_sandbox:
+            body["allow_shared_sandbox"] = True
 
         @self._retry
         async def _do_create() -> str:
@@ -807,6 +918,8 @@ class CloudSandboxBackend(ExecutionBackend):
                     "usual spec because Agent Profiles are off",
                     sandbox["id"],
                 )
+            self._sandbox_shared = sandbox.get("shared") is True
+            self._sandbox_reused = sandbox.get("reused") is True
             return sandbox["id"]
 
         return await _do_create()

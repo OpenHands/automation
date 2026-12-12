@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from sqlalchemy import select, update
@@ -188,15 +188,25 @@ class _FakeAgentServer:
 
     ``POST /api/bash/bash_commands/{id}/stop`` stops that command's process
     group, answers 200 for a finished command and 404 for an unknown id.
+    ``POST /api/conversations/{id}/pause`` is recorded and answered 200.
     """
 
     def __init__(self) -> None:
         self.processes: dict[str, subprocess.Popen] = {}
         self.stop_requests: list[str] = []
+        self.pause_requests: list[str] = []
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):  # noqa: N802
+                pause = re.fullmatch(r"/api/conversations/([\w-]+)/pause", self.path)
+                if pause:
+                    fake.pause_requests.append(pause.group(1))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"success": true}')
+                    return
                 match = re.fullmatch(r"/api/bash/bash_commands/(\w+)/stop", self.path)
                 command_id = match.group(1) if match else ""
                 fake.stop_requests.append(command_id)
@@ -353,6 +363,48 @@ async def test_cancel_local_run_before_command_started(
     assert resp.status_code == 200
     assert resp.json()["status"] == "CANCELLED"
     assert local_agent_server.stop_requests == []
+
+
+async def test_cancel_cloud_run_in_a_shared_sandbox_stops_only_its_own_work(
+    async_client, async_session
+):
+    """The sandbox stays for the owner's other conversations."""
+    sandbox_agent_server = _FakeAgentServer()
+    try:
+        entrypoint = sandbox_agent_server.start("sleep 600")
+        other_conversation = sandbox_agent_server.start("sleep 600")
+        _, run = await _create_automation_with_run(
+            async_session, status=AutomationRunStatus.RUNNING, sandbox_id="sandbox-1"
+        )
+        run.sandbox_shared = True
+        run.bash_command_id = entrypoint
+        run.conversation_id = "conversation-1"
+        await async_session.flush()
+
+        with (
+            patch(
+                "openhands.automation.router.cleanup_sandbox", new_callable=AsyncMock
+            ) as delete_sandbox,
+            patch(
+                "openhands.automation.backends.cloud.get_api_key_for_automation_run",
+                new_callable=AsyncMock,
+                return_value="sk-user",
+            ),
+            patch(
+                "openhands.automation.backends.cloud.get_sandbox_agent_url",
+                new_callable=AsyncMock,
+                return_value=(sandbox_agent_server.url, "session-key"),
+            ),
+        ):
+            resp = await async_client.post(f"/api/automation/v1/runs/{run.id}/cancel")
+
+        assert resp.json()["status"] == "CANCELLED"
+        delete_sandbox.assert_not_called()
+        assert not sandbox_agent_server.running(entrypoint)
+        assert sandbox_agent_server.pause_requests == ["conversation-1"]
+        assert sandbox_agent_server.running(other_conversation)
+    finally:
+        sandbox_agent_server.close()
 
 
 async def test_cancel_during_dispatch_stops_the_command_once_it_starts(
