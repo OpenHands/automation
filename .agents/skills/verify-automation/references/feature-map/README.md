@@ -10,7 +10,7 @@ recipe.
 
 Maintenance baseline: `6fd57ca10fe086892049482fae0b6aa7701e18d3` (1.39.0, pass of 2026-12-06).
 
-The map has **287 sub-features**.
+The map has **288 sub-features**.
 
 ## Baseline preconditions
 
