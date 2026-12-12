@@ -583,6 +583,7 @@ async def _factory_spec_install_response(
         factory=FactoryResponse(
             id=factory.id,
             name=factory.name,
+            description=factory.description,
             spec_identifier=factory.spec_identifier,
             spec_metadata=factory.spec_metadata,
             spec_managed=factory.spec_metadata is not None,
@@ -698,6 +699,7 @@ async def install_factory_spec(
     factory = Factory(
         org_id=user.org_id,
         name=body.name,
+        description=preflight.factory.description,
         spec_identifier=body.identifier,
         spec_metadata={
             "kind": "factory_spec",

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import stat
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, Literal
 
 from jsonschema import (
@@ -45,6 +47,8 @@ from openhands.sdk.secret import SecretValue
 
 FACTORY_PLUGIN_KEY = "factory"
 FACTORY_SCHEMA_VERSION = "openhands.factory.plugin.v1"
+FACTORY_DESCRIPTION_FILENAME = "Factory.MD"
+FACTORY_DESCRIPTION_MAX_BYTES = 64 * 1024
 _INPUT_TEMPLATE_RE = re.compile(
     r"{{\s*(?P<json>json\s+)?inputs\.(?P<path>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*}}"
 )
@@ -173,6 +177,7 @@ class FactoryPluginPreview(BaseModel):
     requested_ref: str | None = None
     resolved_ref: str | None = None
     manifest: FactoryPluginManifest
+    description: str | None = None
 
 
 class FactoryMemberPluginPreview(BaseModel):
@@ -269,6 +274,100 @@ def _error(
     return FactorySpecPreflightError(
         code=code, location=location, message=message, hint=hint
     )
+
+
+def _description_error(
+    code: str, message: str, *, hint: str | None = None
+) -> FactorySpecPreflightError:
+    return _error(code, FACTORY_DESCRIPTION_FILENAME, message, hint=hint)
+
+
+def load_factory_description_markdown(
+    plugin_root: Path,
+) -> tuple[str | None, list[FactorySpecPreflightError]]:
+    """Read a factory plugin's optional root Factory.MD file."""
+    path = plugin_root / FACTORY_DESCRIPTION_FILENAME
+    try:
+        file_stat = path.lstat()
+    except FileNotFoundError:
+        return None, []
+    except OSError as exc:
+        return None, [
+            _description_error(
+                "factory_description_unreadable",
+                f"Factory.MD exists but cannot be read: {exc}",
+                hint="Make Factory.MD a readable UTF-8 markdown file.",
+            )
+        ]
+    if not stat.S_ISREG(file_stat.st_mode):
+        return None, [
+            _description_error(
+                "factory_description_unreadable",
+                "Factory.MD exists but is not a regular text file.",
+                hint="Make Factory.MD a readable UTF-8 markdown file.",
+            )
+        ]
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        return None, [
+            _description_error(
+                "factory_description_unreadable",
+                f"Factory.MD exists but cannot be read: {exc}",
+                hint="Make Factory.MD a readable UTF-8 markdown file.",
+            )
+        ]
+    if len(data) > FACTORY_DESCRIPTION_MAX_BYTES:
+        return None, [
+            _description_error(
+                "factory_description_too_large",
+                (
+                    "Factory.MD exceeds the 64 KiB limit "
+                    f"({len(data)} bytes > {FACTORY_DESCRIPTION_MAX_BYTES} bytes)."
+                ),
+                hint="Shorten Factory.MD to 64 KiB or less.",
+            )
+        ]
+    try:
+        return data.decode("utf-8"), []
+    except UnicodeDecodeError as exc:
+        return None, [
+            _description_error(
+                "factory_description_unreadable",
+                f"Factory.MD exists but cannot be read as UTF-8 text: {exc}",
+                hint="Save Factory.MD as UTF-8 markdown text.",
+            )
+        ]
+
+
+def _preflight_factory_plugin_metadata(
+    plugin: AutomationPluginSource,
+    *,
+    allow_local_sources: bool,
+    secrets: Mapping[str, SecretValue] | None = None,
+) -> tuple[str | None, dict[str, Any], str | None, list[FactorySpecPreflightError]]:
+    validate_plugin_source_allowed(plugin, allow_local_sources=allow_local_sources)
+    try:
+        with preflight_plugin(
+            source=plugin.source,
+            ref=plugin.ref,
+            repo_path=plugin.repo_path,
+            secrets=_source_secrets(plugin, secrets),
+            allow_local=allow_local_sources,
+        ) as checked:
+            description, description_errors = load_factory_description_markdown(
+                checked.path
+            )
+            return (
+                checked.resolved_ref,
+                checked.manifest,
+                description,
+                description_errors,
+            )
+    except Exception as exc:
+        raise plugin_fetch_error(
+            "Failed to preflight factory plugin", exc, plugin
+        ) from exc
 
 
 def _source_secrets(
@@ -661,11 +760,17 @@ async def preflight_factory_spec(
     factory_errors: list[FactorySpecPreflightError] = []
     try:
         factory_secret_values = await secrets(plugin_secret_names([request.plugin]))
-        factory_resolved_ref, metadata = _preflight_plugin_metadata(
+        (
+            factory_resolved_ref,
+            metadata,
+            description,
+            description_errors,
+        ) = _preflight_factory_plugin_metadata(
             request.plugin,
             allow_local_sources=allow_local_sources,
             secrets=factory_secret_values,
         )
+        factory_errors.extend(description_errors)
     except PluginSpecError as exc:
         return FactorySpecPreflightResponse(
             valid=False,
@@ -691,9 +796,13 @@ async def preflight_factory_spec(
         requested_ref=request.plugin.ref,
         resolved_ref=factory_resolved_ref,
         manifest=factory_manifest,
+        description=description,
     )
 
-    errors = _member_limit_errors(factory_manifest.automations, max_members)
+    errors = [
+        *factory_errors,
+        *_member_limit_errors(factory_manifest.automations, max_members),
+    ]
     inputs, input_errors = _validate_inputs(
         factory_manifest.inputs_schema, request.inputs
     )
