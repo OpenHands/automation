@@ -174,6 +174,12 @@ Preconditions:
   control-automation api GET "/v1/plugin-spec/preflight?source=github:qa-org/qa-plugin&ref=main" --expect 422 --check detail contains 'Failed to preflight automation plugin' --save F06.plugin-spec-preflight/missing-plugin
   ```
   A real catalog-backed plugin source answers 200 with `manifest.config_schema`, `manifest.runtime`, and `suggested_trigger`; this negative recipe drives the route without depending on an external test repository.
+- **Preflight a factory spec (`F06.factory-spec-preflight`).** Read-only factory manifest inspection before install or update.
+  ```sh
+  control-automation api POST /v1/factory-spec/preflight --json '{"plugin":{"source":"github:qa-org/qa-factory","ref":"main"},"inputs":{"repository":"OpenHands/automation"}}' --expect 200 --check valid eq false --check errors.0.message contains 'Failed to preflight factory plugin' --save F06.factory-spec-preflight/missing-factory
+  ```
+  A real factory plugin source answers 200 with `factory.resolved_ref`, defaulted `inputs`, rendered `members[].config`, trigger summaries, runtime requirements and an empty `errors` list; this negative recipe drives the route without depending on an external test repository.
+
 - **Plugin preset validation (`F06.plugin-validation`).** One message per rule.
   ```sh
   control-automation api POST /v1/preset/plugin --json '{"name":"qa-plv","prompt":"hi","trigger":{"type":"cron","schedule":"0 0 1 1 *"},"plugins":[]}' --expect 422 --check detail.0.msg eq 'Value error, At least one plugin is required' --save F06.plugin-validation/empty
