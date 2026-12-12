@@ -82,6 +82,7 @@ from openhands.automation.outcome_parsers import (
     OutcomeParserDefinition,
     validate_outcome_parsers,
 )
+from openhands.automation.outcome_values import validate_outcome_stream_name
 from openhands.automation.schemas import (
     Trigger,
     continue_conversation_keep_alive,
@@ -648,6 +649,16 @@ async def _validate_and_resolve_fields(
         validate_agent_profile_selection(agent_profile_id, fields.get("model"))
     except HTTPException as exc:
         raise ValueError(exc.detail) from exc
+    raw_stream_name = fields.get("outcome_stream_name")
+    if raw_stream_name is not None and not isinstance(raw_stream_name, str):
+        raise ValueError("automation.yaml 'outcome_stream_name' must be a string")
+    outcome_stream_name = None
+    if raw_stream_name is not None:
+        try:
+            outcome_stream_name = validate_outcome_stream_name(raw_stream_name)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
+
     plugin_spec = fields.get("plugin_spec")
     if plugin_spec is not None:
         plugin_spec = validate_synced_plugin_spec(plugin_spec)
@@ -660,6 +671,8 @@ async def _validate_and_resolve_fields(
                 "plugin_spec requires plugin-spec://runtime without tarball files"
             )
         tarball_path = PLUGIN_SPEC_RUNTIME
+    elif outcome_stream_name is not None:
+        raise ValueError("automation.yaml 'outcome_stream_name' requires 'plugin_spec'")
     else:
         tarball_path = await _resolve_tarball_path(
             session,
@@ -681,6 +694,7 @@ async def _validate_and_resolve_fields(
         "outcome_parsers": [parser.model_dump() for parser in parsers]
         if parsers is not None
         else None,
+        "outcome_stream_name": outcome_stream_name,
         "tags": tags,
         "entrypoint": entrypoint,
         "setup_script_path": setup_script_path,

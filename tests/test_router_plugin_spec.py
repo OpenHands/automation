@@ -183,8 +183,73 @@ async def test_create_plugin_spec_automation(
         "plugin": {"source": str(plugin)},
         "config": {"message": "hi"},
     }
+    assert data["outcome_stream_name"] is None
     assert data["agent_profile_id"] == agent_profiles_api.profile_id
     assert data["model"] is None
+
+
+@pytest.mark.asyncio
+async def test_create_plugin_spec_stores_manifest_outcome_stream_name(
+    async_client, tmp_path, agent_profiles_api
+):
+    plugin = write_plugin(tmp_path)
+    manifest = json.loads((plugin / "automation-plugin.json").read_text())
+    manifest["outcomes"] = {"stream_name": "code-review"}
+    _write_plugin_automation(plugin, manifest)
+
+    response = await async_client.post(
+        "/api/automation/v1/plugin-spec",
+        json={
+            "name": "Hello Plugin",
+            "plugin": {"source": str(plugin)},
+            "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+        },
+        headers=agent_profiles_api.caller_auth,
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.json()["outcome_stream_name"] == "code-review"
+
+
+@pytest.mark.asyncio
+async def test_patch_plugin_spec_updates_and_clears_outcome_stream_name(
+    async_client, tmp_path, agent_profiles_api
+):
+    plugin_v1 = write_plugin(tmp_path / "v1")
+    plugin_v2 = write_plugin(tmp_path / "v2")
+    manifest_v2 = json.loads((plugin_v2 / "automation-plugin.json").read_text())
+    manifest_v2["outcomes"] = {"stream_name": "code-review"}
+    _write_plugin_automation(plugin_v2, manifest_v2)
+    plugin_v3 = write_plugin(tmp_path / "v3")
+    manifest_v3 = json.loads((plugin_v3 / "automation-plugin.json").read_text())
+    manifest_v3["outcomes"] = {"stream_name": "security-review"}
+    _write_plugin_automation(plugin_v3, manifest_v3)
+    plugin_v4 = write_plugin(tmp_path / "v4")
+
+    created = await async_client.post(
+        "/api/automation/v1/plugin-spec",
+        json={
+            "name": "Hello Plugin",
+            "plugin": {"source": str(plugin_v1)},
+            "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+        },
+        headers=agent_profiles_api.caller_auth,
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["outcome_stream_name"] is None
+
+    for plugin, expected in (
+        (plugin_v2, "code-review"),
+        (plugin_v3, "security-review"),
+        (plugin_v4, None),
+    ):
+        response = await async_client.patch(
+            f"/api/automation/v1/{created.json()['id']}",
+            json={"plugin": {"source": str(plugin)}},
+            headers=agent_profiles_api.caller_auth,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["outcome_stream_name"] == expected
 
 
 @pytest.mark.asyncio
@@ -1363,6 +1428,55 @@ async def test_preflight_plugin_spec_returns_manifest_and_suggested_trigger(
         "schedule": "0 9 * * *",
         "timezone": "UTC",
     }
+
+
+@pytest.mark.asyncio
+async def test_preflight_plugin_spec_returns_manifest_outcome_stream_name(
+    async_client, tmp_path
+):
+    plugin = write_plugin(tmp_path)
+    manifest = json.loads((plugin / "automation-plugin.json").read_text())
+    manifest["outcomes"] = {"stream_name": "code-review"}
+    _write_plugin_automation(plugin, manifest)
+
+    response = await async_client.get(
+        "/api/automation/v1/plugin-spec/preflight",
+        params={"source": str(plugin)},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["manifest"]["outcomes"] == {"stream_name": "code-review"}
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        {"stream_name": ""},
+        {"stream_name": "   "},
+        {"stream_name": "Code-Review"},
+        {"stream_name": "-code-review"},
+        {"stream_name": "code-review-"},
+        {"stream_name": "code--review"},
+        {"stream_name": "a" * 51},
+        {"stream_name": "code-review", "extra": True},
+    ],
+)
+@pytest.mark.asyncio
+async def test_preflight_plugin_spec_rejects_invalid_outcome_stream_name(
+    async_client, tmp_path, outcomes
+):
+    plugin = write_plugin(tmp_path)
+    manifest = json.loads((plugin / "automation-plugin.json").read_text())
+    manifest["outcomes"] = outcomes
+    _write_plugin_automation(plugin, manifest)
+
+    response = await async_client.get(
+        "/api/automation/v1/plugin-spec/preflight",
+        params={"source": str(plugin)},
+    )
+
+    assert response.status_code == 422, response.text
+    assert "outcomes" in response.text
 
 
 @pytest.mark.asyncio

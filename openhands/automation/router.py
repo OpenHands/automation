@@ -437,6 +437,7 @@ async def create_automation_from_plugin_spec(
         prompt=None,
         preset_metadata=preset_metadata,
         plugin_spec=runtime_fields["plugin_spec"],
+        outcome_stream_name=runtime_fields["outcome_stream_name"],
         factory_id=body.factory_id,
         model=runtime_fields["model"],
         agent_profile_id=runtime_fields["agent_profile_id"],
@@ -599,12 +600,16 @@ def _plugin_runtime_fields(
             }
             for item in pinned_required_plugins
         ]
+    stream_name = (
+        manifest.outcomes.stream_name if manifest.outcomes is not None else None
+    )
     return {
         "plugin_spec": {
             "plugin": plugin.model_dump(exclude_none=True),
             "config": plugin_config,
             **pins,
         },
+        "outcome_stream_name": stream_name,
         "manifest": manifest,
         "model": model,
         "agent_profile_id": agent_profile_id,
@@ -1098,13 +1103,16 @@ async def update_automation(
         plugin_source = AutomationPluginSource.model_validate(
             auto.plugin_spec["plugin"]
         )
-        resolved_config, _, _, _ = await _fetch_validated_plugin_manifest(
+        resolved_config, manifest, _, _ = await _fetch_validated_plugin_manifest(
             plugin_source,
             requested_config,
             _plugin_secrets_for(request, auto.user_id, auto.org_id),
         )
         # A config edit must not repin code or change the selected profiles.
         update_data["plugin_spec"] = {**auto.plugin_spec, "config": resolved_config}
+        update_data["outcome_stream_name"] = (
+            manifest.outcomes.stream_name if manifest.outcomes is not None else None
+        )
 
     # Handle trigger field mapping (only if trigger has a real value)
     if body.trigger is not None:

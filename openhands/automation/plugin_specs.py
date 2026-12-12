@@ -36,6 +36,7 @@ from openhands.automation.models import AutomationVisibility
 from openhands.automation.observability_associations import (
     validate_observability_associations as validate_observability_association_exprs,
 )
+from openhands.automation.outcome_values import validate_outcome_stream_name
 from openhands.automation.schemas import (
     FACTORY_ID_DESCRIPTION,
     RUN_AS_USER_ID_DESCRIPTION,
@@ -372,6 +373,19 @@ class AutomationPluginDedupe(BaseModel):
     fields: list[str] = Field(default_factory=list)
 
 
+class AutomationPluginOutcomes(BaseModel):
+    """Outcome metadata declared by an automation plugin."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    stream_name: str
+
+    @field_validator("stream_name")
+    @classmethod
+    def validate_stream_name(cls, value: str) -> str:
+        return validate_outcome_stream_name(value)
+
+
 class AutomationPluginDefinition(BaseModel):
     """Automation metadata embedded under .plugin/plugin.json's automation key."""
 
@@ -384,6 +398,7 @@ class AutomationPluginDefinition(BaseModel):
     suggested_trigger: Trigger | None = None
     suggested_trigger_template: dict[str, Any] | None = None
     dedupe: AutomationPluginDedupe | None = None
+    outcomes: AutomationPluginOutcomes | None = None
 
     @model_validator(mode="after")
     def validate_config_schema(self) -> AutomationPluginDefinition:

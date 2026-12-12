@@ -15,7 +15,9 @@ from openhands.automation.utils.time import to_utc
 MAX_OUTCOME_KEYS = 50
 MAX_OUTCOME_PAYLOAD_BYTES = 64 * 1024
 MAX_OUTCOME_STRING_LENGTH = 2048
+MAX_OUTCOME_STREAM_NAME_LENGTH = 50
 OUTCOME_KEY_PATTERN = r"^[a-zA-Z0-9_.-]+$"
+OUTCOME_STREAM_NAME_PATTERN = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
 # Reserved for metrics the platform computes itself; users and agents may not
 # register or submit them.
 RESERVED_OUTCOME_KEY_PREFIX = "platform."
@@ -58,6 +60,16 @@ def validate_outcome_key(key: str) -> str:
             f"reserved for the platform: {key!r}"
         )
     return key
+
+
+def validate_outcome_stream_name(stream_name: str) -> str:
+    if (
+        not stream_name
+        or len(stream_name) > MAX_OUTCOME_STREAM_NAME_LENGTH
+        or not re.fullmatch(OUTCOME_STREAM_NAME_PATTERN, stream_name)
+    ):
+        raise ValueError(f"Invalid outcome stream name: {stream_name!r}")
+    return stream_name
 
 
 def normalize_outcome_dimensions(dimensions: dict[str, str]) -> dict[str, str]:
