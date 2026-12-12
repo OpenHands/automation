@@ -1157,6 +1157,7 @@ async def _create_factory_spec_member_automation(
         prompt=None,
         preset_metadata={"preset_type": "plugin_spec", "factory_spec": True},
         plugin_spec=runtime_fields["plugin_spec"],
+        outcome_stream_name=runtime_fields["outcome_stream_name"],
         factory_id=factory.id,
         factory_spec_member_id=member.id,
         factory_spec_metadata=_member_metadata_for_update(
@@ -1201,6 +1202,7 @@ async def _update_factory_spec_member_automation(
     automation.name = member.manifest.name
     automation.description = member.manifest.description
     automation.plugin_spec = runtime_fields["plugin_spec"]
+    automation.outcome_stream_name = runtime_fields["outcome_stream_name"]
     automation.factory_id = factory.id
     automation.factory_spec_member_id = member.id
     automation.factory_spec_metadata = _member_metadata_for_update(
@@ -1585,20 +1587,15 @@ async def install_factory_spec(
     member_metadata_for_factory: list[dict[str, Any]] = []
     for member, runtime_fields, trigger, keep_alive in runtime_specs:
         declared = declared_members[member.id]
-        member_plugin = _member_provenance(member)
-        config = runtime_fields["plugin_spec"]["config"]
-        member_metadata = {
-            "kind": "factory_spec_member",
-            "identifier": body.identifier,
-            "member_id": member.id,
-            "factory_id": str(factory.id),
-            "factory_plugin": factory_plugin,
-            "plugin": member_plugin,
-            "config_template": declared.config_template,
-            "config": config,
-            "trigger": trigger.model_dump(),
-            "manifest": member.manifest.model_dump(mode="json"),
-        }
+        member_metadata = _member_metadata_for_update(
+            factory=factory,
+            identifier=body.identifier,
+            factory_plugin=factory_plugin,
+            member=member,
+            declared=declared,
+            runtime_fields=runtime_fields,
+            trigger=trigger,
+        )
         automation = Automation(
             user_id=user.user_id,
             run_as_kind=AutomationRunAsKind.USER,
@@ -1610,6 +1607,7 @@ async def install_factory_spec(
             prompt=None,
             preset_metadata={"preset_type": "plugin_spec", "factory_spec": True},
             plugin_spec=runtime_fields["plugin_spec"],
+            outcome_stream_name=runtime_fields["outcome_stream_name"],
             factory_id=factory.id,
             factory_spec_member_id=member.id,
             factory_spec_metadata=member_metadata,
@@ -1633,9 +1631,9 @@ async def install_factory_spec(
             {
                 "id": member.id,
                 "automation_id": None,
-                "plugin": member_plugin,
-                "config_template": declared.config_template,
-                "config": config,
+                "plugin": member_metadata["plugin"],
+                "config_template": member_metadata["config_template"],
+                "config": member_metadata["config"],
             }
         )
 
@@ -2556,6 +2554,7 @@ async def _pin_plugins_for_run_as_change(
             pinned_required_plugins=required_plugins,
         )
         auto.plugin_spec = runtime_fields["plugin_spec"]
+        auto.outcome_stream_name = runtime_fields["outcome_stream_name"]
         auto.entrypoint = runtime_fields["entrypoint"]
         auto.setup_script_path = runtime_fields["setup_script_path"]
     elif (auto.preset_metadata or {}).get("preset_type") == "plugin":
