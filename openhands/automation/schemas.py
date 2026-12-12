@@ -1367,6 +1367,8 @@ class AutomationResponse(BaseModel):
     prompt: str | None
     preset_metadata: dict | None = None
     plugin_spec: dict | None = None
+    factory_spec_member_id: str | None = None
+    factory_spec_metadata: dict[str, Any] | None = None
     trigger: dict
     observability_associations: dict[str, str] | None = None
     outcome_parsers: list[OutcomeParserDefinition] | None = None
@@ -1503,6 +1505,9 @@ class FactoryUpdate(BaseModel):
 class FactoryResponse(BaseModel):
     id: uuid.UUID
     name: str
+    spec_identifier: str | None = None
+    spec_metadata: dict[str, Any] | None = None
+    spec_managed: bool = False
     outcome_keys: dict[str, OutcomeKeyDefinition] = Field(default_factory=dict)
     automation_count: int = Field(
         ..., description="Live (not soft-deleted) automations in this factory"

@@ -101,6 +101,8 @@ class Factory(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     org_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    spec_identifier: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    spec_metadata: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     # key -> {"type": ...}; the object leaves room for more fields per key.
     outcome_keys: Mapped[dict[str, dict[str, Any]]] = mapped_column(
         JSON, nullable=False, default=dict, server_default=text("'{}'")
@@ -138,10 +140,21 @@ class Factory(Base):
         return spec.get("shape"), spec.get("columns")
 
 
+Index(
+    "ix_factories_spec_identifier",
+    Factory.org_id,
+    Factory.spec_identifier,
+    unique=True,
+)
+
+
 class Automation(Base):
     """An automation definition: what to run and when to trigger it."""
 
     __tablename__ = "automations"
+    __table_args__ = (
+        Index("ix_automations_factory_member", "factory_id", "factory_spec_member_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
@@ -221,6 +234,12 @@ class Automation(Base):
         ForeignKey("factories.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
+    )
+    factory_spec_member_id: Mapped[str | None] = mapped_column(
+        String(100), nullable=True
+    )
+    factory_spec_metadata: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
     )
 
     # Path to SDK code tarball (e.g., S3 or GCS URL)

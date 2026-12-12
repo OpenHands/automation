@@ -18,6 +18,7 @@ from pydantic import (
     Field,
     TypeAdapter,
     ValidationError,
+    field_validator,
     model_validator,
 )
 
@@ -37,7 +38,7 @@ from openhands.automation.plugin_specs import (
     validate_plugin_source_allowed,
     validate_required_plugins,
 )
-from openhands.automation.schemas import Trigger
+from openhands.automation.schemas import AutomationResponse, FactoryResponse, Trigger
 from openhands.sdk.plugin import preflight_plugin
 from openhands.sdk.secret import SecretValue
 
@@ -147,6 +148,21 @@ class FactorySpecPreflightRequest(BaseModel):
     inputs: dict[str, Any] = Field(default_factory=dict)
 
 
+class FactorySpecInstallRequest(FactorySpecPreflightRequest):
+    """Install a spec-managed factory from a factory plugin."""
+
+    name: str = Field(..., min_length=1, max_length=255)
+    identifier: str = Field(..., min_length=1, max_length=255)
+
+    @field_validator("name", "identifier")
+    @classmethod
+    def strip_non_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("must not be blank")
+        return stripped
+
+
 class FactoryPluginPreview(BaseModel):
     """Resolved factory plugin identity and manifest."""
 
@@ -196,6 +212,15 @@ class FactoryMemberPreview(BaseModel):
     config: dict[str, Any]
     trigger: Trigger | None = None
     runtime: FactoryMemberRuntimeSummary
+
+
+class FactorySpecInstallResponse(BaseModel):
+    """Installed spec-managed factory and materialized member automations."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    factory: FactoryResponse
+    automations: list[AutomationResponse]
 
 
 class FactorySpecPreflightResponse(BaseModel):
