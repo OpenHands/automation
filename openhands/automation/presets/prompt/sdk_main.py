@@ -81,6 +81,9 @@ Common env vars:
   AUTOMATION_RUNNER_REPOS    - JSON list of the repositories this script still
                                clones when the app server cloned the others
                                (optional; otherwise repos_config.json)
+  AUTOMATION_MAX_BUDGET_PER_RUN - the USD cost cap the service started the
+                               conversation with and verified on the agent server
+                               (optional); the script then must attach to it
 
 Runtime-injected secrets (via conversation.update_secrets after Conversation creation):
   AUTOMATION_SESSION_URL     - direct URL to this conversation in Agent Canvas
@@ -706,6 +709,15 @@ More activity arrived on the same subject while this run was queued:
 
     automation_conversation_id = os.environ.get("AUTOMATION_CONVERSATION_ID")
     secrets = {}
+    if os.environ.get("AUTOMATION_MAX_BUDGET_PER_RUN") and (
+        not ATTACHES_TO_STARTED_CONVERSATION
+    ):
+        # Only the conversation the service started carries the verified cap;
+        # one created here would run uncapped. Fail before any prompt is sent.
+        raise RuntimeError(
+            "max_budget_per_run is set but this run has no conversation started "
+            "by the service to attach to"
+        )
     if ATTACHES_TO_STARTED_CONVERSATION:
         # The app server started this conversation from the owner's agent
         # profile, with their LLM key, MCP servers and secrets. Attach to it;

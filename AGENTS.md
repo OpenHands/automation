@@ -206,7 +206,7 @@ The dispatcher uses a **fire-and-forget** model. For each PENDING run:
 3. **Create sandbox** — `POST /api/v1/sandboxes` (Cloud API, Bearer token auth); a run that selects an agent profile calls `POST /api/v1/sandboxes/start-with-agent-profile` instead, so the sandbox uses that profile's sandbox spec. An app server without that route answers 404/405 and the run fails without a sandbox
 4. **Wait for RUNNING** — Poll `GET /api/v1/sandboxes?id=<id>` until status=RUNNING
 5. **Upload/download tarball** — `POST /api/file/upload/<path>` (agent-server) or `curl` inside sandbox
-6. **Start the conversation through the app server** (cloud mode; prompt and plugin presets, plugin-spec conversation runs) — `POST /api/v1/app-conversations` with the run's `sandbox_id`, the automation's `agent_profile_id` (else the owner's active profile), the run tags and, for plugin runs, the plugins. Presets also pass a finish-required plugin the service writes onto the sandbox's workspace volume (the conversation loads it again after a paused sandbox resumes) and, when their runner supports it, the repositories the app server can clone (`selected_repository`, `additional_repositories`): those on a provider and host the owner is connected to, from `provider_tokens_set` in `GET /api/v1/settings`. The runner clones the rest, and all of them if that read fails. The app server applies the owner's profile, MCP servers and secrets as it does for a chat, and the service checks `launched_agent_profile`. An app server without this contract (a missing route or a body it cannot validate) logs `conversation_start_fallback` and the runner creates the conversation as before, unless the automation selected an agent profile: only the app server can launch one, so that run fails with `agent_profile_unsupported`. Any other refusal fails the run. Local mode and custom tarballs skip this step.
+6. **Start the conversation through the app server** (cloud mode; prompt and plugin presets, plugin-spec conversation runs) — `POST /api/v1/app-conversations` with the run's `sandbox_id`, the automation's `agent_profile_id` (else the owner's active profile), the run tags and, for plugin runs, the plugins. Presets also pass a finish-required plugin the service writes onto the sandbox's workspace volume (the conversation loads it again after a paused sandbox resumes) and, when their runner supports it, the repositories the app server can clone (`selected_repository`, `additional_repositories`): those on a provider and host the owner is connected to, from `provider_tokens_set` in `GET /api/v1/settings`. The runner clones the rest, and all of them if that read fails. The app server applies the owner's profile, MCP servers and secrets as it does for a chat, and the service checks `launched_agent_profile`. An app server without this contract (a missing route or a body it cannot validate) logs `conversation_start_fallback` and the runner creates the conversation as before, unless the automation selected an agent profile: only the app server can launch one, so that run fails with `agent_profile_unsupported`. Any other refusal fails the run. Local mode and custom tarballs skip this step. A prompt preset run with `max_budget_per_run` also sends it as the start request's top-level `max_budget_per_run`, then reads it back from the sandbox's agent server before the runner sends the prompt (see Per-Run Cost Cap); it never takes the `conversation_start_fallback`.
 7. **Start entrypoint** — `POST /api/bash/start_bash_command` (agent-server)
    - Extracts tarball, runs the setup script (the automation's `setup_script_path`; the default root `setup.sh` is skipped when absent, any other path must exist), exports env vars, runs entrypoint. Plugin-spec runs always use the bundle's root `setup.sh` wrapper
    - Native Windows local mode (the run's work dir is a drive path): the agent-server runs commands with cmd.exe, so the tarball, a JSON spec (env vars + entrypoint) and `windows_runner.py` are uploaded into the work dir and `uv run --no-project python <runner> <spec>` does the same steps, running `setup.py` instead of `setup.sh`
@@ -233,9 +233,70 @@ Completion is handled asynchronously:
 | `AUTOMATION_EVENT_PAYLOAD` | Trigger context JSON | Available to user's script; preset scripts also use it to set a descriptive conversation title |
 | `AUTOMATION_CONVERSATION_ID` | Derived by the service for `continue_conversation` runs; the started conversation's id when the app server started it | The id the script must give its conversation, so a later event on the same subject reaches it. A custom script that ignores it gets a fresh conversation per event |
 | `AUTOMATION_CONVERSATION_STARTED` | `app_server`, cloud mode, when the service started the conversation | The stock runners attach to `AUTOMATION_CONVERSATION_ID` with `RemoteConversation.attach` instead of building an agent and creating it, and register it with the workspace so the completion callback reports it as the run's conversation. Absent otherwise |
+| `AUTOMATION_MAX_BUDGET_PER_RUN` | Set with `AUTOMATION_CONVERSATION_STARTED` for a capped prompt preset run, after the agent server confirmed the cap | The stock prompt runner fails instead of creating its own (uncapped) conversation when it is set and the run is not attaching |
 | `AUTOMATION_RUNNER_REPOS` | JSON list, set with `AUTOMATION_CONVERSATION_STARTED` when the app server cloned some of a preset's repositories | The repositories the preset runner still clones itself; without it the runner clones every entry of `repos_config.json` |
 
 The SDK's `OpenHandsCloudWorkspace(local_agent_server_mode=True)` reads `SANDBOX_ID`, `SESSION_API_KEY`, and `AGENT_SERVER_PORT` from env vars automatically.
+
+## Per-Run Cost Cap
+
+`automations.max_budget_per_run` (nullable, USD) caps the accumulated LLM cost
+of each run's conversation. Same constraints as the agent server's
+`StartConversationRequest`: positive and finite (`gt=0`, `allow_inf_nan=False`),
+no service maximum; null means uncapped and PATCH `null` clears it.
+
+- Only prompt presets take it (`/v1/preset/prompt`, its drafts and PATCH), and
+  not with an event trigger whose destination is `continue_conversation`:
+  later events reach an existing conversation as turns, with no start to
+  apply or verify the cap on (`max_budget_per_run_conflict`).
+- `create_pending_run` and `create_automation_run` snapshot it on
+  `automation_runs.max_budget_per_run`; dispatch uses the run's value.
+- Dispatch (`_budget_mode_conflict`) fails a capped run before creating a
+  sandbox when it cannot be capped: not a prompt preset, a run with a subject,
+  or local mode (`budget_unsupported_mode`). The verified conversation is idle
+  until the runner sends the prompt, so a capped run must also use the stock
+  runner: an internal upload, entrypoint `.venv/bin/python main.py` and setup
+  script `setup.sh`. Before any sandbox, the stored upload is rebuilt by
+  `stock_prompt_tarball`: only `prompt.txt` and `repos_config.json` are kept,
+  around the current runner files. An upload whose `main.py` is not a prompt
+  runner fails the run the same way (`preset_metadata` alone proves nothing),
+  and an unreadable one fails it at `prepare_tarball`. Uncapped runs are
+  unchanged (`with_current_preset_runner` copies other members through).
+  A cloud run sends the cap to
+  `POST /api/v1/app-conversations`; an app server without the start contract
+  fails it (`budget_unsupported`) instead of falling back to the runner. After
+  the start task is READY, `verify_conversation_budget` reads
+  `GET {agent_url}/api/conversations/{id}` with the sandbox's
+  `X-Session-API-Key` and requires `max_budget_per_run` to match. The app
+  server's own read does not report the cap, and an older Enterprise may drop
+  the field silently, so a missing, null or different value fails the run
+  (`budget_unverified`, source `agent_server`). Only then does the runner,
+  which sends the prompt, start.
+- The agent server checks the cap after each agent step, so the last step can
+  overshoot it. It then ends the run with a `MaxBudgetReached`
+  `ConversationErrorEvent` (classification `quota`). The SDK workspace's
+  completion callback sends that error as text, so for a capped run the
+  callback reads the conversation's latest `ConversationErrorEvent` back from
+  the agent server and records the typed code (`fetch_budget_stop_error_for_run`).
+  It reads only the conversation the dispatcher verified the cap on
+  (`run_metadata.capped_conversation_id`), and only when the callback names
+  that same conversation, because `conversation_id` is the caller's word. The
+  read is limited to 5 s (the workspace gives up on the callback after 10 s); a
+  timeout records the callback's text error. A typed `ConversationErrorEvent`
+  callback error is classified as usual but never marks a stop: one with
+  another code skips the read, and a typed `MaxBudgetReached` is read back like
+  a string.
+- A stop read back this way carries `status_detail.budget_stop: true` and
+  `budget_stop_event_id`, the agent server event it was read from. It is
+  the outcome the automation asked for, so `utils/unhealthy.py` does not count
+  it toward either auto-disable rule and treats it as the end of a failure
+  streak. The run stays FAILED, with the SDK's `quota` classification, the
+  code, the error text and the reported cost. A `MaxBudgetReached` the run
+  reports itself, unmarked, counts like any other quota failure.
+- `GET /v1/capabilities` lists `maxBudgetPerRun` in cloud mode only.
+- Git sync exports the cap when set. On import a missing key keeps the stored
+  cap; only an explicit `max_budget_per_run: null` clears it, and a value that
+  is invalid or conflicts with the trigger or preset skips the directory.
 
 ## Callback & Race Condition Handling
 

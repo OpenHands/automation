@@ -99,6 +99,7 @@ from openhands.automation.schemas import (
     RunPhaseRequest,
     UpdateAutomationRequest,
     continue_conversation_keep_alive,
+    max_budget_per_run_conflict,
 )
 from openhands.automation.storage import FileStore, get_file_store
 from openhands.automation.tags import normalize_tag
@@ -113,9 +114,20 @@ from openhands.automation.utils.api_key import (
     APIKeyError,
     get_api_key_for_automation_run,
 )
-from openhands.automation.utils.callback_error import format_callback_error
+from openhands.automation.utils.callback_error import (
+    format_callback_error,
+    parse_callback_error_event,
+)
 from openhands.automation.utils.change_events import AuditActor, set_audit_actor
+from openhands.automation.utils.conversation_budget import (
+    BUDGET_STOP_EVENT_ID_KEY,
+    BUDGET_STOP_LOOKUP_TIMEOUT_SECONDS,
+    BUDGET_STOP_MARKER,
+    CAPPED_CONVERSATION_KEY,
+    MAX_BUDGET_REACHED_CODE,
+)
 from openhands.automation.utils.conversation_outcome import (
+    fetch_budget_stop_error_for_run,
     fetch_latest_finish_tool_response_for_run,
 )
 from openhands.automation.utils.event_sources import is_event_source_configured
@@ -1149,6 +1161,20 @@ async def update_automation(
     if settled_keep_alive is not keep_alive:
         update_data["keep_alive"] = settled_keep_alive
 
+    # The cap needs a fresh conversation started through the app server: only
+    # a prompt preset has one, and a continued conversation does not. Checked
+    # on the merged view, since a trigger change alone can conflict with a
+    # stored cap. Null clears it and is always accepted.
+    if "max_budget_per_run" in update_data or body.trigger is not None:
+        budget_conflict = max_budget_per_run_conflict(
+            update_data.get("max_budget_per_run", auto.max_budget_per_run),
+            trigger=trigger,
+            preset_type=(auto.preset_metadata or {}).get("preset_type"),
+            plugin_spec=auto.plugin_spec,
+        )
+        if budget_conflict:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, budget_conflict)
+
     disable_event: AutomationDisableEvent | None = None
     skip_pending_reason: str | None = None
     if update_data.get("enabled") is True:
@@ -1888,6 +1914,46 @@ async def complete_run(
         # Task outcomes and blocking factors are agent/user-level result metadata;
         # only SDK callback errors and system dispatch errors feed auto-disablement.
         values["status_detail"] = None
+    capped_conversation_id = (run.run_metadata or {}).get(CAPPED_CONVERSATION_KEY)
+    # A typed callback error is classified like any other, but it is the
+    # caller's word: it can rule a budget stop out, never mark one.
+    callback_event = parse_callback_error_event(body.error) if body.error else None
+    if (
+        body.status == "FAILED"
+        and run.max_budget_per_run is not None
+        and isinstance(capped_conversation_id, str)
+        and body.conversation_id == capped_conversation_id
+        and (callback_event is None or callback_event.code == MAX_BUDGET_REACHED_CODE)
+    ):
+        # The SDK workspace (1.66) sends a failed run's error as text. A budget
+        # stop is read back from the conversation the dispatcher verified the
+        # cap on, not one the callback names, and within a short budget: the
+        # workspace gives up on the callback after 10 s. Only that readback
+        # marks it, and the marker records which event it was read from.
+        try:
+            budget_stop = await asyncio.wait_for(
+                fetch_budget_stop_error_for_run(run, capped_conversation_id),
+                timeout=BUDGET_STOP_LOOKUP_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            logger.warning(
+                "Budget-stop lookup for run %s timed out; recording the "
+                "callback's error",
+                run_id,
+            )
+            budget_stop = None
+        if budget_stop is not None:
+            error_detail = format_callback_error(budget_stop)
+            values["error_detail"] = error_detail
+            values["status_detail"] = {
+                **run_status_detail_from_callback_error(
+                    budget_stop,
+                    formatted_detail=error_detail,
+                    previous=run.status_detail,
+                ),
+                BUDGET_STOP_MARKER: True,
+                BUDGET_STOP_EVENT_ID_KEY: budget_stop.id,
+            }
     if body.conversation_id:
         finish_tool_response = await fetch_latest_finish_tool_response_for_run(
             run, body.conversation_id

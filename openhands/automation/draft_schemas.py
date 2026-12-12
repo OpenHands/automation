@@ -30,6 +30,7 @@ from openhands.automation.schemas import (
     CreateAutomationRequest,
     DraftEndpoint,
     TemplateProvenance,
+    max_budget_per_run_field,
     normalize_automation_state_enabled,
     validate_command_string,
 )
@@ -193,6 +194,7 @@ class PromptAutomationDraftBody(_BaseDraftBody):
 
     prompt: str | None = Field(default=None, min_length=1, max_length=50000)
     repos: list[RepoSource] | None = None
+    max_budget_per_run: float | None = max_budget_per_run_field()
 
     @model_validator(mode="before")
     @classmethod
