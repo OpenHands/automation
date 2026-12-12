@@ -11,9 +11,9 @@ automation with `setup_script_path: setup.sh` and
 `PATCH /v1/{id}` rebuilds the tarball under a new upload. This family proves
 what is stored and generated; F07 runs a prompt preset end to end.
 
-Source: `openhands/automation/preset_router.py`, `openhands/automation/presets/`, `openhands/automation/router.py`, `openhands/automation/utils/templates.py`
+Source: `openhands/automation/preset_router.py`, `openhands/automation/presets/`, `openhands/automation/router.py`, `openhands/automation/factory_specs.py`, `openhands/automation/utils/templates.py`
 
-Routes: `POST /api/automation/v1/preset/prompt`, `POST /api/automation/v1/preset/plugin`, `POST /api/automation/v1/plugin-spec`, `GET /api/automation/v1/plugin-spec/preflight`
+Routes: `POST /api/automation/v1/preset/prompt`, `POST /api/automation/v1/preset/plugin`, `POST /api/automation/v1/plugin-spec`, `GET /api/automation/v1/plugin-spec/preflight`, `POST /api/automation/v1/factory-spec/preflight`
 
 ## Sub-features
 
@@ -33,6 +33,12 @@ Routes: `POST /api/automation/v1/preset/prompt`, `POST /api/automation/v1/preset
   control-automation api GET "/v1/plugin-spec/preflight?source=github:qa-org/qa-plugin&ref=main" --expect 422 --check detail contains 'Failed to preflight automation plugin' --save F06.plugin-spec-preflight/missing-plugin
   ```
   A real catalog-backed plugin source answers 200 with `manifest.config_schema`, `manifest.runtime`, and `suggested_trigger`; this negative recipe drives the route without depending on an external test repository.
+- `F06.factory-spec-preflight`: `POST /v1/factory-spec/preflight` resolves a factory plugin source, validates its `factory` manifest, validates `inputs` with schema defaults, resolves same-repo and external member automation plugins, renders member configs, validates member config schemas and triggers, summarizes runtime requirements, and returns `valid: true` or `valid: false` with located errors without creating rows; an unreachable source answers 200 with `valid: false`.
+  ```sh
+  control-automation api POST /v1/factory-spec/preflight --json '{"plugin":{"source":"github:qa-org/qa-factory","ref":"main"},"inputs":{"repository":"OpenHands/automation"}}' --expect 200 --check valid eq false --check errors.0.message contains 'Failed to preflight factory plugin' --save F06.factory-spec-preflight/missing-factory
+  ```
+  A real factory plugin source answers 200 with `factory.resolved_ref`, defaulted `inputs`, rendered `members[].config`, trigger summaries, runtime requirements and an empty `errors` list.
+
 - `F06.continue-keep-alive`: a preset with an event trigger whose `destination` is `continue_conversation` stores `keep_alive: true` when it is omitted, as `POST /v1` does.
 - `F06.continue-keep-alive-false`: a preset with `continue_conversation` and `keep_alive: false` answers 422 with the message `POST /v1` uses.
 - `F06.continue-patch-enforced`: a later PATCH of such a preset keeps `keep_alive: true`, and PATCH `keep_alive: false` answers 400.
@@ -41,9 +47,10 @@ Routes: `POST /api/automation/v1/preset/prompt`, `POST /api/automation/v1/preset
 ## How to get to it (agent POV)
 
 - REST: `POST /v1/preset/prompt` (`CreatePromptAutomationRequest`),
-  `POST /v1/preset/plugin` (`CreatePluginAutomationRequest`), and
-  `POST /v1/plugin-spec` (`CreatePluginSpecAutomationRequest`), all
-  `extra="forbid"`; responses are the F05 `AutomationResponse`. Reading,
+  `POST /v1/preset/plugin` (`CreatePluginAutomationRequest`),
+  `POST /v1/plugin-spec` (`CreatePluginSpecAutomationRequest`), and
+  `POST /v1/factory-spec/preflight` (`FactorySpecPreflightRequest`), all
+  `extra="forbid"`; create responses are the F05 `AutomationResponse`. Reading,
   editing, deleting and downloading a preset go through the F05 routes
   (`GET/PATCH/DELETE /v1/{id}`, `GET /v1/{id}/tarball`), which these recipes
   use as the second view.
