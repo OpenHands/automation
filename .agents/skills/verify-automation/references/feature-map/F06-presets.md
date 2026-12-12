@@ -13,7 +13,7 @@ what is stored and generated; F07 runs a prompt preset end to end.
 
 Source: `openhands/automation/preset_router.py`, `openhands/automation/presets/`, `openhands/automation/router.py`, `openhands/automation/factory_specs.py`, `openhands/automation/utils/templates.py`
 
-Routes: `POST /api/automation/v1/preset/prompt`, `POST /api/automation/v1/preset/plugin`, `POST /api/automation/v1/plugin-spec`, `GET /api/automation/v1/plugin-spec/preflight`, `POST /api/automation/v1/factory-spec/preflight`
+Routes: `POST /api/automation/v1/preset/prompt`, `POST /api/automation/v1/preset/plugin`, `POST /api/automation/v1/plugin-spec`, `GET /api/automation/v1/plugin-spec/preflight`, `POST /api/automation/v1/factory-spec/preflight`, `POST /api/automation/v1/factory-spec`
 
 ## Sub-features
 
@@ -38,6 +38,15 @@ Routes: `POST /api/automation/v1/preset/prompt`, `POST /api/automation/v1/preset
   control-automation api POST /v1/factory-spec/preflight --json '{"plugin":{"source":"github:qa-org/qa-factory","ref":"main"},"inputs":{"repository":"OpenHands/automation"}}' --expect 200 --check valid eq false --check errors.0.message contains 'Failed to preflight factory plugin' --save F06.factory-spec-preflight/missing-factory
   ```
   A real factory plugin source answers 200 with `factory.resolved_ref`, defaulted `inputs`, rendered `members[].config`, trigger summaries, runtime requirements and an empty `errors` list.
+- `F06.factory-spec-install`: `POST /v1/factory-spec` requires a stable `identifier`, re-runs factory-spec preflight before writing, creates one spec-managed factory plus one plugin-spec automation per `factory.automations[]` member in one transaction, stores factory and member provenance (`source`, requested ref, resolved ref, inputs, member id, config template and rendered config), returns an existing install unchanged for the same identifier and resolved factory plugin commit, and answers 409 for the same identifier at a different resolved commit. Install-time preflight failure answers 422 and creates no rows.
+  ```sh
+  N0=$(control-automation state sql "SELECT count(*) AS n FROM factories" --field rows.0.n)
+  A0=$(control-automation state sql "SELECT count(*) AS n FROM automations" --field rows.0.n)
+  control-automation api POST /v1/factory-spec --json '{"name":"qa-factory","identifier":"qa-factory-install","plugin":{"source":"github:qa-org/qa-factory","ref":"main"},"inputs":{"repository":"OpenHands/automation"}}' --expect 422 --check detail.message eq 'Factory spec preflight failed' --check detail.errors.0.message contains 'Failed to preflight factory plugin' --save F06.factory-spec-install/preflight-failed
+  control-automation state sql "SELECT count(*) AS n FROM factories" --check rows.0.n eq "$N0"
+  control-automation state sql "SELECT count(*) AS n FROM automations" --check rows.0.n eq "$A0"
+  ```
+  A real factory source answers 201 with `factory.spec_managed: true`, `factory.spec_identifier`, `factory.spec_metadata.factory_plugin`, `factory.spec_metadata.automations[].automation_id`, and member automations carrying `factory_id`, `factory_spec_member_id`, `factory_spec_metadata` and pinned `plugin_spec` fields; repeating the same request answers 200.
 
 - `F06.continue-keep-alive`: a preset with an event trigger whose `destination` is `continue_conversation` stores `keep_alive: true` when it is omitted, as `POST /v1` does.
 - `F06.continue-keep-alive-false`: a preset with `continue_conversation` and `keep_alive: false` answers 422 with the message `POST /v1` uses.
@@ -48,9 +57,11 @@ Routes: `POST /api/automation/v1/preset/prompt`, `POST /api/automation/v1/preset
 
 - REST: `POST /v1/preset/prompt` (`CreatePromptAutomationRequest`),
   `POST /v1/preset/plugin` (`CreatePluginAutomationRequest`),
-  `POST /v1/plugin-spec` (`CreatePluginSpecAutomationRequest`), and
-  `POST /v1/factory-spec/preflight` (`FactorySpecPreflightRequest`), all
-  `extra="forbid"`; create responses are the F05 `AutomationResponse`. Reading,
+  `POST /v1/plugin-spec` (`CreatePluginSpecAutomationRequest`),
+  `POST /v1/factory-spec/preflight` (`FactorySpecPreflightRequest`), and
+  `POST /v1/factory-spec` (`FactorySpecInstallRequest`), all
+  `extra="forbid"`; create responses are the F05 `AutomationResponse` or
+  a factory plus member automation list for factory-spec installs. Reading,
   editing, deleting and downloading a preset go through the F05 routes
   (`GET/PATCH/DELETE /v1/{id}`, `GET /v1/{id}/tarball`), which these recipes
   use as the second view.
@@ -179,6 +190,15 @@ Preconditions:
   control-automation api POST /v1/factory-spec/preflight --json '{"plugin":{"source":"github:qa-org/qa-factory","ref":"main"},"inputs":{"repository":"OpenHands/automation"}}' --expect 200 --check valid eq false --check errors.0.message contains 'Failed to preflight factory plugin' --save F06.factory-spec-preflight/missing-factory
   ```
   A real factory plugin source answers 200 with `factory.resolved_ref`, defaulted `inputs`, rendered `members[].config`, trigger summaries, runtime requirements and an empty `errors` list; this negative recipe drives the route without depending on an external test repository.
+- **Install a factory spec (`F06.factory-spec-install`).** The install route re-runs preflight; if that preflight fails, it returns 422 before writing factory or automation rows.
+  ```sh
+  N0=$(control-automation state sql "SELECT count(*) AS n FROM factories" --field rows.0.n)
+  A0=$(control-automation state sql "SELECT count(*) AS n FROM automations" --field rows.0.n)
+  control-automation api POST /v1/factory-spec --json '{"name":"qa-factory","identifier":"qa-factory-install","plugin":{"source":"github:qa-org/qa-factory","ref":"main"},"inputs":{"repository":"OpenHands/automation"}}' --expect 422 --check detail.message eq 'Factory spec preflight failed' --check detail.errors.0.message contains 'Failed to preflight factory plugin' --save F06.factory-spec-install/preflight-failed
+  control-automation state sql "SELECT count(*) AS n FROM factories" --check rows.0.n eq "$N0"
+  control-automation state sql "SELECT count(*) AS n FROM automations" --check rows.0.n eq "$A0"
+  ```
+  A real factory source answers 201 with `factory.spec_managed: true`, `factory.spec_identifier`, factory/member attribution, and member automations linked to the factory; repeating the same identifier at the same resolved commit answers 200.
 
 - **Plugin preset validation (`F06.plugin-validation`).** One message per rule.
   ```sh
