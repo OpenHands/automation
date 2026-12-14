@@ -2,38 +2,44 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import stat
-from collections.abc import Mapping
-from pathlib import Path
-from typing import Any, Literal
+import tempfile
+from collections import Counter
+from collections.abc import Collection, Iterator, Mapping
+from contextlib import contextmanager
+from copy import deepcopy
+from pathlib import Path, PurePosixPath
+from typing import Any, Final, Literal
+from urllib.parse import urlparse
 
-from jsonschema import (
-    Draft202012Validator,
-    ValidationError as JSONSchemaValidationError,
-    validators as jsonschema_validators,
-)
+from jsonschema import Draft202012Validator, SchemaError
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    TypeAdapter,
     ValidationError,
     field_validator,
     model_validator,
 )
 
 from openhands.automation.plugin_specs import (
+    _TRIGGER_ADAPTER,
     PLUGIN_AUTOMATION_KEY,
+    PLUGIN_MANIFEST_NAME,
     AutomationPluginManifest,
+    AutomationPluginProfileRequirement,
     AutomationPluginSource,
+    PluginIdentity,
     PluginSecretLookup,
     PluginSpecError,
+    _source_secrets,
+    apply_defaults_and_validate,
     no_plugin_secrets,
     plugin_fetch_error,
     plugin_secret_names,
-    plugin_source_secret_names,
     preflight_manifest,
     resolve_suggested_trigger,
     validate_plugin_config,
@@ -41,24 +47,28 @@ from openhands.automation.plugin_specs import (
     validate_required_plugins,
 )
 from openhands.automation.schemas import AutomationResponse, FactoryResponse, Trigger
-from openhands.sdk.plugin import preflight_plugin
+from openhands.sdk.plugin import CheckedPlugin
+from openhands.sdk.plugin.strict_fetch import fetch_plugin_strict
 from openhands.sdk.secret import SecretValue
 
 
-FACTORY_PLUGIN_KEY = "factory"
-FACTORY_SCHEMA_VERSION = "openhands.factory.plugin.v1"
-FACTORY_DESCRIPTION_FILENAME = "Factory.MD"
-FACTORY_DESCRIPTION_MAX_BYTES = 64 * 1024
-_INPUT_TEMPLATE_RE = re.compile(
+FACTORY_PLUGIN_KEY: Final = "factory"
+# One preflight can fetch many repositories, each with its own 60 s git timeout.
+FACTORY_PREFLIGHT_TIMEOUT_SECONDS: Final = 120.0
+FACTORY_DESCRIPTION_FILENAME: Final = "Factory.MD"
+FACTORY_DESCRIPTION_MAX_BYTES: Final = 64 * 1024
+_INPUT_TEMPLATE_RE: Final = re.compile(
     r"{{\s*(?P<json>json\s+)?inputs\.(?P<path>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*}}"
 )
-_TRIGGER_ADAPTER: TypeAdapter[Trigger] = TypeAdapter(Trigger)
+_ANY_TEMPLATE_RE: Final = re.compile(r"{{.*?}}", re.DOTALL)
 
 
-class FactorySpecPreflightError(BaseModel):
-    """A UI-friendly factory preflight validation error."""
-
+class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class FactorySpecPreflightError(_StrictModel):
+    """A UI-friendly factory preflight validation error."""
 
     code: str
     location: str
@@ -66,15 +76,13 @@ class FactorySpecPreflightError(BaseModel):
     hint: str | None = None
 
 
-class FactoryMemberPluginReference(BaseModel):
+class FactoryMemberPluginReference(_StrictModel):
     """A factory member plugin reference.
 
     A reference with no source is relative to the factory plugin repository and
     must only name a repo_path. A reference with a source follows the normal
     automation plugin source contract.
     """
-
-    model_config = ConfigDict(extra="forbid")
 
     source: str | None = Field(default=None, min_length=1)
     ref: str | None = Field(default=None, min_length=1)
@@ -87,25 +95,26 @@ class FactoryMemberPluginReference(BaseModel):
                 raise ValueError("same-repository member references cannot set ref")
             if self.repo_path is None:
                 raise ValueError("same-repository member references must set repo_path")
-            AutomationPluginSource(
-                source="github:OpenHands/extensions", repo_path=self.repo_path
-            )
-            return self
-        AutomationPluginSource.model_validate(self.model_dump(exclude_none=True))
+        # Building the source runs its checks (repo_path, credentials). The real
+        # factory repository is not known yet, so any valid one stands in for it.
+        self.resolve("github:OpenHands/extensions", None)
         return self
 
-    def to_external_source(self) -> AutomationPluginSource:
-        if self.source is None:
-            raise ValueError("same-repository member reference has no source")
-        return AutomationPluginSource.model_validate(self.model_dump(exclude_none=True))
+    def resolve(
+        self, factory_source: str, factory_ref: str | None
+    ) -> AutomationPluginSource:
+        """The member's plugin source; without one, the factory's repository."""
+        return AutomationPluginSource(
+            source=factory_source if self.source is None else self.source,
+            ref=factory_ref if self.source is None else self.ref,
+            repo_path=self.repo_path,
+        )
 
 
-class FactoryMemberSpec(BaseModel):
+class FactoryMemberSpec(_StrictModel):
     """Member automation declared by a factory manifest."""
 
-    model_config = ConfigDict(extra="forbid")
-
-    id: str = Field(..., min_length=1, max_length=100)
+    id: str = Field(..., min_length=1, max_length=64)
     plugin: FactoryMemberPluginReference
     config_template: dict[str, Any] = Field(default_factory=dict)
     trigger: Trigger | None = None
@@ -118,11 +127,10 @@ class FactoryMemberSpec(BaseModel):
         return self
 
 
-class FactoryPluginDefinition(BaseModel):
+class FactoryPluginDefinition(_StrictModel):
     """Factory metadata embedded under .plugin/plugin.json's factory key."""
 
-    model_config = ConfigDict(extra="forbid")
-
+    # The version of this manifest format, not of the factory itself.
     schema_version: Literal["openhands.factory.plugin.v1"]
     inputs_schema: dict[str, Any] = Field(default_factory=lambda: {"type": "object"})
     automations: list[FactoryMemberSpec] = Field(min_length=1)
@@ -132,24 +140,32 @@ class FactoryPluginDefinition(BaseModel):
         schema_type = self.inputs_schema.get("type") if self.inputs_schema else "object"
         if schema_type != "object":
             raise ValueError("inputs_schema.type must be 'object' when provided")
-        Draft202012Validator.check_schema(self.inputs_schema or {"type": "object"})
+        # `inputs_schema` comes from the plugin author: check that it is valid
+        # JSON Schema before validating the caller's inputs with it.
+        try:
+            Draft202012Validator.check_schema(self.inputs_schema)
+        except SchemaError as exc:
+            raise ValueError(f"inputs_schema is invalid: {exc.message}") from exc
         return self
 
 
-class FactoryPluginManifest(FactoryPluginDefinition):
+class FactoryPluginManifest(PluginIdentity, FactoryPluginDefinition):
     """Complete factory plugin metadata resolved from a plugin manifest."""
 
-    name: str = Field(..., min_length=1, max_length=100)
-    description: str | None = Field(default=None, max_length=500)
 
-
-class FactorySpecPreflightRequest(BaseModel):
+class FactorySpecPreflightRequest(_StrictModel):
     """Read-only factory preflight request."""
-
-    model_config = ConfigDict(extra="forbid")
 
     plugin: AutomationPluginSource
     inputs: dict[str, Any] = Field(default_factory=dict)
+    approved_secret_sources: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Plugin sources, exactly as the factory manifest writes them, that may "
+            "receive the caller's secrets. Only `plugin.source` may by default: the "
+            "factory author, not the caller, chooses the other sources."
+        ),
+    )
 
 
 class FactorySpecInstallRequest(FactorySpecPreflightRequest):
@@ -167,14 +183,19 @@ class FactorySpecInstallRequest(FactorySpecPreflightRequest):
         return stripped
 
 
-class FactorySpecUpdateRequest(BaseModel):
+class FactorySpecUpdateRequest(_StrictModel):
     """Update an installed factory spec by re-pulling or changing its plugin."""
-
-    model_config = ConfigDict(extra="forbid")
 
     mode: Literal["repull"] | None = None
     plugin: AutomationPluginSource | None = None
     confirm_destructive: bool = False
+    approved_secret_sources: list[str] = Field(
+        default_factory=list,
+        description=(
+            "As in the preflight request. The approvals given at install are not "
+            "reused: the secrets are those of whoever makes this request."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_update_target(self) -> FactorySpecUpdateRequest:
@@ -185,35 +206,28 @@ class FactorySpecUpdateRequest(BaseModel):
         return self
 
 
-class FactoryPluginPreview(BaseModel):
-    """Resolved factory plugin identity and manifest."""
-
-    model_config = ConfigDict(extra="forbid")
-
+class _ResolvedPlugin(_StrictModel):
     source: str
     repo_path: str | None = None
     requested_ref: str | None = None
     resolved_ref: str | None = None
+
+
+class FactoryPluginPreview(_ResolvedPlugin):
+    """Resolved factory plugin identity and manifest."""
+
     manifest: FactoryPluginManifest
     description: str | None = None
 
 
-class FactoryMemberPluginPreview(BaseModel):
+class FactoryMemberPluginPreview(_ResolvedPlugin):
     """Resolved member automation plugin identity."""
 
-    model_config = ConfigDict(extra="forbid")
-
-    source: str
-    repo_path: str | None = None
-    requested_ref: str | None = None
-    resolved_ref: str | None = None
     same_repository: bool = False
 
 
-class FactoryMemberRuntimeSummary(BaseModel):
+class FactoryMemberRuntimeSummary(_StrictModel):
     """Runtime requirements surfaced to setup UIs."""
-
-    model_config = ConfigDict(extra="forbid")
 
     agent_profile: dict[str, Any] | None = None
     llm_profile: dict[str, Any] | None = None
@@ -224,10 +238,8 @@ class FactoryMemberRuntimeSummary(BaseModel):
     required_plugins: list[dict[str, Any]] = Field(default_factory=list)
 
 
-class FactoryMemberPreview(BaseModel):
+class FactoryMemberPreview(_StrictModel):
     """Resolved member automation preview."""
-
-    model_config = ConfigDict(extra="forbid")
 
     id: str
     plugin: FactoryMemberPluginPreview
@@ -237,19 +249,15 @@ class FactoryMemberPreview(BaseModel):
     runtime: FactoryMemberRuntimeSummary
 
 
-class FactorySpecInstallResponse(BaseModel):
+class FactorySpecInstallResponse(_StrictModel):
     """Installed spec-managed factory and materialized member automations."""
-
-    model_config = ConfigDict(extra="forbid")
 
     factory: FactoryResponse
     automations: list[AutomationResponse]
 
 
-class FactorySpecChangeSource(BaseModel):
+class FactorySpecChangeSource(_StrictModel):
     """Source identity shown in factory spec update previews."""
-
-    model_config = ConfigDict(extra="forbid")
 
     source: str
     repo_path: str | None = None
@@ -257,10 +265,8 @@ class FactorySpecChangeSource(BaseModel):
     resolved_sha: str | None = None
 
 
-class FactorySpecChangeEntry(BaseModel):
+class FactorySpecChangeEntry(_StrictModel):
     """Per-member update preview entry."""
-
-    model_config = ConfigDict(extra="forbid")
 
     type: Literal[
         "member_added",
@@ -277,10 +283,8 @@ class FactorySpecChangeEntry(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
-class FactorySpecChangeSummary(BaseModel):
+class FactorySpecChangeSummary(_StrictModel):
     """Summary counts for a factory spec update preview."""
-
-    model_config = ConfigDict(extra="forbid")
 
     added: int = 0
     updated: int = 0
@@ -290,10 +294,8 @@ class FactorySpecChangeSummary(BaseModel):
     warnings: int = 0
 
 
-class FactorySpecUpdatePreviewResponse(BaseModel):
+class FactorySpecUpdatePreviewResponse(_StrictModel):
     """Preview of changes for an installed factory spec update."""
-
-    model_config = ConfigDict(extra="forbid")
 
     valid: bool
     summary: FactorySpecChangeSummary = Field(default_factory=FactorySpecChangeSummary)
@@ -303,25 +305,21 @@ class FactorySpecUpdatePreviewResponse(BaseModel):
     inputs: dict[str, Any] = Field(default_factory=dict)
 
 
-class FactorySpecDeleteResponse(BaseModel):
+class FactorySpecDeleteResponse(_StrictModel):
     """Result of deleting a spec-managed factory instance."""
-
-    model_config = ConfigDict(extra="forbid")
 
     factory_id: str
     deleted_automation_ids: list[str] = Field(default_factory=list)
     preserved_automation_ids: list[str] = Field(default_factory=list)
 
 
-class FactorySpecPreflightResponse(BaseModel):
+class FactorySpecPreflightResponse(_StrictModel):
     """Factory preflight result.
 
     Validation failures are represented in-band so callers can show multiple
     actionable errors without treating expected setup mistakes as transport
     failures.
     """
-
-    model_config = ConfigDict(extra="forbid")
 
     valid: bool
     factory: FactoryPluginPreview | None = None
@@ -331,40 +329,119 @@ class FactorySpecPreflightResponse(BaseModel):
     errors: list[FactorySpecPreflightError] = Field(default_factory=list)
 
 
-def _extend_with_default(validator_class: type[Draft202012Validator]) -> Any:
-    validate_properties = validator_class.VALIDATORS["properties"]
+# (declares `factory`, declares `automation`) -> (code, location suffix, message, hint)
+_KindErrors = Mapping[tuple[bool, bool], tuple[str, str, str, str]]
 
-    def set_defaults(
-        validator: Any, properties: dict[str, Any], instance: Any, schema: Any
-    ) -> Any:
-        if isinstance(instance, dict):
-            for property_name, subschema in properties.items():
-                if "default" in subschema:
-                    instance.setdefault(property_name, subschema["default"])
-        yield from validate_properties(validator, properties, instance, schema)
+_FACTORY_KIND_ERRORS: Final[_KindErrors] = {
+    (True, True): (
+        "manifest_declares_factory_and_automation",
+        "",
+        "Plugin manifest declares both `factory` and `automation` blocks.",
+        "Publish this plugin as either a factory or a member automation, not both.",
+    ),
+    (False, False): (
+        "manifest_declares_neither_factory_nor_automation",
+        "",
+        "Plugin manifest declares neither a `factory` nor an `automation` block.",
+        "Add a supported `factory` block for factory preflight.",
+    ),
+    (False, True): (
+        "factory_manifest_missing",
+        ".factory",
+        "Plugin manifest does not declare a factory block.",
+        "Use an automation plugin as a factory member, not as the factory plugin.",
+    ),
+}
+# A member with neither block is left to preflight_manifest, which also accepts
+# the older automation-plugin.json and catalog manifests.
+_MEMBER_KIND_ERRORS: Final[_KindErrors] = {
+    (True, True): (
+        "member_declares_factory_and_automation",
+        "",
+        "Member plugin manifest declares both `factory` and `automation` blocks.",
+        "Factory members must be automation plugins only.",
+    ),
+    (True, False): (
+        "nested_factory_member",
+        ".factory",
+        "Factory plugins cannot be installed as member automations.",
+        "Reference an automation plugin from the factory member list.",
+    ),
+}
+_FETCH_CODE_SUFFIXES: Final = {
+    "ref_not_found": "ref_not_found",
+    "invalid_ref": "ref_not_found",
+    "repo_path_not_found": "repo_path_not_found",
+    "path_not_found": "repo_path_not_found",
+    "source_unavailable": "repository_unavailable",
+    "auth_failed": "repository_unavailable",
+    "missing_secret": "repository_unavailable",
+}
 
-    return jsonschema_validators.extend(validator_class, {"properties": set_defaults})
+
+class FactorySpecError(PluginSpecError):
+    """Preflight failures that are ready to be returned to the caller."""
+
+    def __init__(self, *errors: FactorySpecPreflightError) -> None:
+        super().__init__("; ".join(error.message for error in errors))
+        self.errors = errors
 
 
-_DEFAULTING_VALIDATOR = _extend_with_default(Draft202012Validator)
+@contextmanager
+def _reported_as(code: str, location: str, hint: str) -> Iterator[None]:
+    """Give a ``PluginSpecError`` raised inside its public code and location."""
+    try:
+        yield
+    except PluginSpecError as exc:
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code=code, location=location, message=str(exc), hint=hint
+            )
+        ) from exc
 
 
-def _error(
-    code: str,
-    location: str,
-    message: str,
-    *,
-    hint: str | None = None,
-) -> FactorySpecPreflightError:
-    return FactorySpecPreflightError(
-        code=code, location=location, message=message, hint=hint
+def _public_errors(
+    exc: PluginSpecError, prefix: str, location: str
+) -> list[FactorySpecPreflightError]:
+    """The errors of ``exc``; a plain one failed while fetching a plugin."""
+    if isinstance(exc, FactorySpecError):
+        return list(exc.errors)
+    suffix = _FETCH_CODE_SUFFIXES.get(exc.code or "")
+    return [
+        FactorySpecPreflightError(
+            code=f"{prefix}_{suffix}" if suffix else exc.code or prefix,
+            location=location,
+            message=str(exc),
+            hint=(
+                "Check that the plugin source, ref, repo path, and credentials "
+                "are correct."
+            ),
+        )
+    ]
+
+
+def _check_kind(
+    metadata: dict[str, Any], kind_errors: _KindErrors, location: str
+) -> None:
+    kind = (
+        metadata.get(FACTORY_PLUGIN_KEY) is not None,
+        metadata.get(PLUGIN_AUTOMATION_KEY) is not None,
     )
+    if kind in kind_errors:
+        code, suffix, message, hint = kind_errors[kind]
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code=code, location=location + suffix, message=message, hint=hint
+            )
+        )
 
 
 def _description_error(
     code: str, message: str, *, hint: str | None = None
 ) -> FactorySpecPreflightError:
-    return _error(code, FACTORY_DESCRIPTION_FILENAME, message, hint=hint)
+    return FactorySpecPreflightError(
+        code=code, location=FACTORY_DESCRIPTION_FILENAME, message=message, hint=hint
+    )
 
 
 def load_factory_description_markdown(
@@ -425,235 +502,112 @@ def load_factory_description_markdown(
         ]
 
 
-def _preflight_factory_plugin_metadata(
+def _fetch_factory(
     plugin: AutomationPluginSource,
     *,
     allow_local_sources: bool,
-    secrets: Mapping[str, SecretValue] | None = None,
-) -> tuple[str | None, dict[str, Any], str | None, list[FactorySpecPreflightError]]:
+    secrets: Mapping[str, SecretValue],
+) -> tuple[tempfile.TemporaryDirectory[str], CheckedPlugin]:
+    """Fetch the factory into a temporary directory the caller cleans up."""
     validate_plugin_source_allowed(plugin, allow_local_sources=allow_local_sources)
+    directory = tempfile.TemporaryDirectory(
+        prefix="factory-preflight-", ignore_cleanup_errors=True
+    )
     try:
-        with preflight_plugin(
+        return directory, fetch_plugin_strict(
             source=plugin.source,
             ref=plugin.ref,
             repo_path=plugin.repo_path,
             secrets=_source_secrets(plugin, secrets),
+            work_dir=Path(directory.name),
             allow_local=allow_local_sources,
-        ) as checked:
-            description, description_errors = load_factory_description_markdown(
-                checked.path
-            )
-            return (
-                checked.resolved_ref,
-                checked.manifest,
-                description,
-                description_errors,
-            )
+            use_cache=False,
+        )
     except Exception as exc:
+        directory.cleanup()
         raise plugin_fetch_error(
             "Failed to preflight factory plugin", exc, plugin
         ) from exc
 
 
-def _source_secrets(
-    plugin: AutomationPluginSource, secrets: Mapping[str, SecretValue] | None
-) -> dict[str, SecretValue] | None:
-    names = plugin_source_secret_names(plugin.source)
-    if not names or not secrets:
+def _repository_root(factory: CheckedPlugin) -> Path | None:
+    """The factory's git checkout; a local folder has none to share."""
+    if factory.resolved_ref is None:
         return None
-    return {name: secrets[name] for name in names if name in secrets}
+    depth = len(PurePosixPath((factory.repo_path or "").strip("/")).parts)
+    return factory.path.parents[depth - 1] if depth else factory.path
 
 
-def _preflight_plugin_metadata(
-    plugin: AutomationPluginSource,
-    *,
-    allow_local_sources: bool,
-    secrets: Mapping[str, SecretValue] | None = None,
-) -> tuple[str | None, dict[str, Any]]:
-    validate_plugin_source_allowed(plugin, allow_local_sources=allow_local_sources)
-    try:
-        with preflight_plugin(
-            source=plugin.source,
-            ref=plugin.ref,
-            repo_path=plugin.repo_path,
-            secrets=_source_secrets(plugin, secrets),
-            allow_local=allow_local_sources,
-        ) as checked:
-            return checked.resolved_ref, checked.manifest
-    except Exception as exc:
-        raise plugin_fetch_error(
-            "Failed to preflight factory plugin", exc, plugin
-        ) from exc
-
-
-def _factory_manifest_from_metadata(
-    metadata: dict[str, Any], *, location: str
-) -> tuple[FactoryPluginManifest | None, list[FactorySpecPreflightError]]:
-    has_factory = metadata.get(FACTORY_PLUGIN_KEY) is not None
-    has_automation = metadata.get(PLUGIN_AUTOMATION_KEY) is not None
-    if has_factory and has_automation:
-        return None, [
-            _error(
-                "manifest_declares_factory_and_automation",
-                location,
-                "Plugin manifest declares both `factory` and `automation` blocks.",
-                hint=(
-                    "Publish this plugin as either a factory or a member "
-                    "automation, not both."
-                ),
-            )
-        ]
-    if not has_factory and not has_automation:
-        return None, [
-            _error(
-                "manifest_declares_neither_factory_nor_automation",
-                location,
-                (
-                    "Plugin manifest declares neither a `factory` nor an "
-                    "`automation` block."
-                ),
-                hint="Add a supported `factory` block for factory preflight.",
-            )
-        ]
-    if not has_factory:
-        return None, [
-            _error(
-                "factory_manifest_missing",
-                f"{location}.factory",
-                "Plugin manifest does not declare a factory block.",
-                hint=(
-                    "Use an automation plugin as a factory member, not as the "
-                    "factory plugin."
-                ),
-            )
-        ]
-
-    payload = metadata.get(FACTORY_PLUGIN_KEY)
+def _factory_manifest(metadata: dict[str, Any]) -> FactoryPluginManifest:
+    _check_kind(metadata, _FACTORY_KIND_ERRORS, PLUGIN_MANIFEST_NAME)
+    location = f"{PLUGIN_MANIFEST_NAME}.{FACTORY_PLUGIN_KEY}"
+    payload = metadata[FACTORY_PLUGIN_KEY]
     if not isinstance(payload, dict):
-        return None, [
-            _error(
-                "factory_manifest_invalid",
-                f"{location}.factory",
-                "The factory block must be an object.",
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="factory_manifest_invalid",
+                location=location,
+                message="The factory block must be an object.",
                 hint=(
                     "Replace `factory` with an object containing schema_version "
                     "and automations."
                 ),
             )
-        ]
-    data = {
-        **payload,
-        "name": metadata.get("name"),
-        "description": metadata.get("description"),
-    }
-    try:
-        return FactoryPluginManifest.model_validate(data), []
-    except ValidationError as exc:
-        return None, _validation_errors(
-            exc,
-            location=f"{location}.factory",
-            default_code="factory_manifest_invalid",
-            default_hint=(
-                "Update the factory manifest to match openhands.factory.plugin.v1."
-            ),
         )
-    except Exception as exc:
-        return None, [
-            _error(
-                "factory_manifest_invalid",
-                f"{location}.factory",
-                f"Factory manifest is invalid: {exc}",
+    try:
+        return FactoryPluginManifest.model_validate(
+            payload | {key: metadata.get(key) for key in ("name", "description")}
+        )
+    except ValidationError as exc:
+        raise FactorySpecError(*_manifest_errors(exc, location)) from exc
+
+
+def _manifest_errors(
+    exc: ValidationError, location: str
+) -> list[FactorySpecPreflightError]:
+    errors = []
+    for item in exc.errors():
+        item_location = ".".join([location, *map(str, item["loc"])])
+        if item_location.endswith("schema_version"):
+            code = "factory_schema_version_invalid"
+        elif ".automations" in item_location:
+            code = "factory_automations_invalid"
+        else:
+            code = "factory_manifest_invalid"
+        errors.append(
+            FactorySpecPreflightError(
+                code=code,
+                location=item_location,
+                message=item["msg"],
                 hint=(
                     "Update the factory manifest to match openhands.factory.plugin.v1."
                 ),
-            )
-        ]
-
-
-def _validate_member_is_automation_metadata(
-    metadata: dict[str, Any], *, location: str
-) -> list[FactorySpecPreflightError]:
-    has_factory = metadata.get(FACTORY_PLUGIN_KEY) is not None
-    has_automation = metadata.get(PLUGIN_AUTOMATION_KEY) is not None
-    if has_factory and has_automation:
-        return [
-            _error(
-                "member_declares_factory_and_automation",
-                location,
-                (
-                    "Member plugin manifest declares both `factory` and "
-                    "`automation` blocks."
-                ),
-                hint="Factory members must be automation plugins only.",
-            )
-        ]
-    if has_factory:
-        return [
-            _error(
-                "nested_factory_member",
-                f"{location}.factory",
-                "Factory plugins cannot be installed as member automations.",
-                hint="Reference an automation plugin from the factory member list.",
-            )
-        ]
-    if not has_automation:
-        return [
-            _error(
-                "member_manifest_missing_automation",
-                f"{location}.automation",
-                "Member plugin manifest does not declare an automation block.",
-                hint="Reference a valid automation plugin manifest.",
-            )
-        ]
-    return []
-
-
-def _validation_errors(
-    exc: ValidationError,
-    *,
-    location: str,
-    default_code: str,
-    default_hint: str | None = None,
-) -> list[FactorySpecPreflightError]:
-    errors: list[FactorySpecPreflightError] = []
-    for item in exc.errors():
-        loc = ".".join(str(part) for part in item.get("loc", ()))
-        code = default_code
-        full_location = f"{location}.{loc}" if loc else location
-        if full_location.endswith("schema_version"):
-            code = "factory_schema_version_invalid"
-        elif ".automations" in full_location:
-            code = "factory_automations_invalid"
-        errors.append(
-            _error(
-                code,
-                full_location,
-                str(item.get("msg", "Invalid value")),
-                hint=default_hint,
             )
         )
     return errors
 
 
-def _json_schema_error_location(prefix: str, exc: JSONSchemaValidationError) -> str:
-    path = ".".join(str(part) for part in exc.absolute_path)
-    return f"{prefix}.{path}" if path else prefix
-
-
 def _validate_inputs(
     schema: dict[str, Any], inputs: dict[str, Any]
 ) -> tuple[dict[str, Any], list[FactorySpecPreflightError]]:
-    validated = dict(inputs)
-    validator = _DEFAULTING_VALIDATOR(schema or {"type": "object"})
-    errors = sorted(validator.iter_errors(validated), key=lambda exc: list(exc.path))
+    """The inputs with the schema's defaults filled in, and their errors."""
+    validated = deepcopy(inputs)
+    with _reported_as(
+        "factory_manifest_invalid",
+        f"{PLUGIN_MANIFEST_NAME}.{FACTORY_PLUGIN_KEY}.inputs_schema",
+        "Fix the factory inputs_schema. References must stay inside the schema.",
+    ):
+        violations = apply_defaults_and_validate(
+            schema or {"type": "object"}, validated
+        )
     return validated, [
-        _error(
-            "factory_inputs_invalid",
-            _json_schema_error_location("inputs", exc),
-            f"Factory input is invalid: {exc.message}",
+        FactorySpecPreflightError(
+            code="factory_inputs_invalid",
+            location=".".join(["inputs", *map(str, violation.absolute_path)]),
+            message=f"Factory input is invalid: {violation.message}",
             hint="Update the setup inputs to satisfy the factory inputs_schema.",
         )
-        for exc in errors
+        for violation in sorted(violations, key=lambda item: list(item.path))
     ]
 
 
@@ -668,65 +622,122 @@ def _input_value(inputs: dict[str, Any], path: str) -> Any:
     return current
 
 
+def _reject_templates(text: str) -> None:
+    if unsupported := _ANY_TEMPLATE_RE.search(text):
+        raise PluginSpecError(
+            f"Unsupported template {unsupported[0]}: it would be kept as plain text"
+        )
+
+
 def _render_input_templates(value: Any, inputs: dict[str, Any]) -> Any:
     if isinstance(value, dict):
-        return {
-            key: _render_input_templates(item, inputs) for key, item in value.items()
-        }
+        for key in value:
+            _reject_templates(key)
+        return {k: _render_input_templates(v, inputs) for k, v in value.items()}
     if isinstance(value, list):
         return [_render_input_templates(item, inputs) for item in value]
     if not isinstance(value, str):
         return value
-
-    full = _INPUT_TEMPLATE_RE.fullmatch(value.strip())
-    if full is not None and full.group(0) == value:
-        resolved = _input_value(inputs, full.group("path"))
-        if full.group("json"):
-            return json.loads(json.dumps(resolved))
-        return resolved
+    # Checked on the template: a rendered input value may contain `{{` too.
+    _reject_templates(_INPUT_TEMPLATE_RE.sub(" ", value))
+    if full := _INPUT_TEMPLATE_RE.fullmatch(value):
+        # Copied: applying a member's config defaults must not change the inputs.
+        return deepcopy(_input_value(inputs, full["path"]))
 
     def replace(match: re.Match[str]) -> str:
-        resolved = _input_value(inputs, match.group("path"))
-        if match.group("json"):
-            return json.dumps(resolved)
-        return str(resolved)
+        resolved = _input_value(inputs, match["path"])
+        return json.dumps(resolved) if match["json"] else str(resolved)
 
     return _INPUT_TEMPLATE_RE.sub(replace, value)
 
 
-def _member_source(
-    *,
-    factory_plugin: AutomationPluginSource,
-    factory_resolved_ref: str | None,
+def _member_config(
     member: FactoryMemberSpec,
-) -> tuple[AutomationPluginSource, str | None, bool]:
-    if member.plugin.source is not None:
-        source = member.plugin.to_external_source()
-        return source, member.plugin.ref, False
-    ref = factory_resolved_ref or factory_plugin.ref
-    source = AutomationPluginSource(
-        source=factory_plugin.source,
-        ref=ref,
-        repo_path=member.plugin.repo_path,
-    )
-    return source, factory_plugin.ref, True
+    manifest: AutomationPluginManifest,
+    inputs: dict[str, Any],
+    location: str,
+) -> dict[str, Any]:
+    try:
+        Draft202012Validator.check_schema(manifest.config_schema)
+    except SchemaError as exc:
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="member_config_schema_invalid",
+                location=f"{location}.plugin",
+                message=f"Member config_schema is invalid: {exc.message}",
+                hint="Fix the config_schema in the member's plugin manifest.",
+            )
+        ) from exc
+    with _reported_as(
+        "member_config_template_invalid",
+        f"{location}.config_template",
+        "Use only {{ inputs.<name> }} templates for values declared by the factory "
+        "inputs_schema.",
+    ):
+        config = _render_input_templates(member.config_template, inputs)
+    with _reported_as(
+        "member_config_invalid",
+        f"{location}.config",
+        "Update the factory member config_template to satisfy the member "
+        "config_schema.",
+    ):
+        return validate_plugin_config(manifest, config)
 
 
-def _resolve_member_trigger(
+def _member_trigger(
     member: FactoryMemberSpec,
     manifest: AutomationPluginManifest,
     config: dict[str, Any],
     inputs: dict[str, Any],
-) -> Trigger | None:
-    if member.trigger is not None:
-        return member.trigger
-    if member.trigger_template is not None:
-        rendered = _render_input_templates(member.trigger_template, inputs)
-        try:
-            return _TRIGGER_ADAPTER.validate_python(rendered)
-        except Exception as exc:
-            raise PluginSpecError(f"Rendered member trigger is invalid: {exc}") from exc
-    return resolve_suggested_trigger(manifest, config)
+    location: str,
+) -> Trigger:
+    with _reported_as(
+        "member_trigger_invalid",
+        f"{location}.trigger",
+        "Update the member trigger template or member config values.",
+    ):
+        if member.trigger is not None:
+            # A static trigger is not rendered.
+            _reject_templates(member.trigger.model_dump_json())
+            return member.trigger
+        if member.trigger_template is not None:
+            rendered = _render_input_templates(member.trigger_template, inputs)
+            try:
+                return _TRIGGER_ADAPTER.validate_python(rendered)
+            except ValidationError as exc:
+                raise PluginSpecError(
+                    f"Rendered member trigger is invalid: {exc}"
+                ) from exc
+        suggested = resolve_suggested_trigger(manifest, config)
+    if suggested is None:
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="member_trigger_missing",
+                location=f"{location}.trigger",
+                message="The member has no trigger and its plugin suggests none.",
+                hint="Set `trigger` or `trigger_template` on the factory member.",
+            )
+        )
+    return suggested
+
+
+def _check_profile_defaults(manifest: AutomationPluginManifest, location: str) -> None:
+    """Reject a required profile with no default: install has none to select."""
+    agent = manifest.runtime.agent_profile
+    llm = manifest.runtime.llm_profile
+    if agent is not None and agent.default_name:
+        # The agent profile brings its own LLM.
+        return
+    for kind, profile in (("agent_profile", agent), ("llm_profile", llm)):
+        if profile is not None and profile.required and not profile.default_name:
+            raise FactorySpecError(
+                FactorySpecPreflightError(
+                    code="member_profile_missing",
+                    location=f"{location}.plugin",
+                    message=f"The member requires an {kind} but names no default.",
+                    hint=f"Set runtime.{kind}.default_name in the member's manifest.",
+                )
+            )
 
 
 def _runtime_summary(
@@ -734,104 +745,194 @@ def _runtime_summary(
     manifest: AutomationPluginManifest,
     required_plugins: list[dict[str, Any]],
 ) -> FactoryMemberRuntimeSummary:
-    agent_profile = manifest.runtime.agent_profile
-    llm_profile = manifest.runtime.llm_profile
-    required_tools = []
-    required_mcp_servers = []
-    required_secrets = []
-    if agent_profile is not None:
-        required_tools = list(agent_profile.allowed_tools or [])
-        required_mcp_servers = list(agent_profile.allowed_mcp_server_refs or [])
-        required_secrets = list(agent_profile.allowed_secret_refs or [])
-    source_secret_names = set(plugin_secret_names([source]))
-    source_secret_names.update(plugin_secret_names(manifest.runtime.plugins))
+    agent = manifest.runtime.agent_profile
+    llm = manifest.runtime.llm_profile
+    allowed = agent or AutomationPluginProfileRequirement()
     return FactoryMemberRuntimeSummary(
-        agent_profile=agent_profile.model_dump(exclude_none=True)
-        if agent_profile is not None
-        else None,
-        llm_profile=llm_profile.model_dump(exclude_none=True)
-        if llm_profile is not None
-        else None,
-        required_tools=sorted(required_tools),
-        required_mcp_servers=sorted(required_mcp_servers),
-        required_secrets=sorted(required_secrets),
-        plugin_source_secrets=sorted(source_secret_names),
+        agent_profile=agent and agent.model_dump(exclude_none=True),
+        llm_profile=llm and llm.model_dump(exclude_none=True),
+        required_tools=sorted(allowed.allowed_tools or []),
+        required_mcp_servers=sorted(allowed.allowed_mcp_server_refs or []),
+        required_secrets=sorted(allowed.allowed_secret_refs or []),
+        plugin_source_secrets=plugin_secret_names([source, *manifest.runtime.plugins]),
         required_plugins=required_plugins,
     )
 
 
-def _member_limit_errors(
+def _member_list_errors(
     members: list[FactoryMemberSpec], max_members: int
 ) -> list[FactorySpecPreflightError]:
-    errors: list[FactorySpecPreflightError] = []
+    errors = []
     if len(members) > max_members:
         errors.append(
-            _error(
-                "factory_member_limit_exceeded",
-                "factory.automations",
-                (
+            FactorySpecPreflightError(
+                code="factory_member_limit_exceeded",
+                location="factory.automations",
+                message=(
                     f"Factory declares {len(members)} member automations; "
                     f"the limit is {max_members}."
                 ),
                 hint=(
                     "Remove member automations or raise "
-                    "AUTOMATION_FACTORY_SPEC_MAX_MEMBERS above "
-                    f"{max_members}."
+                    f"AUTOMATION_FACTORY_SPEC_MAX_MEMBERS above {max_members}."
                 ),
             )
         )
-    seen: set[str] = set()
-    duplicate_ids: set[str] = set()
-    for member in members:
-        if member.id in seen:
-            duplicate_ids.add(member.id)
-        seen.add(member.id)
-    for member_id in sorted(duplicate_ids):
-        errors.append(
-            _error(
-                "duplicate_member_id",
-                "factory.automations",
-                f"Factory declares duplicate member id `{member_id}`.",
-                hint="Give every factory member a unique id.",
-            )
+    counts = Counter(member.id for member in members)
+    errors.extend(
+        FactorySpecPreflightError(
+            code="duplicate_member_id",
+            location="factory.automations",
+            message=f"Factory declares duplicate member id `{member_id}`.",
+            hint="Give every factory member a unique id.",
         )
+        for member_id in sorted(counts)
+        if counts[member_id] > 1
+    )
     return errors
 
 
-def _prefixed_plugin_error(
-    *,
-    prefix: str,
+async def _approved_secrets(
+    sources: list[AutomationPluginSource],
+    approved: Collection[str],
+    secrets: PluginSecretLookup,
     location: str,
-    exc: PluginSpecError,
-) -> FactorySpecPreflightError:
-    message = str(exc)
-    code = exc.code or prefix
-    hint = "Check that the plugin source, ref, repo path, and credentials are correct."
-    if "Template references missing input value" in message:
-        code = "member_config_template_invalid"
-        location = location.removesuffix(".plugin") + ".config_template"
-        hint = "Use only values declared by the factory inputs_schema."
-    elif "Plugin automation config is invalid" in message:
-        code = "member_config_invalid"
-        location = location.removesuffix(".plugin") + ".config"
-        hint = (
-            "Update the factory member config_template to satisfy the "
-            "member config_schema."
+) -> Mapping[str, SecretValue]:
+    """The secrets ``sources`` name, if the caller approved sending them there.
+
+    The factory author chooses these sources, and the host of each receives the
+    caller's secret.
+    """
+    errors = [
+        FactorySpecPreflightError(
+            code="member_secret_approval_required",
+            location=location,
+            message=(
+                f"Plugin source {source.source} would send your secret "
+                f"{', '.join(names)} to {urlparse(source.source).hostname}."
+            ),
+            hint=(
+                "If you trust this source, add it to `approved_secret_sources` "
+                "in the request."
+            ),
         )
-    elif (
-        "Rendered suggested trigger is invalid" in message
-        or "Rendered member trigger is invalid" in message
-    ):
-        code = "member_trigger_invalid"
-        location = location.removesuffix(".plugin") + ".trigger"
-        hint = "Update the member trigger template or member config values."
-    elif code in {"ref_not_found", "invalid_ref"}:
-        code = f"{prefix}_ref_not_found"
-    elif code in {"repo_path_not_found", "path_not_found"}:
-        code = f"{prefix}_repo_path_not_found"
-    elif code in {"source_unavailable", "auth_failed", "missing_secret"}:
-        code = f"{prefix}_repository_unavailable"
-    return _error(code, location, message, hint=hint)
+        for source in sources
+        if (names := plugin_secret_names([source])) and source.source not in approved
+    ]
+    if errors:
+        raise FactorySpecError(*errors)
+    return await secrets(plugin_secret_names(sources))
+
+
+async def _preflight_member(
+    member: FactoryMemberSpec,
+    *,
+    request: FactorySpecPreflightRequest,
+    factory_ref: str | None,
+    checkout: Path | None,
+    inputs: dict[str, Any],
+    allow_local_sources: bool,
+    secrets: PluginSecretLookup,
+) -> FactoryMemberPreview:
+    factory = request.plugin
+    location = f"factory.automations.{member.id}"
+    same_repository = member.plugin.source is None
+    source = member.plugin.resolve(factory.source, factory_ref or factory.ref)
+    approved = {factory.source, *request.approved_secret_sources}
+
+    resolved_ref, manifest = await asyncio.to_thread(
+        preflight_manifest,
+        source,
+        allow_local_sources=allow_local_sources,
+        secrets=await _approved_secrets(
+            [source], approved, secrets, f"{location}.plugin"
+        ),
+        checkout=checkout if same_repository else None,
+        check_metadata=lambda metadata: _check_kind(
+            metadata, _MEMBER_KIND_ERRORS, f"{location}.plugin"
+        ),
+    )
+    runtime_plugins = manifest.runtime.plugins
+    required_plugins = await asyncio.to_thread(
+        validate_required_plugins,
+        runtime_plugins,
+        allow_local_sources=allow_local_sources,
+        secrets=await _approved_secrets(
+            runtime_plugins, approved, secrets, f"{location}.plugin"
+        ),
+    )
+    config = _member_config(member, manifest, inputs, location)
+    trigger = _member_trigger(member, manifest, config, inputs, location)
+    _check_profile_defaults(manifest, location)
+    return FactoryMemberPreview(
+        id=member.id,
+        plugin=FactoryMemberPluginPreview(
+            source=source.source,
+            repo_path=source.repo_path,
+            requested_ref=factory.ref if same_repository else source.ref,
+            resolved_ref=resolved_ref,
+            same_repository=same_repository,
+        ),
+        manifest=manifest,
+        config=config,
+        trigger=trigger,
+        runtime=_runtime_summary(source, manifest, required_plugins),
+    )
+
+
+async def _fill_response(
+    response: FactorySpecPreflightResponse,
+    request: FactorySpecPreflightRequest,
+    *,
+    allow_local_sources: bool,
+    max_members: int,
+    secrets: PluginSecretLookup,
+) -> None:
+    plugin = request.plugin
+    # Git runs in a thread: the scheduler and dispatcher share this event loop.
+    directory, checked = await asyncio.to_thread(
+        _fetch_factory,
+        plugin,
+        allow_local_sources=allow_local_sources,
+        secrets=await secrets(plugin_secret_names([plugin])),
+    )
+    with directory:
+        description, response.errors = await asyncio.to_thread(
+            load_factory_description_markdown, checked.path
+        )
+        manifest = _factory_manifest(checked.manifest)
+        response.factory = FactoryPluginPreview(
+            source=plugin.source,
+            repo_path=plugin.repo_path,
+            requested_ref=plugin.ref,
+            resolved_ref=checked.resolved_ref,
+            manifest=manifest,
+            description=description,
+        )
+        response.errors += _member_list_errors(manifest.automations, max_members)
+        response.inputs, input_errors = _validate_inputs(
+            manifest.inputs_schema, request.inputs
+        )
+        response.errors += input_errors
+        if response.errors:
+            return
+        for member in manifest.automations:
+            try:
+                preview = await _preflight_member(
+                    member,
+                    request=request,
+                    factory_ref=checked.resolved_ref,
+                    checkout=_repository_root(checked),
+                    inputs=response.inputs,
+                    allow_local_sources=allow_local_sources,
+                    secrets=secrets,
+                )
+            except PluginSpecError as exc:
+                response.errors += _public_errors(
+                    exc, "member_plugin", f"factory.automations.{member.id}.plugin"
+                )
+            else:
+                response.members.append(preview)
 
 
 async def preflight_factory_spec(
@@ -840,155 +941,31 @@ async def preflight_factory_spec(
     allow_local_sources: bool = True,
     max_members: int = 20,
     secrets: PluginSecretLookup = no_plugin_secrets,
+    timeout_seconds: float = FACTORY_PREFLIGHT_TIMEOUT_SECONDS,
 ) -> FactorySpecPreflightResponse:
     """Resolve and validate a factory plugin without persistent side effects."""
-    factory_errors: list[FactorySpecPreflightError] = []
+    response = FactorySpecPreflightResponse(valid=False)
     try:
-        factory_secret_values = await secrets(plugin_secret_names([request.plugin]))
-        (
-            factory_resolved_ref,
-            metadata,
-            description,
-            description_errors,
-        ) = _preflight_factory_plugin_metadata(
-            request.plugin,
-            allow_local_sources=allow_local_sources,
-            secrets=factory_secret_values,
-        )
-        factory_errors.extend(description_errors)
+        async with asyncio.timeout(timeout_seconds):
+            await _fill_response(
+                response,
+                request,
+                allow_local_sources=allow_local_sources,
+                max_members=max_members,
+                secrets=secrets,
+            )
     except PluginSpecError as exc:
-        return FactorySpecPreflightResponse(
-            valid=False,
-            errors=[
-                _prefixed_plugin_error(
-                    prefix="factory_plugin",
-                    location="plugin",
-                    exc=exc,
-                )
-            ],
+        response.errors += _public_errors(exc, "factory_plugin", "plugin")
+    except TimeoutError:
+        response.errors.append(
+            FactorySpecPreflightError(
+                code="factory_preflight_timeout",
+                location="plugin",
+                message=f"Factory preflight took longer than {timeout_seconds:g} s.",
+                hint="Check that every plugin repository responds, then try again.",
+            )
         )
-
-    factory_manifest, manifest_errors = _factory_manifest_from_metadata(
-        metadata, location=".plugin/plugin.json"
-    )
-    factory_errors.extend(manifest_errors)
-    if factory_manifest is None:
-        return FactorySpecPreflightResponse(valid=False, errors=factory_errors)
-
-    factory_preview = FactoryPluginPreview(
-        source=request.plugin.source,
-        repo_path=request.plugin.repo_path,
-        requested_ref=request.plugin.ref,
-        resolved_ref=factory_resolved_ref,
-        manifest=factory_manifest,
-        description=description,
-    )
-
-    errors = [
-        *factory_errors,
-        *_member_limit_errors(factory_manifest.automations, max_members),
-    ]
-    inputs, input_errors = _validate_inputs(
-        factory_manifest.inputs_schema, request.inputs
-    )
-    errors.extend(input_errors)
-    if errors:
-        return FactorySpecPreflightResponse(
-            valid=False,
-            factory=factory_preview,
-            inputs=inputs,
-            errors=errors,
-        )
-
-    previews: list[FactoryMemberPreview] = []
-    for index, member in enumerate(factory_manifest.automations):
-        member_location = f"factory.automations.{member.id or index}"
-        try:
-            member_source, requested_ref, same_repository = _member_source(
-                factory_plugin=request.plugin,
-                factory_resolved_ref=factory_resolved_ref,
-                member=member,
-            )
-            member_secret_values = await secrets(plugin_secret_names([member_source]))
-            try:
-                _metadata_ref, member_metadata = _preflight_plugin_metadata(
-                    member_source,
-                    allow_local_sources=allow_local_sources,
-                    secrets=member_secret_values,
-                )
-                metadata_errors = _validate_member_is_automation_metadata(
-                    member_metadata, location=f"{member_location}.plugin"
-                )
-                if metadata_errors:
-                    errors.extend(metadata_errors)
-                    continue
-            except PluginSpecError as exc:
-                # Catalog automations can be valid without .plugin/plugin.json; the
-                # full automation preflight below will accept or reject them.
-                if "plugin.json not found" not in str(exc):
-                    raise
-
-            member_resolved_ref, member_manifest = preflight_manifest(
-                member_source,
-                allow_local_sources=allow_local_sources,
-                secrets=member_secret_values,
-            )
-            required_plugin_secrets = await secrets(
-                plugin_secret_names(member_manifest.runtime.plugins)
-            )
-            required_plugins = validate_required_plugins(
-                member_manifest.runtime.plugins,
-                allow_local_sources=allow_local_sources,
-                secrets=required_plugin_secrets,
-            )
-            rendered_config = _render_input_templates(member.config_template, inputs)
-            if not isinstance(rendered_config, dict):
-                raise PluginSpecError(
-                    "Rendered member config_template must be an object"
-                )
-            config = validate_plugin_config(member_manifest, rendered_config)
-            trigger = _resolve_member_trigger(member, member_manifest, config, inputs)
-            previews.append(
-                FactoryMemberPreview(
-                    id=member.id,
-                    plugin=FactoryMemberPluginPreview(
-                        source=member_source.source,
-                        repo_path=member_source.repo_path,
-                        requested_ref=requested_ref,
-                        resolved_ref=member_resolved_ref,
-                        same_repository=same_repository,
-                    ),
-                    manifest=member_manifest,
-                    config=config,
-                    trigger=trigger,
-                    runtime=_runtime_summary(
-                        member_source, member_manifest, required_plugins
-                    ),
-                )
-            )
-        except PluginSpecError as exc:
-            errors.append(
-                _prefixed_plugin_error(
-                    prefix="member_plugin",
-                    location=f"{member_location}.plugin",
-                    exc=exc,
-                )
-            )
-        except ValidationError as exc:
-            errors.extend(
-                _validation_errors(
-                    exc,
-                    location=member_location,
-                    default_code="member_invalid",
-                    default_hint="Update the member reference or template.",
-                )
-            )
-
-    return FactorySpecPreflightResponse(
-        valid=not errors,
-        factory=factory_preview,
-        inputs=inputs,
-        members=previews if not errors else [],
-        errors=errors,
-        warnings=[],
-    )
+    response.valid = not response.errors
+    if not response.valid:
+        response.members = []
+    return response
