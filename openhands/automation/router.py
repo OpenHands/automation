@@ -635,7 +635,11 @@ async def install_factory_spec(
         user, "Only admins and owners can install spec-managed factories"
     )
     preflight = await preflight_factory_spec(
-        FactorySpecPreflightRequest(plugin=body.plugin, inputs=body.inputs),
+        FactorySpecPreflightRequest(
+            plugin=body.plugin,
+            inputs=body.inputs,
+            approved_secret_sources=body.approved_secret_sources,
+        ),
         allow_local_sources=_allow_local_plugin_sources(),
         max_members=get_config().service.factory_spec_max_members,
         secrets=_plugin_secrets_for(request, user.user_id, user.org_id),
