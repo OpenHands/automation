@@ -96,10 +96,9 @@ from openhands.automation.utils.app_server_repos import (
 from openhands.automation.utils.conversation_budget import (
     BUDGET_UNSUPPORTED,
     BUDGET_UNSUPPORTED_MODE,
-    BUDGET_UNVERIFIED,
     CAPPED_CONVERSATION_KEY,
     MAX_BUDGET_PER_RUN_ENV,
-    verify_conversation_budget,
+    verify_agent_server_budget_capability,
 )
 from openhands.automation.utils.finish_plugin import (
     finish_plugin_dir,
@@ -344,11 +343,10 @@ def _conversation_start(
         plugins=plugins,
         tags=_conversation_tags(automation, run),
         repositories=repositories,
-        # Only a prompt preset run may be capped; _budget_mode_conflict has
-        # failed every other capped run before its sandbox was created.
-        max_budget_per_run=(
-            run.max_budget_per_run if preset_type == "prompt" else None
-        ),
+        # If the service starts the conversation, the cap belongs in that
+        # start request. Otherwise the run env carries it for SDK code to pass
+        # to conversations it creates.
+        max_budget_per_run=run.max_budget_per_run,
     )
 
 
@@ -357,43 +355,19 @@ def _budget_mode_conflict(
 ) -> str | None:
     """Why a capped run cannot run capped here, or None (uncapped runs too).
 
-    The cap is applied only where the service starts a fresh conversation
-    through the app server and can read it back from the agent server: a
-    prompt preset in cloud mode. A continued conversation (a run with a
-    subject), a custom tarball, a plugin preset or plugin-spec run, and local
-    mode, where the runner creates the conversation itself, cannot. Checked
-    at dispatch as well as on write, since the trigger or the runtime can
-    change without the API (git sync).
+    A run that continues an existing subject conversation has no fresh
+    conversation start where the cap can be applied. Other run shapes are
+    allowed: prompt presets pass the cap to the conversation they create, while
+    custom SDK code receives it in ``AUTOMATION_MAX_BUDGET_PER_RUN`` and must
+    apply it to the conversations it starts.
     """
+    _ = (automation, backend)
     if run.max_budget_per_run is None:
         return None
-    if (
-        automation.plugin_spec is not None
-        or (automation.preset_metadata or {}).get("preset_type") != "prompt"
-    ):
-        return "max_budget_per_run applies only to prompt preset automations"
     if run.subject_key:
         return (
             "max_budget_per_run cannot apply to a continue_conversation run: its "
             "events reach an existing conversation"
-        )
-    if backend.is_local_mode:
-        return (
-            "max_budget_per_run needs the OpenHands API to start the run's "
-            "conversation; this deployment runs automations in local mode"
-        )
-    # The verified conversation is idle until the runner sends the prompt, so
-    # the runner must be the stock one that attaches to it. PATCH and git sync
-    # can change these independently of preset_metadata.
-    if (
-        parse_internal_upload_id(automation.tarball_path) is None
-        or automation.entrypoint != STOCK_PROMPT_ENTRYPOINT
-        or automation.setup_script_path != STOCK_PROMPT_SETUP_SCRIPT
-    ):
-        return (
-            "max_budget_per_run needs the stock prompt runner: an uploaded "
-            f"prompt preset tarball, entrypoint {STOCK_PROMPT_ENTRYPOINT!r} and "
-            f"setup script {STOCK_PROMPT_SETUP_SCRIPT!r}"
         )
     return None
 
@@ -544,7 +518,7 @@ def _conversation_start_status_detail(exc: Exception) -> dict[str, Any]:
             transient=exc.transient,
             source=(
                 "agent_server"
-                if exc.code in ("finish_plugin_upload", BUDGET_UNVERIFIED)
+                if exc.code in ("finish_plugin_upload", BUDGET_UNSUPPORTED)
                 else "openhands_api"
             ),
             operation="start_conversation",
@@ -1178,7 +1152,14 @@ async def _execute_run(
     # or its tarball is not a prompt preset the stock runner can replace.
     budget_conflict = _budget_mode_conflict(automation, run, backend)
     capped_tarball: bytes | None = None
-    if run.max_budget_per_run is not None and budget_conflict is None:
+    if (
+        run.max_budget_per_run is not None
+        and budget_conflict is None
+        and (automation.preset_metadata or {}).get("preset_type") == "prompt"
+        and parse_internal_upload_id(automation.tarball_path) is not None
+        and automation.entrypoint == STOCK_PROMPT_ENTRYPOINT
+        and automation.setup_script_path == STOCK_PROMPT_SETUP_SCRIPT
+    ):
         try:
             capped_tarball = await _capped_prompt_tarball(automation, session_factory)
         except Exception as exc:
@@ -1523,6 +1504,25 @@ async def _execute_run(
         if automation.plugin_spec:
             plugin_env.update(runtime_metadata_env(work_dir))
 
+    if run.max_budget_per_run is not None:
+        try:
+            await verify_agent_server_budget_capability(
+                client, ctx.agent_url, ctx.session_key
+            )
+        except Exception as exc:
+            logger.warning(
+                "Agent server budget capability check failed: %s",
+                exc,
+                exc_info=True,
+                extra=_log_ctx(sandbox_id=ctx.sandbox_id),
+            )
+            await backend.release_context(client, ctx)
+            await _fail(
+                str(exc),
+                status_detail=_conversation_start_status_detail(exc),
+            )
+            return
+
     # 4. Build env vars (must be after get_execution_context for cloud mode API key)
     callback_url = f"{settings.resolved_base_url.rstrip('/')}/v1/runs/{run_id}/complete"
     env_vars = backend.build_env_vars()
@@ -1567,6 +1567,8 @@ async def _execute_run(
             )
     if automation.model:
         env_vars["AUTOMATION_MODEL"] = automation.model
+    if run.max_budget_per_run is not None:
+        env_vars[MAX_BUDGET_PER_RUN_ENV] = repr(run.max_budget_per_run)
     if ctx.sandbox_id:
         env_vars["SANDBOX_ID"] = ctx.sandbox_id
         env_vars["SESSION_API_KEY"] = ctx.session_key
@@ -1853,22 +1855,15 @@ async def _execute_run(
                 _check_launched_profile(started, conversation_start.agent_profile_id)
             if shared_sandbox:
                 _check_shared_sandbox_run(started, tarball_source)
-            if conversation_start.max_budget_per_run is not None:
-                if started is None:
-                    raise ConversationStartError(
-                        "This deployment did not start the run's conversation, so "
-                        "max_budget_per_run cannot be applied",
-                        code=BUDGET_UNSUPPORTED,
-                    )
-                # Read back from the agent server that owns the conversation and
-                # enforces the cap, not from the app server's echo of the start
-                # request. No prompt has been sent yet: the runner sends it.
-                await verify_conversation_budget(
-                    client,
-                    ctx.agent_url,
-                    ctx.session_key,
-                    started.conversation_id,
-                    conversation_start.max_budget_per_run,
+            if (
+                conversation_start.max_budget_per_run is not None
+                and started is None
+                and not backend.is_local_mode
+            ):
+                raise ConversationStartError(
+                    "This deployment did not start the run's conversation, so "
+                    "max_budget_per_run cannot be applied",
+                    code=BUDGET_UNSUPPORTED,
                 )
         except ConversationStartUnavailable as exc:
             # An app server without this contract, and no profile requested:
@@ -1900,11 +1895,6 @@ async def _execute_run(
                 env_vars["AUTOMATION_WORKSPACE_DIR"] = started.workspace_dir
                 run.conversation_id = started.conversation_id
             if conversation_start.max_budget_per_run is not None:
-                env_vars[MAX_BUDGET_PER_RUN_ENV] = repr(
-                    conversation_start.max_budget_per_run
-                )
-                # Binds the completion callback's budget-stop lookup to the
-                # conversation verified here, not the one the callback names.
                 await record_run_metadata(
                     session_factory,
                     run.id,

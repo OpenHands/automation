@@ -599,16 +599,13 @@ def continue_conversation_keep_alive(
 
 
 MAX_BUDGET_PER_RUN_DESCRIPTION = (
-    "Hard ceiling in USD on the accumulated LLM cost of each run's conversation. "
-    "Prompt preset automations only, and not with an event trigger whose "
-    "destination is continue_conversation. The agent server checks it after "
+    "Hard ceiling in USD on the accumulated LLM cost that SDK code applies to "
+    "the run's conversation. Not with an event trigger whose destination is "
+    "continue_conversation. The agent server checks conversation caps after "
     "every agent step, so the final step can overshoot it; a run that reaches "
     "it fails with MaxBudgetReached. A run is dispatched only after the agent "
     "server confirms the cap, so a deployment that cannot apply it fails the "
     "run instead of running it uncapped. Null means no cap."
-)
-MAX_BUDGET_PER_RUN_PRESET_ERROR = (
-    "max_budget_per_run is supported only on prompt preset automations"
 )
 MAX_BUDGET_PER_RUN_CONTINUE_CONVERSATION_ERROR = (
     "max_budget_per_run cannot be combined with an event trigger whose "
@@ -654,14 +651,14 @@ def max_budget_per_run_conflict(
 ) -> str | None:
     """Why an automation cannot carry ``max_budget_per_run``, or None.
 
-    Only a prompt preset's run starts a fresh conversation through the app
-    server, where the cap is set and then read back before the prompt is sent.
-    A continued conversation receives later events as turns, without a start.
+    A continued conversation receives later events as turns, without a fresh
+    conversation start where the cap can be applied. Custom SDK code receives
+    the cap in ``AUTOMATION_MAX_BUDGET_PER_RUN`` and must pass it to the
+    conversations it starts.
     """
+    _ = (preset_type, plugin_spec)
     if max_budget_per_run is None:
         return None
-    if preset_type != "prompt" or plugin_spec is not None:
-        return MAX_BUDGET_PER_RUN_PRESET_ERROR
     if isinstance(trigger, EventTrigger):
         destination: Any = trigger.destination
     elif isinstance(trigger, dict):
@@ -687,6 +684,7 @@ class CreateAutomationRequest(BaseModel):
         default=None,
         description="Agent profile selected for this automation.",
     )
+    max_budget_per_run: float | None = max_budget_per_run_field()
 
     name: str = Field(..., min_length=1, max_length=500)
     description: str | None = Field(default=None, max_length=2000)
@@ -841,6 +839,10 @@ class CreateAutomationRequest(BaseModel):
         self.keep_alive = continue_conversation_keep_alive(
             self.trigger, self.keep_alive
         )
+        if conflict := max_budget_per_run_conflict(
+            self.max_budget_per_run, trigger=self.trigger
+        ):
+            raise ValueError(conflict)
         return self
 
 

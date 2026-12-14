@@ -47,6 +47,7 @@ from openhands.automation.schemas import (
     PublicAutomationState,
     TemplateProvenance,
     Trigger,
+    max_budget_per_run_field,
     normalize_automation_state_enabled,
     reject_private_service_account,
     reject_public_draft_state,
@@ -448,6 +449,7 @@ class CreatePluginSpecAutomationRequest(BaseModel):
             "its default_name."
         ),
     )
+    max_budget_per_run: float | None = max_budget_per_run_field()
     observability_associations: dict[str, str] | None = None
     timeout: int | None = None
     keep_alive: bool | None = None

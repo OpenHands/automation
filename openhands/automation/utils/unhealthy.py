@@ -94,13 +94,12 @@ def is_permanent_failure_detail(detail: Mapping[str, Any] | None) -> bool:
 
 
 def is_budget_stop(run: AutomationRun) -> bool:
-    """Whether a run ended at its own ``max_budget_per_run``, as the service read it.
+    """Whether a run ended at its own ``max_budget_per_run``.
 
     The cap stopping a run is the outcome the automation asked for, not a
     fault: the SDK classifies it as ``quota`` / ``settings``, which would
-    otherwise count as permanent. Only a stop the completion callback read back
-    from the conversation the dispatcher verified the cap on carries the
-    marker; a run's own report of the code does not.
+    otherwise count as permanent. The completion callback must carry a
+    structured ``MaxBudgetReached`` event for this marker to be set.
     """
     detail = run.status_detail or {}
     return (

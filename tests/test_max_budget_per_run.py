@@ -1,13 +1,13 @@
-"""``max_budget_per_run``: a per-run USD cap on a prompt preset's conversation.
+"""``max_budget_per_run``: a per-run USD cap for automation conversations.
 
-The cap is stored on the automation and snapshot on each run, sent to the app
-server's conversation start, and read back from the agent server that owns the
-conversation before the prompt is sent. These tests cover the definition (API,
-drafts, git sync), the snapshot, the readback, and how a budget stop is
-recorded. The dispatch sequence is in ``test_conversation_start.py``.
+The cap is stored on the automation and snapshotted on each run. Service-started
+conversations receive it in the start request; custom SDK code receives it in
+``AUTOMATION_MAX_BUDGET_PER_RUN`` and must pass it to conversations it starts.
+These tests cover the definition (API, drafts, git sync), the snapshot, the
+agent-server capability/readback helpers, and structured budget-stop callbacks.
+The dispatch sequence is in ``test_conversation_start.py``.
 """
 
-import asyncio
 import io
 import math
 import tarfile
@@ -43,17 +43,19 @@ from openhands.automation.preset_router import (
 )
 from openhands.automation.schemas import (
     MAX_BUDGET_PER_RUN_CONTINUE_CONVERSATION_ERROR,
-    MAX_BUDGET_PER_RUN_PRESET_ERROR,
     UpdateAutomationRequest,
     max_budget_per_run_conflict,
     validate_max_budget_per_run,
 )
 from openhands.automation.utils import conversation_outcome as outcome_module
 from openhands.automation.utils.conversation_budget import (
+    BUDGET_UNSUPPORTED,
     BUDGET_UNVERIFIED,
+    CONVERSATION_BUDGET_CAPABILITY,
     CONVERSATION_ERROR_EVENT_KIND,
     budget_matches,
     fetch_latest_conversation_error,
+    verify_agent_server_budget_capability,
     verify_conversation_budget,
 )
 from openhands.automation.utils.run import create_pending_run
@@ -150,13 +152,13 @@ class TestValidation:
         ("preset_type", "plugin_spec", "trigger", "expected"),
         [
             ("prompt", None, CRON, None),
-            ("plugin", None, CRON, MAX_BUDGET_PER_RUN_PRESET_ERROR),
-            ("plugin_spec", {"plugin": {}}, CRON, MAX_BUDGET_PER_RUN_PRESET_ERROR),
-            (None, None, CRON, MAX_BUDGET_PER_RUN_PRESET_ERROR),
+            ("plugin", None, CRON, None),
+            ("plugin_spec", {"plugin": {}}, CRON, None),
+            (None, None, CRON, None),
             ("prompt", None, CONTINUED, MAX_BUDGET_PER_RUN_CONTINUE_CONVERSATION_ERROR),
         ],
     )
-    def test_only_a_fresh_prompt_preset_conversation_can_be_capped(
+    def test_only_continued_conversations_reject_budget_caps(
         self, preset_type, plugin_spec, trigger, expected
     ):
         assert (
@@ -232,7 +234,7 @@ class TestApi:
         )
         assert response.status_code == 422
 
-    async def test_other_creation_endpoints_do_not_take_a_cap(self, async_client):
+    async def test_raw_custom_automation_stores_and_reports_its_cap(self, async_client):
         response = await async_client.post(
             "/api/automation/v1",
             json={
@@ -243,7 +245,8 @@ class TestApi:
                 "max_budget_per_run": 1,
             },
         )
-        assert response.status_code == 422
+        assert response.status_code == 201, response.text
+        assert response.json()["max_budget_per_run"] == 1
 
     async def test_patch_sets_preserves_and_clears_the_cap(
         self, async_client, async_session
@@ -267,7 +270,7 @@ class TestApi:
         await async_session.refresh(automation)
         assert automation.max_budget_per_run is None
 
-    async def test_patch_refuses_a_cap_on_a_custom_tarball(
+    async def test_patch_sets_a_cap_on_a_custom_tarball(
         self, async_client, async_session
     ):
         automation = _prompt_automation(preset_metadata=None, prompt=None)
@@ -278,13 +281,13 @@ class TestApi:
             f"/api/automation/v1/{automation.id}", json={"max_budget_per_run": 1}
         )
 
-        assert response.status_code == 422
-        assert "prompt preset" in response.text
-        # Clearing is always accepted.
+        assert response.status_code == 200, response.text
+        assert response.json()["max_budget_per_run"] == 1
         cleared = await async_client.patch(
             f"/api/automation/v1/{automation.id}", json={"max_budget_per_run": None}
         )
         assert cleared.status_code == 200, cleared.text
+        assert cleared.json()["max_budget_per_run"] is None
 
     async def test_patch_refuses_a_cap_on_a_continued_conversation(
         self, async_client, async_session
@@ -347,6 +350,18 @@ class TestRunSnapshot:
 
 
 def _agent_server(info: dict[str, Any] | None, status: int = 200):
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if info is None:
+            return httpx.Response(status, json={"detail": "Not Found"})
+        return httpx.Response(status, json=info)
+
+    return requests, httpx.AsyncClient(transport=httpx.MockTransport(handle))
+
+
+def _agent_server_info(info: dict[str, Any] | None, status: int = 200):
     requests: list[httpx.Request] = []
 
     def handle(request: httpx.Request) -> httpx.Response:
@@ -472,19 +487,49 @@ async def _capped_running_run(
     return run
 
 
-def _patch_callback_lookups(monkeypatch, lookup: AsyncMock | None = None) -> AsyncMock:
-    monkeypatch.setattr(
-        "openhands.automation.router.fetch_latest_finish_tool_response_for_run",
-        AsyncMock(return_value=None),
-    )
-    if lookup is None:
-        lookup = AsyncMock(
-            return_value=ConversationErrorEvent.model_validate(_budget_error_event())
+@pytest.mark.asyncio
+class TestBudgetCapabilityGate:
+    async def test_agent_server_capability_allows_capped_dispatch(self):
+        requests, client = _agent_server_info(
+            {"capabilities": [CONVERSATION_BUDGET_CAPABILITY]}
         )
-    monkeypatch.setattr(
-        "openhands.automation.router.fetch_budget_stop_error_for_run", lookup
+        async with client:
+            await verify_agent_server_budget_capability(
+                client, "http://agent.test/", "sk-session"
+            )
+
+        (request,) = requests
+        assert request.method == "GET"
+        assert str(request.url) == "http://agent.test/server_info"
+        assert request.headers["X-Session-API-Key"] == "sk-session"
+
+    @pytest.mark.parametrize(
+        "info",
+        [
+            {},
+            {"capabilities": []},
+            {"capabilities": ["other"]},
+        ],
     )
-    return lookup
+    async def test_missing_capability_fails_closed(self, info):
+        _, client = _agent_server_info(info)
+        async with client:
+            with pytest.raises(ConversationStartError) as raised:
+                await verify_agent_server_budget_capability(
+                    client, "http://agent.test", "sk"
+                )
+        assert raised.value.code == BUDGET_UNSUPPORTED
+        assert raised.value.transient is False
+
+    async def test_unavailable_capability_route_is_transient(self):
+        _, client = _agent_server_info({"detail": "down"}, status=503)
+        async with client:
+            with pytest.raises(ConversationStartError) as raised:
+                await verify_agent_server_budget_capability(
+                    client, "http://agent.test", "sk"
+                )
+        assert raised.value.code == BUDGET_UNSUPPORTED
+        assert raised.value.transient is True
 
 
 @pytest.mark.asyncio
@@ -550,14 +595,68 @@ class TestBudgetStop:
         )
 
     async def test_the_callback_records_a_typed_budget_stop(
-        self, async_client, async_session, monkeypatch
+        self, async_client, async_session
     ):
-        """The SDK workspace sends the error as text; the run keeps the code."""
+        """A structured SDK callback error is the authoritative budget stop."""
         automation = _prompt_automation(max_budget_per_run=1.0)
         async_session.add(automation)
         await async_session.commit()
         run = await _capped_running_run(async_session, automation)
-        lookup = _patch_callback_lookups(monkeypatch)
+        claimed = _budget_error_event()
+
+        response = await async_client.post(
+            f"/api/automation/v1/runs/{run.id}/complete",
+            json={
+                "status": "FAILED",
+                "conversation_id": CONVERSATION_ID,
+                "error": claimed,
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        await async_session.refresh(run)
+        assert run.status == AutomationRunStatus.FAILED
+        detail = cast(dict, run.status_detail)
+        assert detail["code"] == "MaxBudgetReached"
+        assert detail["kind"] == "quota"
+        assert detail["transient"] is False
+        assert detail["budget_stop"] is True
+        assert detail["budget_stop_event_id"] == claimed["id"]
+        assert "maximum budget" in (run.error_detail or "")
+
+    @pytest.mark.parametrize(
+        "callback_conversation_id",
+        ["9f1b2c3d-0000-4000-8000-00000000dddd", None],
+        ids=["another-conversation", "none"],
+    )
+    async def test_the_structured_budget_stop_is_not_bound_to_readback_conversation(
+        self, async_client, async_session, callback_conversation_id
+    ):
+        automation = _prompt_automation(max_budget_per_run=1.0)
+        async_session.add(automation)
+        await async_session.commit()
+        run = await _capped_running_run(async_session, automation)
+
+        body: dict[str, Any] = {"status": "FAILED", "error": _budget_error_event()}
+        if callback_conversation_id is not None:
+            body["conversation_id"] = callback_conversation_id
+        response = await async_client.post(
+            f"/api/automation/v1/runs/{run.id}/complete", json=body
+        )
+
+        assert response.status_code == 200, response.text
+        await async_session.refresh(run)
+        detail = cast(dict, run.status_detail)
+        assert detail["budget_stop"] is True
+        assert detail["code"] == "MaxBudgetReached"
+
+    async def test_a_string_budget_error_is_recorded_without_budget_marker(
+        self, async_client, async_session
+    ):
+        automation = _prompt_automation(max_budget_per_run=1.0)
+        async_session.add(automation)
+        await async_session.commit()
+        run = await _capped_running_run(async_session, automation)
 
         response = await async_client.post(
             f"/api/automation/v1/runs/{run.id}/complete",
@@ -570,170 +669,17 @@ class TestBudgetStop:
 
         assert response.status_code == 200, response.text
         await async_session.refresh(run)
-        assert run.status == AutomationRunStatus.FAILED
-        detail = cast(dict, run.status_detail)
-        assert detail["code"] == "MaxBudgetReached"
-        assert detail["kind"] == "quota"
-        assert detail["transient"] is False
-        assert detail["budget_stop"] is True
-        assert detail["budget_stop_event_id"] == lookup.return_value.id
-        assert "maximum budget" in (run.error_detail or "")
-        lookup.assert_awaited_once()
-        assert lookup.await_args is not None
-        assert lookup.await_args.args[1] == CONVERSATION_ID
-
-    @pytest.mark.parametrize(
-        "callback_conversation_id",
-        ["9f1b2c3d-0000-4000-8000-00000000dddd", None],
-        ids=["another-conversation", "none"],
-    )
-    async def test_the_lookup_is_bound_to_the_verified_conversation(
-        self, async_client, async_session, monkeypatch, callback_conversation_id
-    ):
-        """``conversation_id`` is the caller's word; only the conversation the
-        dispatcher verified the cap on is read, so nothing else is marked."""
-        automation = _prompt_automation(max_budget_per_run=1.0)
-        async_session.add(automation)
-        await async_session.commit()
-        run = await _capped_running_run(async_session, automation)
-        lookup = _patch_callback_lookups(monkeypatch)
-
-        body: dict[str, Any] = {"status": "FAILED", "error": "MaxBudgetReached"}
-        if callback_conversation_id is not None:
-            body["conversation_id"] = callback_conversation_id
-        response = await async_client.post(
-            f"/api/automation/v1/runs/{run.id}/complete", json=body
-        )
-
-        assert response.status_code == 200, response.text
-        lookup.assert_not_awaited()
-        await async_session.refresh(run)
         detail = cast(dict, run.status_detail)
         assert "budget_stop" not in detail
-        assert run.error_detail == "MaxBudgetReached"
+        assert run.error_detail == "Conversation run failed: MaxBudgetReached: ..."
 
-    async def test_a_run_with_no_verified_conversation_is_not_looked_up(
-        self, async_client, async_session, monkeypatch
+    async def test_a_typed_error_that_is_not_a_budget_stop_is_unmarked(
+        self, async_client, async_session
     ):
-        automation = _prompt_automation(max_budget_per_run=1.0)
-        async_session.add(automation)
-        await async_session.commit()
-        run = await _capped_running_run(
-            async_session, automation, capped_conversation_id=None
-        )
-        lookup = _patch_callback_lookups(monkeypatch)
-
-        response = await async_client.post(
-            f"/api/automation/v1/runs/{run.id}/complete",
-            json={"status": "FAILED", "conversation_id": CONVERSATION_ID},
-        )
-
-        assert response.status_code == 200, response.text
-        lookup.assert_not_awaited()
-
-    async def test_a_slow_lookup_falls_back_to_the_callbacks_error(
-        self, async_client, async_session, monkeypatch
-    ):
-        """The workspace's callback gives up after 10 s, so the lookup is
-        bounded and a timeout records the text error, unmarked."""
         automation = _prompt_automation(max_budget_per_run=1.0)
         async_session.add(automation)
         await async_session.commit()
         run = await _capped_running_run(async_session, automation)
-
-        async def slow(*args: Any) -> None:
-            await asyncio.sleep(5)
-
-        lookup = _patch_callback_lookups(monkeypatch, AsyncMock(side_effect=slow))
-        monkeypatch.setattr(
-            "openhands.automation.router.BUDGET_STOP_LOOKUP_TIMEOUT_SECONDS", 0.01
-        )
-
-        response = await async_client.post(
-            f"/api/automation/v1/runs/{run.id}/complete",
-            json={
-                "status": "FAILED",
-                "conversation_id": CONVERSATION_ID,
-                "error": "Conversation run failed",
-            },
-        )
-
-        assert response.status_code == 200, response.text
-        lookup.assert_awaited_once()
-        await async_session.refresh(run)
-        assert run.status == AutomationRunStatus.FAILED
-        assert run.error_detail == "Conversation run failed"
-        assert "budget_stop" not in cast(dict, run.status_detail)
-
-    async def test_a_typed_budget_stop_is_still_read_back_and_records_its_event(
-        self, async_client, async_session, monkeypatch
-    ):
-        """A typed callback error is the caller's word. The marker comes from
-        the readback, and names the agent server's event, not the callback's."""
-        automation = _prompt_automation(max_budget_per_run=1.0)
-        async_session.add(automation)
-        await async_session.commit()
-        run = await _capped_running_run(async_session, automation)
-        stored = ConversationErrorEvent.model_validate(_budget_error_event())
-        lookup = _patch_callback_lookups(monkeypatch, AsyncMock(return_value=stored))
-        claimed = _budget_error_event()
-        assert claimed["id"] != stored.id
-
-        response = await async_client.post(
-            f"/api/automation/v1/runs/{run.id}/complete",
-            json={
-                "status": "FAILED",
-                "conversation_id": CONVERSATION_ID,
-                "error": claimed,
-            },
-        )
-
-        assert response.status_code == 200, response.text
-        lookup.assert_awaited_once()
-        await async_session.refresh(run)
-        detail = cast(dict, run.status_detail)
-        assert detail["budget_stop"] is True
-        assert detail["budget_stop_event_id"] == stored.id
-        assert detail["code"] == "MaxBudgetReached"
-
-    async def test_a_typed_budget_stop_alone_does_not_mark_the_run(
-        self, async_client, async_session, monkeypatch
-    ):
-        """Without the agent server's confirmation the typed error is recorded
-        as a quota failure that counts toward auto-disable, unmarked."""
-        automation = _prompt_automation(max_budget_per_run=1.0)
-        async_session.add(automation)
-        await async_session.commit()
-        run = await _capped_running_run(async_session, automation)
-        lookup = _patch_callback_lookups(monkeypatch, AsyncMock(return_value=None))
-
-        response = await async_client.post(
-            f"/api/automation/v1/runs/{run.id}/complete",
-            json={
-                "status": "FAILED",
-                "conversation_id": CONVERSATION_ID,
-                "error": _budget_error_event(),
-            },
-        )
-
-        assert response.status_code == 200, response.text
-        lookup.assert_awaited_once()
-        await async_session.refresh(run)
-        detail = cast(dict, run.status_detail)
-        assert detail["code"] == "MaxBudgetReached"
-        assert "budget_stop" not in detail
-        assert "budget_stop_event_id" not in detail
-
-    async def test_a_typed_error_that_is_not_a_budget_stop_skips_the_lookup(
-        self, async_client, async_session, monkeypatch
-    ):
-        """A typed error with another code cannot be a budget stop, so the
-        callback records it without spending its time on the readback."""
-        automation = _prompt_automation(max_budget_per_run=1.0)
-        async_session.add(automation)
-        await async_session.commit()
-        run = await _capped_running_run(async_session, automation)
-        lookup = _patch_callback_lookups(monkeypatch)
         other = {**_budget_error_event(), "code": "LLMAuthenticationError"}
 
         response = await async_client.post(
@@ -746,7 +692,6 @@ class TestBudgetStop:
         )
 
         assert response.status_code == 200, response.text
-        lookup.assert_not_awaited()
         await async_session.refresh(run)
         detail = cast(dict, run.status_detail)
         assert detail["code"] == "LLMAuthenticationError"
@@ -767,11 +712,6 @@ class TestBudgetStop:
             "openhands.automation.router.fetch_latest_finish_tool_response_for_run",
             AsyncMock(return_value=None),
         )
-        lookup = AsyncMock()
-        monkeypatch.setattr(
-            "openhands.automation.router.fetch_budget_stop_error_for_run", lookup
-        )
-
         response = await async_client.post(
             f"/api/automation/v1/runs/{run.id}/complete",
             json={
@@ -782,7 +722,6 @@ class TestBudgetStop:
         )
 
         assert response.status_code == 200, response.text
-        lookup.assert_not_awaited()
         await async_session.refresh(run)
         assert run.error_detail == "boom"
         assert cast(dict, run.status_detail)["kind"] == "execution_error"

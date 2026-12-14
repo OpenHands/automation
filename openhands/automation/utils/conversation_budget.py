@@ -1,12 +1,11 @@
 """Per-run conversation cost caps (``max_budget_per_run``).
 
-The app server is asked to start a capped run's conversation with the cap, but
-an app server that predates the field may ignore it without an error, and its
-own conversation read does not report it. So the cap is read back from the
-agent server that owns the conversation, the run's sandbox, with the session
-key the dispatcher already holds, before the prompt is sent. That agent server
-enforces the cap (``ConversationState.max_budget_per_run``) after each agent
-step and stops the run with a ``MaxBudgetReached`` conversation error.
+Before a capped run starts, the dispatcher requires the run's agent server to
+advertise the conversation-budget contract. Service-started conversations carry
+the cap in their start request. Custom SDK code receives the same value in
+``AUTOMATION_MAX_BUDGET_PER_RUN`` and must pass it to the conversations it
+starts. The SDK reports a budget stop with a structured ``MaxBudgetReached``
+``ConversationErrorEvent`` in the completion callback.
 """
 
 from __future__ import annotations
@@ -27,24 +26,70 @@ BUDGET_UNVERIFIED = "budget_unverified"
 
 # The SDK's ConversationErrorEvent code when a run reaches its cap.
 MAX_BUDGET_REACHED_CODE = "MaxBudgetReached"
+CONVERSATION_BUDGET_CAPABILITY = "conversation_budget_v1"
 CONVERSATION_ERROR_EVENT_KIND = "ConversationErrorEvent"
 
-# Env var telling the stock prompt runner that its conversation was started
-# with a verified cap, so it must attach to it and never create its own.
+# Env var telling SDK runners which USD cap to pass to new conversations.
 MAX_BUDGET_PER_RUN_ENV = "AUTOMATION_MAX_BUDGET_PER_RUN"
 
 BUDGET_READBACK_TIMEOUT_SECONDS = 30.0
-# The completion callback's budget-stop lookup must finish well inside the SDK
-# workspace's 10 s callback timeout.
+# Legacy readback timeout kept for helper compatibility.
 BUDGET_STOP_LOOKUP_TIMEOUT_SECONDS = 5.0
-# run_metadata key: the conversation the dispatcher started and verified the
-# cap on. The callback reads a budget stop only for that conversation.
+# run_metadata key: the conversation the dispatcher started with the cap.
 CAPPED_CONVERSATION_KEY = "capped_conversation_id"
-# status_detail marker for a budget stop the service read back from that
-# conversation's agent server. Auto-disable treats it as an expected outcome.
+# status_detail marker for a structured budget-stop callback. Auto-disable
+# treats it as an expected outcome.
 BUDGET_STOP_MARKER = "budget_stop"
-# status_detail key: the id of the agent-server event the marker was read from.
+# status_detail key: the id of the structured callback error event.
 BUDGET_STOP_EVENT_ID_KEY = "budget_stop_event_id"
+
+
+async def verify_agent_server_budget_capability(
+    client: httpx.AsyncClient,
+    agent_url: str,
+    session_key: str,
+) -> None:
+    """Fail unless this agent server advertises conversation budget support."""
+    try:
+        response = await client.get(
+            f"{agent_url.rstrip('/')}/server_info",
+            headers={"X-Session-API-Key": session_key},
+            timeout=BUDGET_READBACK_TIMEOUT_SECONDS,
+        )
+    except httpx.HTTPError as exc:
+        raise ConversationStartError(
+            f"Could not read the agent server budget capability: {type(exc).__name__}",
+            transient=True,
+            code=BUDGET_UNSUPPORTED,
+        ) from exc
+    if response.status_code >= 500:
+        raise ConversationStartError(
+            "Could not read the agent server budget capability "
+            f"(HTTP {response.status_code})",
+            status_code=response.status_code,
+            transient=True,
+            code=BUDGET_UNSUPPORTED,
+        )
+    if response.status_code >= 400:
+        raise ConversationStartError(
+            "The agent server does not expose its capability contract "
+            f"(HTTP {response.status_code})",
+            status_code=response.status_code,
+            code=BUDGET_UNSUPPORTED,
+        )
+    try:
+        info = response.json()
+    except ValueError:
+        info = None
+    capabilities = info.get("capabilities") if isinstance(info, dict) else None
+    if not isinstance(capabilities, list) or CONVERSATION_BUDGET_CAPABILITY not in {
+        str(capability) for capability in capabilities
+    }:
+        raise ConversationStartError(
+            "The agent server does not advertise conversation budget support; "
+            "upgrade it before running automations with max_budget_per_run",
+            code=BUDGET_UNSUPPORTED,
+        )
 
 
 def budget_matches(reported: Any, expected: float) -> bool:
