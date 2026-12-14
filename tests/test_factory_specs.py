@@ -412,6 +412,7 @@ async def test_factory_spec_preflight_endpoint_is_read_only(tmp_path, monkeypatc
                     "id": "member",
                     "plugin": {"repo_path": "member"},
                     "config_template": {"repository": "OpenHands/automation"},
+                    "trigger": {"type": "cron", "schedule": "0 9 * * *"},
                 }
             ],
         },
