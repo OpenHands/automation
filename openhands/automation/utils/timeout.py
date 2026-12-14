@@ -1,7 +1,10 @@
 """Automation timeout policy helpers."""
 
 from openhands.automation.config import get_config
-from openhands.automation.runtime_policy import runtime_setting
+from openhands.automation.runtime_policy import (
+    MAX_REMOTE_RUN_DURATION_SECONDS,
+    runtime_setting,
+)
 
 
 def get_default_automation_timeout_seconds() -> int:
@@ -17,7 +20,19 @@ def get_default_automation_timeout_seconds() -> int:
 
 def get_max_automation_timeout_seconds() -> int:
     """Return the configured maximum user-provided run timeout in seconds."""
-    return runtime_setting("max_run_duration", get_config().sandbox.max_run_duration)
+    config = get_config()
+    deployment_max = config.sandbox.max_run_duration
+    if not config.service.uses_runtime_timeout_policy:
+        return deployment_max
+
+    # The remote policy may tighten the deployment limit. The factory token
+    # also has a configurable lifetime and can expire sooner than the KV token.
+    return min(
+        runtime_setting("max_run_duration", deployment_max),
+        deployment_max,
+        MAX_REMOTE_RUN_DURATION_SECONDS,
+        config.service.factory_token_ttl_seconds,
+    )
 
 
 def build_automation_timeout_description(*, include_default: bool) -> str:
@@ -27,9 +42,14 @@ def build_automation_timeout_description(*, include_default: bool) -> str:
     reading current config even though Pydantic field descriptions are static.
     """
     if get_config().service.uses_runtime_timeout_policy:
+        default_copy = (
+            "Omit this field to use the installation default. "
+            if include_default
+            else ""
+        )
         return (
             "Maximum execution time in seconds. "
-            "See GET /v1/capabilities for the current maximum."
+            f"{default_copy}See GET /v1/capabilities for the current maximum."
         )
     max_timeout = get_max_automation_timeout_seconds()
     if include_default:

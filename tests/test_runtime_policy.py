@@ -1,5 +1,6 @@
 """Read policy from the Enterprise service and use it at runtime."""
 
+import asyncio
 from types import SimpleNamespace
 
 import httpx
@@ -10,6 +11,7 @@ from openhands.automation.config import ServiceSettings, get_config
 from openhands.automation.utils import timeout
 from openhands.automation.utils.timeout import (
     default_automation_timeout,
+    get_max_automation_timeout_seconds,
     resolve_automation_timeout_seconds,
     validate_automation_timeout,
 )
@@ -49,6 +51,55 @@ async def test_service_policy_controls_new_timeouts(monkeypatch):
     assert resolve_automation_timeout_seconds(150) == 90
     with pytest.raises(ValueError, match="90 seconds"):
         validate_automation_timeout(150)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deployment_max", "factory_ttl", "expected"),
+    [(90_000, 90_000, 86_400), (3_600, 86_400, 3_600), (7_200, 3_600, 3_600)],
+)
+async def test_service_policy_stays_within_runtime_limits(
+    monkeypatch, deployment_max, factory_ttl, expected
+):
+    settings = ServiceSettings(
+        openhands_api_base_url="https://enterprise.example",
+        service_key="synthetic-key",
+        runtime_timeout_policy_enabled=True,
+        factory_token_ttl_seconds=factory_ttl,
+    )
+    sandbox = get_config().sandbox.model_copy(
+        update={"max_run_duration": deployment_max}
+    )
+    config = SimpleNamespace(service=settings, sandbox=sandbox)
+    monkeypatch.setattr(
+        runtime_policy, "_policy", runtime_policy.AutomationRuntimePolicy()
+    )
+    monkeypatch.setattr(runtime_policy, "get_config", lambda: config)
+    monkeypatch.setattr(timeout, "get_config", lambda: config)
+    responses = iter(
+        [
+            httpx.Response(
+                200, json={"max_run_duration": 86_400, "default_run_duration": 86_400}
+            ),
+            httpx.Response(200, json={"max_run_duration": 86_401}),
+            httpx.Response(200, json={"default_run_duration": 86_401}),
+        ]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: next(responses))
+    ) as client:
+        await runtime_policy.refresh_policy(client, settings)
+        accepted = runtime_policy._policy
+        assert accepted.max_run_duration == 86_400
+        assert get_max_automation_timeout_seconds() == expected
+        assert default_automation_timeout(None) == expected
+        assert resolve_automation_timeout_seconds(86_400) == expected
+        assert validate_automation_timeout(expected) == expected
+        with pytest.raises(ValueError, match=f"{expected} seconds"):
+            validate_automation_timeout(expected + 1)
+        for _ in range(2):
+            await runtime_policy.refresh_policy(client, settings)
+            assert runtime_policy._policy is accepted
 
 
 @pytest.mark.asyncio
@@ -107,8 +158,6 @@ async def test_unconfigured_or_local_service_does_not_fetch_policy(monkeypatch, 
 async def test_loop_recovers_after_unexpected_failure_and_keeps_snapshot_on_404(
     monkeypatch, caplog
 ):
-    import asyncio
-
     settings = ServiceSettings(
         openhands_api_base_url="https://enterprise.example",
         service_key="synthetic-key",

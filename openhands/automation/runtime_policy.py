@@ -16,12 +16,16 @@ REFRESH_INTERVAL = 30.0
 REQUEST_TIMEOUT = 2.0
 RUN_TIMEOUT_METADATA_KEY = "effective_timeout_seconds"
 
-Positive = Annotated[int, Field(strict=True, gt=0)]
+# The remote contract may not outlast the fixed 24-hour KV token.
+MAX_REMOTE_RUN_DURATION_SECONDS = 86_400
+RunDuration = Annotated[
+    int, Field(strict=True, ge=1, le=MAX_REMOTE_RUN_DURATION_SECONDS)
+]
 
 
 class AutomationRuntimePolicy(BaseModel):
-    max_run_duration: Positive | None = None
-    default_run_duration: Positive | None = None
+    max_run_duration: RunDuration | None = None
+    default_run_duration: RunDuration | None = None
 
 
 _policy = AutomationRuntimePolicy()
