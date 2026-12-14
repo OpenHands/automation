@@ -27,6 +27,7 @@ from openhands.automation.exceptions import (
     LicenseLimitReachedError,
     SandboxProvisioningError,
 )
+from openhands.automation.utils.agent_server import VerificationOutcome
 
 
 class TestExecutionContext:
@@ -507,6 +508,64 @@ class TestCloudSandboxBackend:
                 run_id="run-123",
             )
 
+    @pytest.mark.asyncio
+    async def test_verify_run_of_a_shared_run_without_a_command_reads_no_history(
+        self, mock_run
+    ):
+        """The sandbox's latest command may belong to another conversation."""
+        mock_run.sandbox_shared = True
+        backend = CloudSandboxBackend(api_url="https://app.all-hands.dev", run=mock_run)
+
+        with patch(
+            "openhands.automation.backends.cloud.verify_run_status",
+            new_callable=AsyncMock,
+        ) as mock_verify:
+            result = await backend.verify_run("run-123")
+
+        assert result.outcome == VerificationOutcome.VERIFICATION_ERROR
+        mock_verify.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cleanup_after_verification_stops_only_the_run_in_a_shared_sandbox(
+        self, mock_run
+    ):
+        mock_run.sandbox_shared = True
+        mock_run.bash_command_id = "cmd-1"
+        mock_run.conversation_id = "conversation-1"
+        backend = CloudSandboxBackend(api_url="https://app.all-hands.dev", run=mock_run)
+
+        with (
+            patch(
+                "openhands.automation.backends.cloud.get_api_key_for_automation_run",
+                new_callable=AsyncMock,
+                return_value="sk-user",
+            ),
+            patch(
+                "openhands.automation.backends.cloud.get_sandbox_agent_url",
+                new_callable=AsyncMock,
+                return_value=("https://agent.test", "session-key"),
+            ),
+            patch(
+                "openhands.automation.backends.cloud.stop_bash_command",
+                new_callable=AsyncMock,
+            ) as mock_stop,
+            patch(
+                "openhands.automation.backends.cloud.pause_conversation",
+                new_callable=AsyncMock,
+            ) as mock_pause,
+            patch(
+                "openhands.automation.backends.cloud.cleanup_sandbox",
+                new_callable=AsyncMock,
+            ) as mock_cleanup,
+        ):
+            await backend.cleanup_after_verification("run-123")
+
+        mock_cleanup.assert_not_called()
+        mock_stop.assert_awaited_once_with("https://agent.test", "session-key", "cmd-1")
+        mock_pause.assert_awaited_once_with(
+            "https://agent.test", "session-key", "conversation-1"
+        )
+
 
 class TestGetBackend:
     """Tests for get_backend factory function."""
@@ -712,11 +771,16 @@ class TestCloudSandboxProvisioningFailure:
         return backend
 
     @staticmethod
-    def _client(polled: list | Exception, calls: list[str], delete_status: int = 200):
+    def _client(
+        polled: list | Exception,
+        calls: list[str],
+        delete_status: int = 200,
+        started: dict | None = None,
+    ):
         def handler(request: httpx.Request) -> httpx.Response:
             calls.append(request.method)
             if request.method == "POST":
-                return httpx.Response(200, json={"id": "sb1"})
+                return httpx.Response(200, json={"id": "sb1", **(started or {})})
             if request.method == "DELETE":
                 return httpx.Response(delete_status, json=True)
             if isinstance(polled, Exception):
@@ -776,6 +840,22 @@ class TestCloudSandboxProvisioningFailure:
         assert exc.status == "STARTING"
         assert exc.code == "sandbox_ready_timeout"
         assert calls[-1] == "DELETE"
+
+    @pytest.mark.asyncio
+    async def test_a_sandbox_other_conversations_already_use_is_not_deleted(self):
+        calls: list[str] = []
+        polled = [{"id": "sb1", "status": "ERROR"}]
+        joined = {"agent_profile_id": "profile-1", "shared": True, "reused": True}
+        async with self._client(polled, calls, started=joined) as client:
+            with pytest.raises(SandboxProvisioningError):
+                await self._backend()._create_and_wait(
+                    client,
+                    "key",
+                    agent_profile_id="profile-1",
+                    allow_shared_sandbox=True,
+                )
+
+        assert "DELETE" not in calls
 
     @pytest.mark.asyncio
     async def test_unknown_sandbox_is_missing(self):
