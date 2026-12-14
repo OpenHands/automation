@@ -38,6 +38,7 @@ Routes: `POST /api/automation/v1/preset/prompt`, `POST /api/automation/v1/preset
   control-automation api POST /v1/factory-spec/preflight --json '{"plugin":{"source":"github:qa-org/qa-factory","ref":"main"},"inputs":{"repository":"OpenHands/automation"}}' --expect 200 --check valid eq false --check errors.0.message contains 'Failed to preflight factory plugin' --save F06.factory-spec-preflight/missing-factory
   ```
   A real factory plugin source answers 200 with `factory.resolved_ref`, defaulted `inputs`, rendered `members[].config`, trigger summaries, runtime requirements and an empty `errors` list.
+  A member or runtime plugin source that names a secret and is not the request's `plugin.source` answers `valid: false` with `member_secret_approval_required`, until the request lists that source in `approved_secret_sources`.
 
 - `F06.continue-keep-alive`: a preset with an event trigger whose `destination` is `continue_conversation` stores `keep_alive: true` when it is omitted, as `POST /v1` does.
 - `F06.continue-keep-alive-false`: a preset with `continue_conversation` and `keep_alive: false` answers 422 with the message `POST /v1` uses.
