@@ -335,20 +335,30 @@ async def update_sandbox_id(
     session_factory: async_sessionmaker[AsyncSession],
     run_id: uuid.UUID,
     sandbox_id: str,
+    shared: bool = False,
+    conversation_id: str | None = None,
 ) -> None:
     """Store the sandbox ID on the automation run for later verification.
+
+    For a ``shared`` sandbox the same write records that, with the run's
+    conversation: ending the run then stops its work and leaves the sandbox.
 
     Args:
         session_factory: Async session factory
         run_id: The run ID to update
         sandbox_id: The sandbox ID to store
+        shared: Whether other conversations may use the sandbox
+        conversation_id: The run's conversation in a shared sandbox
     """
+    values: dict[str, Any] = {"sandbox_id": sandbox_id}
+    if shared:
+        values["sandbox_shared"] = True
+        if conversation_id:
+            values["conversation_id"] = conversation_id
     try:
         async with session_factory() as session:
             await session.execute(
-                update(AutomationRun)
-                .where(AutomationRun.id == run_id)
-                .values(sandbox_id=sandbox_id)
+                update(AutomationRun).where(AutomationRun.id == run_id).values(**values)
             )
             await session.commit()
     except Exception:
