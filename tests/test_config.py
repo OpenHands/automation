@@ -72,6 +72,59 @@ class TestServiceSettings:
 
         assert settings.failure_disable_threshold == 0
 
+    def test_read_database_is_optional_by_default(self):
+        settings = ServiceSettings()
+
+        assert settings.read_database_configured is False
+
+    def test_read_database_settings_fall_back_to_primary_values(self):
+        settings = ServiceSettings(
+            db_name="automations",
+            db_user="automation_user",
+            db_pass="primary-secret",
+            db_ssl_mode="require",
+            gcp_db_instance="application-db",
+            gcp_project="production-092024",
+            gcp_region="us-central1",
+            gcp_read_db_instance="application-db-read-replica",
+        )
+
+        read_settings = settings.read_database_settings()
+
+        assert settings.read_database_configured is True
+        assert read_settings.gcp_db_instance == "application-db-read-replica"
+        assert read_settings.gcp_project == "production-092024"
+        assert read_settings.gcp_region == "us-central1"
+        assert read_settings.db_name == "automations"
+        assert read_settings.db_user == "automation_user"
+        assert read_settings.db_pass == "primary-secret"
+        assert read_settings.db_ssl_mode == "require"
+
+    def test_read_database_settings_accept_separate_credentials(self):
+        settings = ServiceSettings(
+            db_name="automations",
+            db_user="automation_user",
+            db_pass="primary-secret",
+            read_db_host="read.example.com",
+            read_db_port=15432,
+            read_db_name="analytics",
+            read_db_user="automation_readonly_user",
+            read_db_pass="read-secret",
+            read_db_ssl_mode="disable",
+            gcp_db_instance="application-db",
+        )
+
+        read_settings = settings.read_database_settings()
+
+        assert settings.read_database_configured is True
+        assert read_settings.gcp_db_instance is None
+        assert read_settings.db_host == "read.example.com"
+        assert read_settings.db_port == 15432
+        assert read_settings.db_name == "analytics"
+        assert read_settings.db_user == "automation_readonly_user"
+        assert read_settings.db_pass == "read-secret"
+        assert read_settings.db_ssl_mode == "disable"
+
 
 class TestBasePath:
     """Verify base_path is derived from base_url path + /api/automation."""

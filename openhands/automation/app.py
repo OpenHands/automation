@@ -14,6 +14,7 @@ from openhands.automation.capabilities_router import router as capabilities_rout
 from openhands.automation.config import ServiceSettings, get_config, get_settings
 from openhands.automation.db import (
     create_engine,
+    create_read_engine,
     create_session_factory,
     is_sqlite_url,
     normalize_url_for_alembic,
@@ -129,6 +130,17 @@ async def lifespan(app: FastAPI):
     app.state.engine_result = engine_result
     app.state.engine = engine_result.engine
     app.state.session_factory = create_session_factory(engine_result.engine)
+
+    read_engine_result = await create_read_engine(settings)
+    app.state.read_engine_result = read_engine_result
+    if read_engine_result is None:
+        app.state.read_session_factory = app.state.session_factory
+        logger.info("Read-only database not configured; using primary database")
+    else:
+        app.state.read_session_factory = create_session_factory(
+            read_engine_result.engine
+        )
+        logger.info("Read-only database configured; using separate read engine")
 
     # Set SQLite mode flag for scheduler/dispatcher to use
     set_sqlite_mode(engine_result.is_sqlite)
@@ -256,6 +268,8 @@ async def lifespan(app: FastAPI):
 
     await app.state.http_client.aclose()
     await close_telemetry_http_client()
+    if app.state.read_engine_result is not None:
+        await app.state.read_engine_result.dispose()
     await app.state.engine_result.dispose()
     logger.info("Automations service shut down")
 
