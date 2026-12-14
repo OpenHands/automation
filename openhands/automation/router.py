@@ -1853,7 +1853,12 @@ async def complete_run(
     settings = get_settings()
     cleanup_delay = settings.sandbox_cleanup_delay_seconds
     flush_grace = settings.sandbox_event_flush_grace_seconds
-    tear_down = bool(run.sandbox_id) and automation.keep_alive is not True
+    # A sandbox shared with other conversations is never torn down for a run.
+    tear_down = (
+        bool(run.sandbox_id)
+        and automation.keep_alive is not True
+        and run.sandbox_shared is not True
+    )
     defer_cleanup = tear_down and (cleanup_delay > 0 or flush_grace > 0)
     new_status = (
         AutomationRunStatus.COMPLETED
@@ -2121,7 +2126,9 @@ async def cancel_run(
     For PENDING runs, prevents future dispatch.
     For RUNNING runs, marks as cancelled and stops the run's work: Cloud runs
     lose their sandbox; local runs share one persistent agent server, so only
-    the run's entrypoint command is stopped.
+    the run's entrypoint command is stopped. A Cloud run in a sandbox shared
+    with other conversations is stopped the same way, and its conversation
+    paused.
     Returns 409 if the run is already in a terminal state.
     """
     result = await session.execute(
@@ -2194,8 +2201,9 @@ async def cancel_run(
     # Clean up sandbox for runs that were RUNNING. Cancelling is explicit, so
     # unlike `complete_run` the sandbox goes even when the run owns a subject;
     # the update above already released it. The key stays on the row as the
-    # record of what this run was about.
-    if run.sandbox_id:
+    # record of what this run was about. A sandbox shared with other
+    # conversations stays; only the run's own work is stopped in it.
+    if run.sandbox_id and run.sandbox_shared is not True:
         from openhands.automation.config import get_settings
 
         settings = get_settings()
