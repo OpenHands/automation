@@ -57,7 +57,7 @@ async def _count_live(session: AsyncSession, factory_id: uuid.UUID) -> int:
     )
 
 
-def _to_response(factory: Factory, automation_count: int) -> FactoryResponse:
+def factory_response(factory: Factory, automation_count: int) -> FactoryResponse:
     return FactoryResponse(
         id=factory.id,
         name=factory.name,
@@ -248,7 +248,7 @@ async def create_factory(
     session.add(factory)
     await session.flush()
     await session.refresh(factory)
-    return _to_response(factory, 0)
+    return factory_response(factory, 0)
 
 
 @router.get("")
@@ -273,7 +273,7 @@ async def list_factories(
         .offset(offset)
     )
     return FactoryListResponse(
-        factories=[_to_response(factory, count) for factory, count in rows.all()],
+        factories=[factory_response(factory, count) for factory, count in rows.all()],
         total=total,
     )
 
@@ -287,7 +287,7 @@ async def get_factory(
     """Get a factory."""
     factory = await get_org_factory(session, user.org_id, factory_id)
     count = await _count_live(session, factory.id)
-    return _to_response(factory, count)
+    return factory_response(factory, count)
 
 
 @router.patch("/{factory_id}")
@@ -303,7 +303,7 @@ async def rename_factory(
     await session.flush()
     await session.refresh(factory)
     count = await _count_live(session, factory.id)
-    return _to_response(factory, count)
+    return factory_response(factory, count)
 
 
 @router.get("/{factory_id}/outcome-keys")
@@ -343,7 +343,7 @@ async def put_factory_outcome_key(
     await session.flush()
     await session.refresh(factory)
     count = await _count_live(session, factory.id)
-    return _to_response(factory, count)
+    return factory_response(factory, count)
 
 
 @router.delete(
