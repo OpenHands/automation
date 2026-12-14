@@ -468,6 +468,10 @@ class AutomationRun(Base):
 
     # The sandbox ID used for execution (for status verification)
     sandbox_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # True when the sandbox may hold other conversations (the run's Agent
+    # Profile asks for a new workspace in an existing sandbox). The service
+    # then never deletes or pauses it for this run. Null for every other run.
+    sandbox_shared: Mapped[bool | None] = mapped_column(default=None, nullable=True)
 
     # The external subject this run is about (a Slack thread, a PR). Finds the
     # sandbox holding the conversation; the conversation id itself is derived.

@@ -73,6 +73,7 @@ from openhands.automation.plugin_specs import (
     PluginSpecError,
     build_execution_payload,
     plugin_secret_names,
+    runtime_metadata_env,
 )
 from openhands.automation.preset_router import with_current_preset_runner
 from openhands.automation.subjects import conversation_id_for, service_account_id_of
@@ -386,21 +387,48 @@ async def _owner_git_connections(
         return None
 
 
+def _runner_source(tarball_source: bytes | str | None) -> bytes:
+    """The runner (``main.py``) of a tarball the service holds, else empty."""
+    if not isinstance(tarball_source, bytes):
+        return b""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tarball_source), mode="r:*") as tar:
+            member = tar.extractfile("main.py")
+            return member.read() if member is not None else b""
+    except (tarfile.TarError, KeyError, OSError):
+        return b""
+
+
 def _runner_takes_repository_list(tarball_source: bytes | str | None) -> bool:
     """Whether a preset tarball's runner clones only ``AUTOMATION_RUNNER_REPOS``.
 
     A preset tarball keeps the runner it was created with, so an automation
     created before this support still clones every recorded repository itself.
     """
-    if not isinstance(tarball_source, bytes):
-        return False
-    try:
-        with tarfile.open(fileobj=io.BytesIO(tarball_source), mode="r:*") as tar:
-            member = tar.extractfile("main.py")
-            source = member.read() if member is not None else b""
-    except (tarfile.TarError, KeyError, OSError):
-        return False
-    return b"AUTOMATION_RUNNER_REPOS" in source
+    return b"AUTOMATION_RUNNER_REPOS" in _runner_source(tarball_source)
+
+
+def _check_shared_sandbox_run(
+    started: StartedConversation | None, tarball_source: bytes | str | None
+) -> None:
+    """Fail a run that cannot keep to a folder of its own in a shared sandbox.
+
+    It needs the folder the app server gave its conversation, and a runner
+    that works there (``AUTOMATION_WORKSPACE_DIR``). Without either it would
+    clone into the sandbox's project root, next to other conversations.
+    """
+    if started is None or not started.workspace_dir:
+        raise ConversationStartError(
+            "The OpenHands API did not report the folder of the run's "
+            "conversation in its shared sandbox",
+            code="shared_sandbox_folder_missing",
+        )
+    if b"AUTOMATION_WORKSPACE_DIR" not in _runner_source(tarball_source):
+        raise ConversationStartError(
+            "This automation's runner cannot work in a sandbox shared with "
+            "other conversations. Set its Agent Profile to start a new sandbox.",
+            code="shared_sandbox_runner_unsupported",
+        )
 
 
 def _check_launched_profile(
@@ -763,6 +791,7 @@ async def _acquire_execution_context(
     run_timeout_seconds: int,
     log_ctx: dict[str, Any],
     agent_profile_id: str | None = None,
+    allow_shared_sandbox: bool = False,
 ) -> ExecutionContext | None:
     """Get an execution context, retrying sandboxes that fail to start.
 
@@ -779,11 +808,12 @@ async def _acquire_execution_context(
     while True:
         try:
             # Without a profile, the call keeps its original shape.
-            ctx = await (
-                backend.get_execution_context(client, agent_profile_id=agent_profile_id)
-                if agent_profile_id
-                else backend.get_execution_context(client)
-            )
+            context_args: dict[str, Any] = {}
+            if agent_profile_id:
+                context_args["agent_profile_id"] = agent_profile_id
+            if allow_shared_sandbox:
+                context_args["allow_shared_sandbox"] = True
+            ctx = await backend.get_execution_context(client, **context_args)
             break
         except Exception as exc:
             if not _is_transient_provisioning_error(exc):
@@ -1196,6 +1226,18 @@ async def _execute_run(
 
     # 3. Get execution context - if this fails, nothing to clean up
     # Note: This also initializes backend state (e.g., API key for cloud mode)
+    agent_profile_id = _run_agent_profile_id(automation, resolved_runtime)
+    # A run follows its Agent Profile's sandbox option when the app server
+    # starts its conversation, as it does for a chat: that is what gives the
+    # run a folder of its own in a sandbox it shares. A run that continues a
+    # conversation stays in that conversation's sandbox.
+    allow_shared_sandbox = (
+        not backend.is_local_mode
+        and agent_profile_id is not None
+        and run.subject_key is None
+        and _conversation_start(automation, run, resolved_runtime, plugin_fetches, {})
+        is not None
+    )
     try:
         ctx = await _acquire_execution_context(
             run,
@@ -1204,7 +1246,8 @@ async def _execute_run(
             session_factory,
             effective_timeout,
             _log_ctx(),
-            agent_profile_id=_run_agent_profile_id(automation, resolved_runtime),
+            agent_profile_id=agent_profile_id,
+            allow_shared_sandbox=allow_shared_sandbox,
         )
     except ConcurrencyLimitReachedError as exc:
         logger.warning(
@@ -1350,6 +1393,13 @@ async def _execute_run(
         ctx.agent_url,
         extra=_log_ctx(sandbox_id=ctx.sandbox_id),
     )
+    shared_sandbox = ctx.shared is True
+    if shared_sandbox:
+        # Other conversations use this sandbox, so the run's files go in a
+        # directory of its own instead of the sandbox's project root.
+        work_dir = backend.get_work_dir(run_id, shared=True)
+        if automation.plugin_spec:
+            plugin_env.update(runtime_metadata_env(work_dir))
 
     # 4. Build env vars (must be after get_execution_context for cloud mode API key)
     callback_url = f"{settings.resolved_base_url.rstrip('/')}/v1/runs/{run_id}/complete"
@@ -1663,6 +1713,8 @@ async def _execute_run(
                 ) from exc
             if started is not None:
                 _check_launched_profile(started, conversation_start.agent_profile_id)
+            if shared_sandbox:
+                _check_shared_sandbox_run(started, tarball_source)
         except ConversationStartUnavailable as exc:
             # An app server without this contract, and no profile requested:
             # the runner creates the conversation as before.
@@ -1688,6 +1740,10 @@ async def _execute_run(
         if started is not None:
             env_vars["AUTOMATION_CONVERSATION_ID"] = started.conversation_id
             env_vars["AUTOMATION_CONVERSATION_STARTED"] = "app_server"
+            if shared_sandbox and started.workspace_dir:
+                # The runner clones and works in the conversation's own folder.
+                env_vars["AUTOMATION_WORKSPACE_DIR"] = started.workspace_dir
+                run.conversation_id = started.conversation_id
             if conversation_start.repositories:
                 env_vars["AUTOMATION_RUNNER_REPOS"] = json.dumps(
                     _runner_repositories(
@@ -1718,6 +1774,7 @@ async def _execute_run(
             setup_script_path=(
                 None if automation.plugin_spec else automation.setup_script_path
             ),
+            **({"remove_work_dir_on_exit": True} if shared_sandbox else {}),
         )
     except PermanentDispatchError as exc:
         logger.error(
@@ -1772,7 +1829,19 @@ async def _execute_run(
             ),
         )
         await update_run_current_phase(session_factory, run.id, "Starting automation")
-        if ctx.sandbox_id:
+        if ctx.sandbox_id and shared_sandbox:
+            # Recorded on the row for the routes and the watchdog, and on this
+            # object for the backend that may stop the command below.
+            run.sandbox_id = ctx.sandbox_id
+            run.sandbox_shared = True
+            await update_sandbox_id(
+                session_factory,
+                run.id,
+                ctx.sandbox_id,
+                shared=True,
+                conversation_id=run.conversation_id,
+            )
+        elif ctx.sandbox_id:
             await update_sandbox_id(session_factory, run.id, ctx.sandbox_id)
         if result.bash_command_id:
             # Persist the BashCommand id so the verifier can filter
