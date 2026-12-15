@@ -20,11 +20,6 @@ from openhands.automation.auth import (
     create_http_client,
 )
 from openhands.automation.db import get_session, set_sqlite_mode, using_sqlite
-from openhands.automation.factory.spec_protection import (
-    assert_factory_spec_member_generic_delete_allowed,
-    assert_factory_spec_member_generic_update_allowed,
-    assert_generic_factory_detach_allowed,
-)
 from openhands.automation.factory.specs import (
     FACTORY_DESCRIPTION_MAX_BYTES,
     FactorySpecPreflightRequest,
@@ -796,6 +791,13 @@ def _factory_spec_conflict_detail(identifier: str) -> str:
     )
 
 
+def _factory_spec_factory_conflict_detail(identifier: str) -> str:
+    return (
+        f"This factory is managed by factory spec {identifier}. "
+        "Update the factory spec instance instead of editing this factory directly."
+    )
+
+
 CRON_TRIGGER = {"type": "cron", "schedule": "0 9 * * *"}
 
 
@@ -924,6 +926,10 @@ async def test_generic_delete_rejects_factory_spec_member(
 @pytest.mark.parametrize(
     "patch_body",
     [
+        {"name": "Renamed member"},
+        {"description": "changed"},
+        {"tags": ["changed"]},
+        {"enabled": False},
         {"factory_id": None},
         {"plugin": {"source": "changed", "repo_path": "member-0", "ref": "main"}},
         {"config": {"repository": "Other/repo"}},
@@ -936,7 +942,7 @@ async def test_generic_delete_rejects_factory_spec_member(
         {"prompt": "changed prompt"},
     ],
 )
-async def test_generic_patch_rejects_protected_factory_spec_member_fields(
+async def test_generic_patch_rejects_any_factory_spec_member_field(
     async_client, tmp_path, monkeypatch, patch_body
 ):
     payload, body = await _install_single_repo_factory(
@@ -1013,10 +1019,10 @@ async def test_spec_member_creator_without_manage_gets_conflict_for_protected_ed
 
 
 @pytest.mark.asyncio
-async def test_generic_patch_allows_unprotected_and_noop_spec_member_edits(
+async def test_generic_patch_rejects_noop_factory_spec_member_edits(
     async_client, tmp_path, monkeypatch
 ):
-    payload, _body = await _install_single_repo_factory(
+    payload, body = await _install_single_repo_factory(
         async_client, tmp_path, monkeypatch, members=1
     )
     automation = payload["automations"][0]
@@ -1024,17 +1030,15 @@ async def test_generic_patch_allows_unprotected_and_noop_spec_member_edits(
     response = await async_client.patch(
         f"{BASE}/{automation['id']}",
         json={
-            "name": "Renamed member",
             "factory_id": automation["factory_id"],
             "trigger": automation["trigger"],
         },
     )
 
-    assert response.status_code == 200, response.text
-    data = response.json()
-    assert data["name"] == "Renamed member"
-    assert data["factory_id"] == automation["factory_id"]
-    assert data["trigger"] == automation["trigger"]
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == _factory_spec_conflict_detail(
+        body["identifier"]
+    )
 
 
 @pytest.mark.asyncio
@@ -1066,7 +1070,7 @@ async def test_generic_patch_still_allows_non_spec_managed_detach_and_runtime_ed
 
 
 @pytest.mark.asyncio
-async def test_generic_factory_delete_rejects_detaching_soft_deleted_spec_member(
+async def test_generic_factory_delete_rejects_spec_managed_factory(
     async_client, async_session, tmp_path, monkeypatch
 ):
     payload, body = await _install_single_repo_factory(
@@ -1081,7 +1085,7 @@ async def test_generic_factory_delete_rejects_detaching_soft_deleted_spec_member
     response = await async_client.delete(f"{BASE}/factories/{payload['factory']['id']}")
 
     assert response.status_code == 409, response.text
-    assert response.json()["detail"] == _factory_spec_conflict_detail(
+    assert response.json()["detail"] == _factory_spec_factory_conflict_detail(
         body["identifier"]
     )
     await async_session.refresh(automation)
@@ -1089,42 +1093,31 @@ async def test_generic_factory_delete_rejects_detaching_soft_deleted_spec_member
 
 
 @pytest.mark.asyncio
-async def test_internal_factory_spec_flow_can_bypass_member_protections(
-    async_client, async_session, tmp_path, monkeypatch
+async def test_generic_factory_operations_reject_spec_managed_factory(
+    async_client, tmp_path, monkeypatch
 ):
-    payload, _body = await _install_single_repo_factory(
+    payload, body = await _install_single_repo_factory(
         async_client, tmp_path, monkeypatch, members=1
     )
-    automation = await async_session.get(
-        Automation, uuid.UUID(payload["automations"][0]["id"])
-    )
-    factory = await async_session.get(Factory, uuid.UUID(payload["factory"]["id"]))
-    assert automation is not None
-    assert factory is not None
-    update_data = {
-        "factory_id": None,
-        "trigger": {"type": "cron", "schedule": "10 10 * * *", "timezone": "UTC"},
-        "entrypoint": "python changed.py",
-    }
+    factory_id = payload["factory"]["id"]
 
-    assert_factory_spec_member_generic_update_allowed(
-        automation, update_data, allow_factory_spec_managed=True
-    )
-    assert_factory_spec_member_generic_delete_allowed(
-        automation, allow_factory_spec_managed=True
-    )
-    assert_generic_factory_detach_allowed(
-        factory, automation, allow_factory_spec_managed=True
-    )
-    for field, value in update_data.items():
-        setattr(automation, field, value)
-    automation.deleted_at = utcnow()
-    await async_session.commit()
+    responses = [
+        await async_client.patch(
+            f"{BASE}/factories/{factory_id}", json={"name": "Renamed factory"}
+        ),
+        await async_client.put(
+            f"{BASE}/factories/{factory_id}/outcome-keys/prs",
+            json={"type": "number"},
+        ),
+        await async_client.delete(f"{BASE}/factories/{factory_id}/outcome-keys/prs"),
+        await async_client.delete(f"{BASE}/factories/{factory_id}"),
+    ]
 
-    await async_session.refresh(automation)
-    assert automation.factory_id is None
-    assert automation.entrypoint == "python changed.py"
-    assert automation.deleted_at is not None
+    for response in responses:
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"] == _factory_spec_factory_conflict_detail(
+            body["identifier"]
+        )
 
 
 @pytest.mark.asyncio
@@ -1263,7 +1256,7 @@ async def test_install_factory_spec_edited_local_folder_conflicts(
 
 @pytest.mark.asyncio
 async def test_install_factory_spec_retry_returns_outcome_keys(
-    async_client, tmp_path, monkeypatch
+    async_client, async_session, tmp_path, monkeypatch
 ):
     monkeypatch.setattr(
         "openhands.automation.router._allow_local_plugin_sources", lambda: True
@@ -1271,10 +1264,10 @@ async def test_install_factory_spec_retry_returns_outcome_keys(
     _repo, _factory, body = _single_repo_factory(tmp_path, members=1)
     first = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
     url = f"{BASE}/factories/{first.json()['factory']['id']}"
-    added = await async_client.put(
-        f"{url}/outcome-keys/prs", json={"type": "number"}, headers=AUTH_HEADERS
-    )
-    assert added.status_code == 200, added.text
+    factory = await async_session.get(Factory, uuid.UUID(first.json()["factory"]["id"]))
+    assert factory is not None
+    factory.outcome_keys = {"prs": {"type": "number"}}
+    await async_session.commit()
 
     retry = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
 
