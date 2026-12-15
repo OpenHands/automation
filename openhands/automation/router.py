@@ -750,25 +750,46 @@ async def install_factory_spec(
         response.status_code = status.HTTP_200_OK
         return await _factory_spec_install_response(session, existing)
 
+    existing_automation_count = await session.scalar(
+        select(func.count())
+        .select_from(Automation)
+        .where(Automation.org_id == user.org_id)
+    )
     session.add_all(automations)
     await session.flush()
     await session.refresh(factory)
-    for automation in automations:
+
+    telemetry_events: list[tuple[Automation, dict[str, Any]]] = []
+    for index, automation in enumerate(automations):
         await session.refresh(automation)
         await mark_git_sync_dirty(session, automation)
+        telemetry_events.append(
+            (
+                automation,
+                {
+                    "creation_path": "factory_spec",
+                    "factory_spec_identifier": body.identifier,
+                    "factory_spec_member_id": automation.factory_spec_member_id,
+                    "automation_name": automation.name,
+                    "is_first_automation_in_org": (
+                        (existing_automation_count or 0) == 0 and index == 0
+                    ),
+                },
+            )
+        )
+
+    install_response = await _factory_spec_install_response(session, factory)
+    await session.commit()
+
+    for automation, properties in telemetry_events:
         await capture_automation_event(
             automation_created_event(),
             request=request,
             user=user,
             automation=automation,
-            properties={
-                "creation_path": "factory_spec",
-                "factory_spec_identifier": body.identifier,
-                "factory_spec_member_id": automation.factory_spec_member_id,
-                **await automation_created_properties(session, automation),
-            },
+            properties=properties,
         )
-    return await _factory_spec_install_response(session, factory)
+    return install_response
 
 
 def _allow_local_plugin_sources() -> bool:
