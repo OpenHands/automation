@@ -172,6 +172,10 @@ def _automation_yaml_fields(
         fields["tags"] = automation.tags
     if automation.plugin_spec is not None:
         fields["plugin_spec"] = validate_synced_plugin_spec(automation.plugin_spec)
+    # Omitted when null so upgrading does not rewrite every automation.yaml. The
+    # import reads a missing key as "keep the current cap", never as a removal.
+    if automation.max_budget_per_run is not None:
+        fields["max_budget_per_run"] = automation.max_budget_per_run
     return fields
 
 
