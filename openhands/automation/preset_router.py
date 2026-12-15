@@ -45,7 +45,7 @@ from openhands.automation.auth import (
 from openhands.automation.config import get_config
 from openhands.automation.constants import MODEL_PROFILE_PATTERN
 from openhands.automation.db import get_session
-from openhands.automation.factory_router import (
+from openhands.automation.factory.router import (
     authorize_factory_for_create,
     lock_factory_for_assignment,
     reject_factory_conflict,
@@ -94,6 +94,10 @@ from openhands.automation.telemetry import (
     get_request_telemetry_context,
 )
 from openhands.automation.utils import utcnow
+from openhands.automation.utils.conversation_budget import (
+    max_budget_per_run_conflict,
+    max_budget_per_run_field,
+)
 from openhands.automation.utils.model_profiles import (
     ensure_agent_profile_exists,
     resolve_model_profile_for_user,
@@ -231,6 +235,7 @@ class CreatePromptAutomationRequest(BaseModel):
         max_length=50000,
         description="The prompt to execute in the automation",
     )
+    max_budget_per_run: float | None = max_budget_per_run_field()
     model: str | None = Field(
         default=None,
         min_length=1,
@@ -347,6 +352,10 @@ class CreatePromptAutomationRequest(BaseModel):
         self.keep_alive = continue_conversation_keep_alive(
             self.trigger, self.keep_alive
         )
+        if conflict := max_budget_per_run_conflict(
+            self.max_budget_per_run, trigger=self.trigger
+        ):
+            raise ValueError(conflict)
         return self
 
 
@@ -487,6 +496,29 @@ _PRESET_RUNNER_KINDS = (
 )
 
 
+def is_stock_preset_invocation(
+    entrypoint: str | None, setup_script_path: str | None
+) -> bool:
+    return entrypoint == _get_preset_entrypoint() and setup_script_path == "setup.sh"
+
+
+def preset_runner_kind(tarball_bytes: bytes) -> str | None:
+    """Return the preset runner kind in a tarball, if it has one."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tar:
+            names = set(tar.getnames())
+            if "prompt.txt" not in names or "main.py" not in names:
+                return None
+            member = tar.extractfile("main.py")
+            head = member.read(64) if member is not None else b""
+    except (tarfile.TarError, OSError, EOFError):
+        return None
+    return next(
+        (kind for prefix, kind in _PRESET_RUNNER_KINDS if head.startswith(prefix)),
+        None,
+    )
+
+
 def with_current_preset_runner(tarball_bytes: bytes) -> bytes:
     """Return a preset tarball with the current runner, else the tarball unchanged.
 
@@ -501,19 +533,7 @@ def with_current_preset_runner(tarball_bytes: bytes) -> bytes:
     On Windows the run also gets ``setup.py`` (see ``_add_setup_scripts``), so
     a preset created before the service shipped it still runs there.
     """
-    try:
-        with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tar:
-            names = set(tar.getnames())
-            if "prompt.txt" not in names or "main.py" not in names:
-                return tarball_bytes
-            member = tar.extractfile("main.py")
-            head = member.read(64) if member is not None else b""
-    except (tarfile.TarError, OSError, EOFError):
-        return tarball_bytes
-    kind = next(
-        (kind for prefix, kind in _PRESET_RUNNER_KINDS if head.startswith(prefix)),
-        None,
-    )
+    kind = preset_runner_kind(tarball_bytes)
     if kind is None:
         return tarball_bytes
     files = dict(
@@ -786,6 +806,7 @@ async def create_automation_from_prompt(
             preset_metadata=preset_metadata,
             model=model,
             agent_profile_id=body.agent_profile_id,
+            max_budget_per_run=body.max_budget_per_run,
             trigger=body.trigger.model_dump(),
             observability_associations=body.observability_associations,
             outcome_parsers=[parser.model_dump() for parser in body.outcome_parsers]

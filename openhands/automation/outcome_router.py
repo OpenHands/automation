@@ -3,16 +3,16 @@
 import logging
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import ColumnElement, func, select
+from sqlalchemy import ColumnElement, exists, func, select
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.auth import AuthenticatedUser, require_permission
 from openhands.automation.db import get_read_session, get_session
-from openhands.automation.factory_router import get_org_factory
+from openhands.automation.factory.router import get_org_factory
 from openhands.automation.kv_router import KVAuthContext, get_kv_auth_context
 from openhands.automation.models import (
     Automation,
@@ -33,15 +33,24 @@ from openhands.automation.outcome_schemas import (
 )
 from openhands.automation.outcome_shapes import validate_shape_value
 from openhands.automation.outcome_values import (
+    MAX_OUTCOME_STREAM_NAME_LENGTH,
+    OUTCOME_STREAM_NAME_PATTERN,
     OutcomeAggregation,
     extract_outcome_value_columns,
     normalize_outcome_values,
 )
 from openhands.automation.utils import UtcInstant, utcnow
+from openhands.automation.utils.visibility import visible_to
 
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1", tags=["Outcomes"])
+StreamNameQuery = Annotated[
+    str | None,
+    Query(
+        max_length=MAX_OUTCOME_STREAM_NAME_LENGTH, pattern=OUTCOME_STREAM_NAME_PATTERN
+    ),
+]
 _require_view_automations = require_permission("view_automations")
 MAX_OUTCOME_ROWS_PER_RUN = 1000
 
@@ -168,6 +177,7 @@ async def submit_outcome(
             automation_id=automation.id,
             run_id=run_id,
             source=source,
+            stream_name=automation.outcome_stream_name,
             created_at=now,
             dedupe_key=body.dedupe_key,
             dimensions=body.dimensions,
@@ -195,7 +205,7 @@ async def submit_outcome(
 
 
 def _fact_conditions(
-    org_id: uuid.UUID,
+    user: AuthenticatedUser,
     factory_id: uuid.UUID,
     *,
     key: str | None,
@@ -205,9 +215,18 @@ def _fact_conditions(
     since: datetime | None,
     until: datetime | None,
 ) -> list[ColumnElement[bool]]:
+    # A private automation's facts are as hidden as the automation itself
+    # (``visible_to``), so a hidden ``automation_id`` reads as no rows. Only an
+    # automation that exists can hide a fact: soft-deleted visible automations
+    # and facts with no automation row read as before. One primary-key probe
+    # per fact.
     conditions = [
         AutomationOutcomeValue.factory_id == factory_id,
-        AutomationOutcomeValue.org_id == org_id,
+        AutomationOutcomeValue.org_id == user.org_id,
+        ~exists().where(
+            Automation.id == AutomationOutcomeValue.automation_id,
+            ~visible_to(user),
+        ),
     ]
     if key is not None:
         conditions.append(AutomationOutcomeValue.key == key)
@@ -231,6 +250,7 @@ async def list_factory_outcome_values(
     key: str | None = Query(default=None, min_length=1, max_length=100),
     run_id: uuid.UUID | None = None,
     source: Literal["agent", "user", "platform"] | None = None,
+    stream_name: StreamNameQuery = None,
     since: UtcInstant | None = Query(
         default=None,
         description=(
@@ -254,7 +274,7 @@ async def list_factory_outcome_values(
     await get_org_factory(session, user.org_id, factory_id)
 
     conditions = _fact_conditions(
-        user.org_id,
+        user,
         factory_id,
         key=key,
         automation_id=automation_id,
@@ -263,6 +283,8 @@ async def list_factory_outcome_values(
         since=since,
         until=until,
     )
+    if stream_name is not None:
+        conditions.append(AutomationOutcomeValue.stream_name == stream_name)
 
     total_result = await read_session.execute(
         select(func.count()).select_from(AutomationOutcomeValue).where(*conditions)
@@ -294,6 +316,7 @@ async def aggregate_factory_outcome_values(
     automation_id: uuid.UUID | None = None,
     run_id: uuid.UUID | None = None,
     source: Literal["agent", "user", "platform"] | None = None,
+    stream_name: StreamNameQuery = None,
     since: UtcInstant | None = Query(
         default=None,
         description=(
@@ -317,7 +340,7 @@ async def aggregate_factory_outcome_values(
     semantics, _ = factory.outcome_semantics(key)
 
     conditions = _fact_conditions(
-        user.org_id,
+        user,
         factory_id,
         key=key,
         automation_id=automation_id,
@@ -327,7 +350,9 @@ async def aggregate_factory_outcome_values(
         until=until,
     )
     if group_by == "none":
-        total = await aggregate_total(read_session, conditions, operation, semantics)
+        total = await aggregate_total(
+            read_session, conditions, operation, semantics, stream_name
+        )
         return OutcomeAggregateResponse(
             key=key,
             operation=operation,
@@ -337,7 +362,7 @@ async def aggregate_factory_outcome_values(
             until=until,
         )
     buckets = await aggregate_buckets(
-        read_session, conditions, operation, group_by, semantics
+        read_session, conditions, operation, group_by, semantics, stream_name
     )
     return OutcomeAggregateResponse(
         key=key,

@@ -617,9 +617,14 @@ class ServiceSettings(BaseSettings):
 
         # Auth
         AUTOMATION_SERVICE_KEY: Service key for SaaS API (required in cloud mode)
+        AUTOMATION_RUNTIME_TIMEOUT_POLICY_ENABLED: Opt in to timeout policy from
+            the configured app API's /api/service/automation/runtime-policy endpoint.
+            Requires a service key and is ignored in local mode.
         AUTOMATION_FACTORY_TOKEN_TTL_SECONDS: Lifetime of the factory run token
             (default: 86400, the shared contract's 24 hours). Keep it above the
             longest possible run, or the token expires mid-run.
+        AUTOMATION_FACTORY_SPEC_MAX_AUTOMATIONS: Maximum factory automations a factory
+            spec preflight accepts (default: 20).
         AUTOMATION_WEBHOOK_SECRET: Webhook signature secret (optional)
         AUTOMATION_OPENHANDS_API_BASE_URL: OpenHands API URL (default: https://app.all-hands.dev)
 
@@ -774,9 +779,24 @@ class ServiceSettings(BaseSettings):
     # Required in cloud mode, not needed in local mode.
     service_key: str = ""
 
+    # Opt in to installation-wide timeout overrides from the configured app API.
+    # Local workers always use their deployment settings.
+    runtime_timeout_policy_enabled: bool = False
+
+    @property
+    def uses_runtime_timeout_policy(self) -> bool:
+        return (
+            self.runtime_timeout_policy_enabled
+            and not self.is_local_mode
+            and bool(self.service_key)
+        )
+
     # Lifetime of AUTOMATION_FACTORY_TOKEN. Enterprise checks only `exp`, so
     # this can change without a contract change.
     factory_token_ttl_seconds: int = Field(default=24 * 60 * 60, gt=0)
+
+    # Maximum factory automations allowed in one factory spec preflight.
+    factory_spec_max_automations: int = Field(default=20, ge=1)
 
     # Public base URL where this service is reachable (without /api/automation).
     # Example: https://app.all-hands.dev or https://domain/acmecorp

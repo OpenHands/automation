@@ -41,7 +41,9 @@ Routes: `POST /api/automation/v1/factories`, `GET /api/automation/v1/factories`,
   need `manage_automations` (the local user has it); reads need
   `view_automations`.
 - CLI: `control-automation api POST /v1/factories --json '{"name":"..."}'`.
-- A factory has no description or other attribute, and no built-in default.
+- A factory made through this API has no description (`null`) or other
+  attribute, and no built-in default. Only a factory spec install sets
+  `description`, from the plugin's `Factory.MD`.
 - Git sync neither writes nor reads `factory_id`.
 - Enterprise reads factories through `GET /v1/service/factories`, with
   `X-Service-API-Key: <AUTOMATION_SERVICE_KEY>` (its `AUTOMATIONS_SERVICE_KEY`),

@@ -82,6 +82,7 @@ from openhands.automation.outcome_parsers import (
     OutcomeParserDefinition,
     validate_outcome_parsers,
 )
+from openhands.automation.outcome_values import validate_outcome_stream_name
 from openhands.automation.schemas import (
     Trigger,
     continue_conversation_keep_alive,
@@ -91,6 +92,10 @@ from openhands.automation.storage import ObjectNotFoundError, get_file_store
 from openhands.automation.tags import normalize_tags
 from openhands.automation.utils import utcnow
 from openhands.automation.utils.change_events import GIT_SYNC_ACTOR, set_audit_actor
+from openhands.automation.utils.conversation_budget import (
+    max_budget_per_run_conflict,
+    validate_max_budget_per_run,
+)
 from openhands.automation.utils.model_profiles import validate_agent_profile_selection
 from openhands.automation.utils.periodic_loop import run_periodic_loop
 from openhands.automation.utils.state import (
@@ -648,6 +653,12 @@ async def _validate_and_resolve_fields(
         validate_agent_profile_selection(agent_profile_id, fields.get("model"))
     except HTTPException as exc:
         raise ValueError(exc.detail) from exc
+    outcome_stream_name = fields.get("outcome_stream_name")
+    if outcome_stream_name is not None:
+        if not isinstance(outcome_stream_name, str):
+            raise ValueError("automation.yaml 'outcome_stream_name' must be a string")
+        validate_outcome_stream_name(outcome_stream_name)
+
     plugin_spec = fields.get("plugin_spec")
     if plugin_spec is not None:
         plugin_spec = validate_synced_plugin_spec(plugin_spec)
@@ -660,6 +671,8 @@ async def _validate_and_resolve_fields(
                 "plugin_spec requires plugin-spec://runtime without tarball files"
             )
         tarball_path = PLUGIN_SPEC_RUNTIME
+    elif outcome_stream_name is not None:
+        raise ValueError("automation.yaml 'outcome_stream_name' requires 'plugin_spec'")
     else:
         tarball_path = await _resolve_tarball_path(
             session,
@@ -671,6 +684,21 @@ async def _validate_and_resolve_fields(
             owner,
         )
 
+    # The export omits a null cap, and files written before the field existed
+    # lack it, so a missing key keeps the stored cap: a sync must not drop a
+    # live cap. Only an explicit `max_budget_per_run: null` removes it.
+    if "max_budget_per_run" in fields:
+        max_budget_per_run = validate_max_budget_per_run(fields["max_budget_per_run"])
+    else:
+        max_budget_per_run = existing.max_budget_per_run if existing else None
+    # Refused like the API refuses it; the directory is skipped and the stored
+    # automation, cap included, stays as it was.
+    if budget_conflict := max_budget_per_run_conflict(
+        max_budget_per_run,
+        trigger=trigger,
+    ):
+        raise ValueError(budget_conflict)
+
     return {
         "name": name,
         "description": fields.get("description"),
@@ -681,6 +709,7 @@ async def _validate_and_resolve_fields(
         "outcome_parsers": [parser.model_dump() for parser in parsers]
         if parsers is not None
         else None,
+        "outcome_stream_name": outcome_stream_name,
         "tags": tags,
         "entrypoint": entrypoint,
         "setup_script_path": setup_script_path,
@@ -692,6 +721,7 @@ async def _validate_and_resolve_fields(
         "preset_metadata": fields.get("preset_metadata"),
         "tarball_path": tarball_path,
         "plugin_spec": plugin_spec,
+        "max_budget_per_run": max_budget_per_run,
     }
 
 
