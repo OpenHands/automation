@@ -35,13 +35,13 @@ from openhands.automation.auth import (
 from openhands.automation.backends import get_backend
 from openhands.automation.config import get_config
 from openhands.automation.db import get_session
-from openhands.automation.factory_router import (
+from openhands.automation.factory.router import (
     authorize_factory_change,
     authorize_factory_for_create,
     lock_factory_for_assignment,
     reject_factory_conflict,
 )
-from openhands.automation.factory_specs import (
+from openhands.automation.factory.specs import (
     FactorySpecPreflightRequest,
     FactorySpecPreflightResponse,
     preflight_factory_spec,

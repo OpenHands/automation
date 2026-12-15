@@ -15,7 +15,7 @@ from openhands.automation.auth import (
     create_http_client,
 )
 from openhands.automation.db import get_session
-from openhands.automation.factory_specs import (
+from openhands.automation.factory.specs import (
     FactorySpecPreflightRequest,
     preflight_factory_spec,
 )
