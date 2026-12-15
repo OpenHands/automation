@@ -448,11 +448,11 @@ class TestBudgetCapabilityGate:
 
 
 @pytest.mark.asyncio
-class TestBudgetStop:
-    async def test_the_callback_records_a_typed_budget_stop(
+class TestBudgetCallbackError:
+    async def test_the_callback_records_a_typed_budget_error(
         self, async_client, async_session
     ):
-        """A structured SDK callback error is the authoritative budget stop."""
+        """A structured SDK callback error carries the budget failure classification."""
         automation = _prompt_automation(max_budget_per_run=1.0)
         async_session.add(automation)
         await async_session.commit()
@@ -475,8 +475,6 @@ class TestBudgetStop:
         assert detail["code"] == "MaxBudgetReached"
         assert detail["kind"] == "quota"
         assert detail["transient"] is False
-        assert detail["budget_stop"] is True
-        assert detail["budget_stop_event_id"] == claimed["id"]
         assert "maximum budget" in (run.error_detail or "")
 
     @pytest.mark.parametrize(
@@ -484,7 +482,7 @@ class TestBudgetStop:
         ["9f1b2c3d-0000-4000-8000-00000000dddd", None],
         ids=["another-conversation", "none"],
     )
-    async def test_the_structured_budget_stop_is_not_bound_to_readback_conversation(
+    async def test_the_structured_budget_error_uses_callback_classification(
         self, async_client, async_session, callback_conversation_id
     ):
         automation = _prompt_automation(max_budget_per_run=1.0)
@@ -502,10 +500,10 @@ class TestBudgetStop:
         assert response.status_code == 200, response.text
         await async_session.refresh(run)
         detail = cast(dict, run.status_detail)
-        assert detail["budget_stop"] is True
         assert detail["code"] == "MaxBudgetReached"
+        assert detail["kind"] == "quota"
 
-    async def test_a_string_budget_error_is_recorded_without_budget_marker(
+    async def test_a_string_budget_error_is_recorded_as_text(
         self, async_client, async_session
     ):
         automation = _prompt_automation(max_budget_per_run=1.0)
@@ -524,11 +522,9 @@ class TestBudgetStop:
 
         assert response.status_code == 200, response.text
         await async_session.refresh(run)
-        detail = cast(dict, run.status_detail)
-        assert "budget_stop" not in detail
         assert run.error_detail == "Conversation run failed: MaxBudgetReached: ..."
 
-    async def test_a_typed_error_that_is_not_a_budget_stop_is_unmarked(
+    async def test_a_typed_error_that_is_not_a_budget_error_is_classified(
         self, async_client, async_session
     ):
         automation = _prompt_automation(max_budget_per_run=1.0)
@@ -550,7 +546,6 @@ class TestBudgetStop:
         await async_session.refresh(run)
         detail = cast(dict, run.status_detail)
         assert detail["code"] == "LLMAuthenticationError"
-        assert "budget_stop" not in detail
 
     async def test_an_uncapped_failure_is_recorded_as_before(
         self, async_client, async_session, monkeypatch

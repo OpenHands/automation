@@ -38,10 +38,6 @@ from openhands.automation.utils.change_events import (
     record_core_disable,
     set_audit_actor,
 )
-from openhands.automation.utils.conversation_budget import (
-    BUDGET_STOP_MARKER,
-    MAX_BUDGET_REACHED_CODE,
-)
 from openhands.automation.utils.run import skip_pending_runs_for_disabled_automation
 from openhands.automation.utils.time import ensure_utc, utcnow
 
@@ -91,23 +87,6 @@ def is_permanent_failure_detail(detail: Mapping[str, Any] | None) -> bool:
             return True
 
     return detail.get("user_action") == "settings"
-
-
-def is_budget_stop(run: AutomationRun) -> bool:
-    """Whether a run ended at its own ``max_budget_per_run``.
-
-    The cap stopping a run is the outcome the automation asked for, not a
-    fault: the SDK classifies it as ``quota`` / ``settings``, which would
-    otherwise count as permanent. The completion callback must carry a
-    structured ``MaxBudgetReached`` event for this marker to be set.
-    """
-    detail = run.status_detail or {}
-    return (
-        run.status == AutomationRunStatus.FAILED
-        and run.max_budget_per_run is not None
-        and detail.get(BUDGET_STOP_MARKER) is True
-        and detail.get("code") == MAX_BUDGET_REACHED_CODE
-    )
 
 
 def _humanize(hours: float) -> str:
@@ -183,8 +162,7 @@ async def _succeeded_since(
 def _leading_failures(runs: Sequence[AutomationRun]) -> int:
     count = 0
     for run in runs:
-        # A budget stop ends the streak: earlier failures are not its cause.
-        if run.status != AutomationRunStatus.FAILED or is_budget_stop(run):
+        if run.status != AutomationRunStatus.FAILED:
             break
         count += 1
     return count
@@ -200,7 +178,7 @@ def _check_permanent(
 
     count = 0
     for run in runs:
-        if is_budget_stop(run) or not is_permanent_failure_detail(run.status_detail):
+        if not is_permanent_failure_detail(run.status_detail):
             break
         count += 1
     if count < threshold:

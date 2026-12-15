@@ -633,11 +633,11 @@ def test_window_hours_is_configurable(monkeypatch):
     assert settings.consecutive_failure_disable_threshold is None
 
 
-# --- Budget stops ---
+# --- Budget thresholds ---
 
 
-def _budget_stop_detail(*, marked: bool = True) -> dict:
-    detail = {
+def _budget_failure_detail() -> dict:
+    return {
         "phase": "callback",
         "kind": "quota",
         "code": "MaxBudgetReached",
@@ -647,9 +647,6 @@ def _budget_stop_detail(*, marked: bool = True) -> dict:
         "source": "agent_server",
         "fingerprint": "callback:sdk_callback:quota",
     }
-    if marked:
-        detail["budget_stop"] = True
-    return detail
 
 
 async def _add_budget_run(
@@ -657,93 +654,28 @@ async def _add_budget_run(
     automation: Automation,
     *,
     at,
-    marked: bool = True,
-    capped: bool = True,
 ) -> AutomationRun:
     run = await _add_run_at(
         session,
         automation,
         status=AutomationRunStatus.FAILED,
         at=at,
-        status_detail=_budget_stop_detail(marked=marked),
+        status_detail=_budget_failure_detail(),
     )
-    run.max_budget_per_run = 0.5 if capped else None
+    run.max_budget_per_run = 0.5
     await session.flush()
     return run
 
 
-async def test_repeated_budget_stops_do_not_disable_under_either_rule(
+async def test_repeated_budget_threshold_failures_disable_as_permanent_failures(
     sqlite_session_factory, auto_disable_config
 ):
     auto_disable_config()
     async with sqlite_session_factory() as session:
         automation = await _create_automation(session)
-        for i in range(12):
-            await _add_budget_run(
-                session, automation, at=utcnow() - timedelta(hours=12 - i)
-            )
-
-        assert (
-            await maybe_disable_unhealthy_automation(
-                session, automation.id, threshold=3
-            )
-            is False
-        )
-        await session.refresh(automation)
-        assert automation.enabled is True
-
-
-async def test_a_budget_stop_breaks_both_streaks(
-    sqlite_session_factory, auto_disable_config
-):
-    auto_disable_config(threshold="3")
-    async with sqlite_session_factory() as session:
-        automation = await _create_automation(session)
-        base = utcnow() - timedelta(hours=10)
-        for i in range(2):
-            await _add_run_at(
-                session,
-                automation,
-                status=AutomationRunStatus.FAILED,
-                at=base + timedelta(minutes=i),
-                status_detail=_permanent_detail(),
-            )
-        await _add_budget_run(session, automation, at=base + timedelta(minutes=5))
-        for i in range(2):
-            await _add_run_at(
-                session,
-                automation,
-                status=AutomationRunStatus.FAILED,
-                at=base + timedelta(minutes=10 + i),
-                status_detail=_permanent_detail(),
-            )
-
-        assert (
-            await maybe_disable_unhealthy_automation(
-                session, automation.id, threshold=3
-            )
-            is False
-        )
-
-
-@pytest.mark.parametrize(
-    ("marked", "capped"),
-    [(False, True), (True, False)],
-    ids=["unmarked-quota", "uncapped-run"],
-)
-async def test_an_unverified_budget_code_still_counts_as_permanent(
-    sqlite_session_factory, marked, capped
-):
-    """Only the service-read stop of a capped run is exempt."""
-    async with sqlite_session_factory() as session:
-        automation = await _create_automation(session)
         for i in range(3):
             await _add_budget_run(
-                session,
-                automation,
-                at=utcnow() + timedelta(seconds=i),
-                marked=marked,
-                capped=capped,
+                session, automation, at=utcnow() - timedelta(hours=3 - i)
             )
 
         assert (
@@ -753,5 +685,42 @@ async def test_an_unverified_budget_code_still_counts_as_permanent(
             is True
         )
         await session.refresh(automation)
+        assert automation.enabled is False
+        assert automation.disabled_detail is not None
+        assert automation.disabled_detail["rule"] == "consecutive_permanent_failures"
+        assert automation.disabled_detail["status_detail"]["code"] == "MaxBudgetReached"
+
+
+async def test_a_budget_threshold_failure_counts_in_the_permanent_failure_streak(
+    sqlite_session_factory, auto_disable_config
+):
+    auto_disable_config(threshold="3")
+    async with sqlite_session_factory() as session:
+        automation = await _create_automation(session)
+        base = utcnow() - timedelta(hours=10)
+        await _add_run_at(
+            session,
+            automation,
+            status=AutomationRunStatus.FAILED,
+            at=base,
+            status_detail=_permanent_detail(),
+        )
+        await _add_budget_run(session, automation, at=base + timedelta(minutes=1))
+        await _add_run_at(
+            session,
+            automation,
+            status=AutomationRunStatus.FAILED,
+            at=base + timedelta(minutes=2),
+            status_detail=_permanent_detail(),
+        )
+
+        assert (
+            await maybe_disable_unhealthy_automation(
+                session, automation.id, threshold=3
+            )
+            is True
+        )
+        await session.refresh(automation)
+        assert automation.enabled is False
         assert automation.disabled_detail is not None
         assert automation.disabled_detail["rule"] == "consecutive_permanent_failures"

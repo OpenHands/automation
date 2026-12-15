@@ -119,16 +119,8 @@ from openhands.automation.utils.api_key import (
     APIKeyError,
     get_api_key_for_automation_run,
 )
-from openhands.automation.utils.callback_error import (
-    format_callback_error,
-    parse_callback_error_event,
-)
+from openhands.automation.utils.callback_error import format_callback_error
 from openhands.automation.utils.change_events import AuditActor, set_audit_actor
-from openhands.automation.utils.conversation_budget import (
-    BUDGET_STOP_EVENT_ID_KEY,
-    BUDGET_STOP_MARKER,
-    MAX_BUDGET_REACHED_CODE,
-)
 from openhands.automation.utils.conversation_outcome import (
     fetch_latest_finish_tool_response_for_run,
 )
@@ -1945,24 +1937,6 @@ async def complete_run(
         # Task outcomes and blocking factors are agent/user-level result metadata;
         # only SDK callback errors and system dispatch errors feed auto-disablement.
         values["status_detail"] = None
-    callback_event = parse_callback_error_event(body.error) if body.error else None
-    if (
-        body.status == "FAILED"
-        and run.max_budget_per_run is not None
-        and callback_event is not None
-        and callback_event.code == MAX_BUDGET_REACHED_CODE
-    ):
-        error_detail = format_callback_error(callback_event)
-        values["error_detail"] = error_detail
-        values["status_detail"] = {
-            **run_status_detail_from_callback_error(
-                callback_event,
-                formatted_detail=error_detail,
-                previous=run.status_detail,
-            ),
-            BUDGET_STOP_MARKER: True,
-            BUDGET_STOP_EVENT_ID_KEY: callback_event.id,
-        }
     if body.conversation_id:
         finish_tool_response = await fetch_latest_finish_tool_response_for_run(
             run, body.conversation_id

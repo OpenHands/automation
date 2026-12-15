@@ -20,8 +20,6 @@ from openhands.automation.exceptions import ConversationStartError
 BUDGET_UNSUPPORTED_MODE = "budget_unsupported_mode"
 BUDGET_UNSUPPORTED = "budget_unsupported"
 
-# The SDK's ConversationErrorEvent code when a run reaches its cap.
-MAX_BUDGET_REACHED_CODE = "MaxBudgetReached"
 CONVERSATION_BUDGET_CAPABILITY = "conversation_budget_v1"
 
 # Env var telling SDK runners which USD cap to pass to new conversations.
@@ -30,11 +28,6 @@ MAX_BUDGET_PER_RUN_ENV = "AUTOMATION_MAX_BUDGET_PER_RUN"
 BUDGET_CAPABILITY_TIMEOUT_SECONDS = 30.0
 # run_metadata key: the conversation the dispatcher started with the cap.
 CAPPED_CONVERSATION_KEY = "capped_conversation_id"
-# status_detail marker for a structured budget-stop callback. Auto-disable
-# treats it as an expected outcome.
-BUDGET_STOP_MARKER = "budget_stop"
-# status_detail key: the id of the structured callback error event.
-BUDGET_STOP_EVENT_ID_KEY = "budget_stop_event_id"
 
 
 async def verify_agent_server_budget_capability(
