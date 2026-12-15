@@ -725,7 +725,7 @@ class TestGitSync:
             await _resolve(async_session, _synced_fields(max_budget_per_run=cap))
 
     @pytest.mark.asyncio
-    async def test_a_conflicting_change_skips_the_directory_and_keeps_the_cap(
+    async def test_a_continue_conversation_change_skips_the_directory_and_keeps_the_cap(
         self, async_session
     ):
         """A git edit that turns a capped automation into a continued
@@ -740,10 +740,10 @@ class TestGitSync:
                 _synced_fields(trigger=CONTINUED, keep_alive=True),
                 existing,
             )
-        with pytest.raises(ValueError, match="prompt preset"):
-            await _resolve(
-                async_session,
-                _synced_fields(preset_metadata={"preset_type": "plugin"}),
-                existing,
-            )
+        values = await _resolve(
+            async_session,
+            _synced_fields(preset_metadata={"preset_type": "plugin"}),
+            existing,
+        )
+        assert values["max_budget_per_run"] == 2.5
         assert existing.max_budget_per_run == 2.5

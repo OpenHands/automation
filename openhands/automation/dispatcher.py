@@ -76,7 +76,10 @@ from openhands.automation.plugin_specs import (
     plugin_secret_names,
     runtime_metadata_env,
 )
-from openhands.automation.preset_router import with_current_preset_runner
+from openhands.automation.preset_router import (
+    preset_runner_kind,
+    with_current_preset_runner,
+)
 from openhands.automation.subjects import conversation_id_for, service_account_id_of
 from openhands.automation.telemetry import (
     capture_automation_event,
@@ -281,6 +284,7 @@ def _conversation_start(
     env_vars: dict[str, str],
     runner_takes_repository_list: bool = False,
     git_connections: Mapping[str, str | None] | None = None,
+    preset_kind: str | None = None,
 ) -> ConversationStart | None:
     """What the app server needs to start this run's conversation, or None.
 
@@ -306,6 +310,8 @@ def _conversation_start(
         ]
         repositories: list[dict[str, Any]] = []
     elif preset_type in _STOCK_PRESET_TYPES:
+        if preset_kind is not None and preset_kind != preset_type:
+            return None
         preset_plugins: list[dict[str, Any]] = []
         if preset_type == "plugin":
             preset_plugins = (automation.preset_metadata or {}).get("plugins") or []
@@ -1738,6 +1744,9 @@ async def _execute_run(
     # app server; a conversation the runner creates on the sandbox's own agent
     # server gets none of them. The stock runners attach to the one started here.
     runner_takes_repository_list = _runner_takes_repository_list(tarball_source)
+    preset_kind = (
+        preset_runner_kind(tarball_source) if isinstance(tarball_source, bytes) else ""
+    )
     git_connections = None
     if (
         runner_takes_repository_list
@@ -1755,6 +1764,7 @@ async def _execute_run(
         env_vars,
         runner_takes_repository_list=runner_takes_repository_list,
         git_connections=git_connections,
+        preset_kind=preset_kind,
     )
     if conversation_start is not None:
         started: StartedConversation | None = None

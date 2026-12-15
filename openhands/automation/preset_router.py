@@ -494,6 +494,23 @@ _PRESET_RUNNER_KINDS = (
 )
 
 
+def preset_runner_kind(tarball_bytes: bytes) -> str | None:
+    """Return the preset runner kind in a tarball, if it has one."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tar:
+            names = set(tar.getnames())
+            if "prompt.txt" not in names or "main.py" not in names:
+                return None
+            member = tar.extractfile("main.py")
+            head = member.read(64) if member is not None else b""
+    except (tarfile.TarError, OSError, EOFError):
+        return None
+    return next(
+        (kind for prefix, kind in _PRESET_RUNNER_KINDS if head.startswith(prefix)),
+        None,
+    )
+
+
 def with_current_preset_runner(tarball_bytes: bytes) -> bytes:
     """Return a preset tarball with the current runner, else the tarball unchanged.
 
@@ -508,19 +525,7 @@ def with_current_preset_runner(tarball_bytes: bytes) -> bytes:
     On Windows the run also gets ``setup.py`` (see ``_add_setup_scripts``), so
     a preset created before the service shipped it still runs there.
     """
-    try:
-        with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tar:
-            names = set(tar.getnames())
-            if "prompt.txt" not in names or "main.py" not in names:
-                return tarball_bytes
-            member = tar.extractfile("main.py")
-            head = member.read(64) if member is not None else b""
-    except (tarfile.TarError, OSError, EOFError):
-        return tarball_bytes
-    kind = next(
-        (kind for prefix, kind in _PRESET_RUNNER_KINDS if head.startswith(prefix)),
-        None,
-    )
+    kind = preset_runner_kind(tarball_bytes)
     if kind is None:
         return tarball_bytes
     files = dict(
