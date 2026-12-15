@@ -132,7 +132,13 @@ async def test_factory_outcome_reads_use_read_session(
         f"sqlite+aiosqlite:///{tmp_path / 'primary.db'}"
     )
     read_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'read.db'}")
-    app.state.http_client = create_http_client()
+    missing = object()
+    previous_overrides = app.dependency_overrides.copy()
+    previous_http_client = getattr(app.state, "http_client", missing)
+    previous_session_factory = getattr(app.state, "session_factory", missing)
+    previous_read_session_factory = getattr(app.state, "read_session_factory", missing)
+    http_client = create_http_client()
+    app.state.http_client = http_client
     try:
         for engine in (primary_engine, read_engine):
             async with engine.begin() as connection:
@@ -203,8 +209,21 @@ async def test_factory_outcome_reads_use_read_session(
             assert aggregate.status_code == 200, aggregate.text
             assert aggregate.json()["value"] == 7
     finally:
-        await app.state.http_client.aclose()
+        await http_client.aclose()
         app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous_overrides)
+        for name, value in (
+            ("http_client", previous_http_client),
+            ("session_factory", previous_session_factory),
+            ("read_session_factory", previous_read_session_factory),
+        ):
+            if value is missing:
+                try:
+                    delattr(app.state, name)
+                except AttributeError:
+                    pass
+            else:
+                setattr(app.state, name, value)
         for engine in (read_engine, primary_engine):
             async with engine.begin() as connection:
                 await connection.run_sync(Base.metadata.drop_all)
