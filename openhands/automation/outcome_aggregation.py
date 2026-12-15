@@ -8,7 +8,7 @@ from sqlalchemy import ColumnElement, Subquery, Text, case, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.models import AutomationOutcomeValue
-from openhands.automation.outcome_values import OutcomeAggregation, OutcomeSemantics
+from openhands.automation.outcome_values import OutcomeAggregation, OutcomeReporting
 
 
 OutcomeBucketSize = Literal["day", "week", "month"]
@@ -27,15 +27,16 @@ class BucketAggregate(Aggregate):
 
 def effective_facts(
     conditions: Sequence[ColumnElement[bool]],
-    semantics: OutcomeSemantics = "increment",
+    reporting: OutcomeReporting = "events",
     stream_name: str | None = None,
 ) -> Subquery:
     """The facts an aggregation reads, with ``at`` as the time they count at.
 
-    Every fact counts for an increment. For a total, only the latest report
-    counts for each automation, set of dimensions and period. The conditions
-    choose which reports compete, so a filter on the run picks that run's
-    latest report. Latest means received last, never the client's clock.
+    Every fact counts for a key reported for each event. For a key reported by
+    period, only the latest report counts for each automation, set of dimensions
+    and period. The conditions choose which reports compete, so a filter on the
+    run picks that run's latest report. Latest means received last, never the
+    client's clock.
     ``stream_name`` is compared only after that choice, so a report under a
     renamed stream still replaces the earlier one.
     """
@@ -44,9 +45,15 @@ def effective_facts(
         AutomationOutcomeValue.value_type,
         AutomationOutcomeValue.numeric_value,
         AutomationOutcomeValue.boolean_value,
+        AutomationOutcomeValue.automation_id,
+        func.coalesce(cast(AutomationOutcomeValue.dimensions, Text), "").label(
+            "series"
+        ),
+        AutomationOutcomeValue.created_at,
+        AutomationOutcomeValue.id,
     )
     stream = AutomationOutcomeValue.stream_name
-    if semantics == "increment":
+    if reporting == "events":
         if stream_name is not None:
             conditions = [*conditions, stream == stream_name]
         return select(*columns).where(*conditions).subquery("facts")
@@ -102,10 +109,48 @@ def _bucket(at: ColumnElement, group_by: str, dialect: str) -> ColumnElement:
     raise ValueError(f"Unsupported database dialect for outcome buckets: {dialect}")
 
 
+def _latest_in_each_series(
+    facts: Subquery, bucket: ColumnElement | None = None
+) -> Subquery:
+    """The latest numeric fact of each series, and of each bucket when given.
+
+    A series is one automation and one set of dimensions. The latest fact has
+    the highest time it counts at. Ties go to the fact received last, then to
+    the higher id, the same order that picks the latest report of a period.
+    """
+    partition = [facts.c.automation_id, facts.c.series]
+    columns = [facts.c.numeric_value]
+    if bucket is not None:
+        partition.insert(0, bucket)
+        columns.append(bucket.label("bucket"))
+    ranked = (
+        select(
+            *columns,
+            func.row_number()
+            .over(
+                partition_by=partition,
+                order_by=(
+                    facts.c.at.desc(),
+                    facts.c.created_at.desc(),
+                    facts.c.id.desc(),
+                ),
+            )
+            .label("latest_rank"),
+        )
+        .where(facts.c.numeric_value.is_not(None))
+        .subquery("ranked_latest")
+    )
+    return (
+        select(*(ranked.c[column.key] for column in columns))
+        .where(ranked.c.latest_rank == 1)
+        .subquery("latest")
+    )
+
+
 def _operation_filter(
     facts: Subquery, operation: OutcomeAggregation
 ) -> list[ColumnElement[bool]]:
-    if operation in {"sum", "avg", "min", "max"}:
+    if operation in {"sum", "avg", "min", "max", "last"}:
         return [facts.c.numeric_value.is_not(None)]
     if operation in {"count_true", "count_false"}:
         return [facts.c.value_type == "boolean"]
@@ -128,11 +173,24 @@ async def aggregate_total(
     session: AsyncSession,
     conditions: Sequence[ColumnElement[bool]],
     operation: OutcomeAggregation,
-    semantics: OutcomeSemantics = "increment",
+    reporting: OutcomeReporting = "events",
     stream_name: str | None = None,
 ) -> Aggregate:
-    """Aggregate the facts matching ``conditions``. No facts gives a count of 0."""
-    facts = effective_facts(conditions, semantics, stream_name)
+    """Aggregate the facts matching ``conditions``. No facts gives a count of 0.
+
+    For ``last``, the count is the number of series that have a fact.
+    """
+    facts = effective_facts(conditions, reporting, stream_name)
+    if operation == "last":
+        latest = _latest_in_each_series(facts)
+        row = (
+            await session.execute(
+                select(func.sum(latest.c.numeric_value), func.count()).select_from(
+                    latest
+                )
+            )
+        ).one()
+        return Aggregate(value=row[0], count=row[1])
     row = (
         await session.execute(
             select(_operation_value(facts, operation), func.count())
@@ -148,12 +206,24 @@ async def aggregate_buckets(
     conditions: Sequence[ColumnElement[bool]],
     operation: OutcomeAggregation,
     bucket_size: OutcomeBucketSize,
-    semantics: OutcomeSemantics = "increment",
+    reporting: OutcomeReporting = "events",
     stream_name: str | None = None,
 ) -> list[BucketAggregate]:
     """Aggregate by UTC bucket, oldest first. Buckets with no facts are left out."""
-    facts = effective_facts(conditions, semantics, stream_name)
+    facts = effective_facts(conditions, reporting, stream_name)
     bucket = _bucket(facts.c.at, bucket_size, session.get_bind().dialect.name)
+    if operation == "last":
+        latest = _latest_in_each_series(facts, bucket)
+        rows = await session.execute(
+            select(latest.c.bucket, func.sum(latest.c.numeric_value), func.count())
+            .select_from(latest)
+            .group_by(latest.c.bucket)
+            .order_by(latest.c.bucket)
+        )
+        return [
+            BucketAggregate(bucket=bucket, value=value, count=count)
+            for bucket, value, count in rows
+        ]
     rows = await session.execute(
         select(bucket.label("bucket"), _operation_value(facts, operation), func.count())
         .select_from(facts)

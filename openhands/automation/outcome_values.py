@@ -13,6 +13,9 @@ from openhands.automation.utils.time import to_utc
 # Persisted factory registries and parser configs depend on this cap; lowering it
 # would make existing saved outcome definitions invalid.
 MAX_OUTCOME_KEYS = 50
+# The contract the service writes. A stored key with no contract is contract 0,
+# the alpha shape.
+CURRENT_OUTCOME_CONTRACT = 1
 MAX_OUTCOME_PAYLOAD_BYTES = 64 * 1024
 MAX_OUTCOME_STRING_LENGTH = 2048
 MAX_OUTCOME_STREAM_NAME_LENGTH = 50
@@ -23,10 +26,13 @@ OUTCOME_STREAM_NAME_PATTERN = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
 RESERVED_OUTCOME_KEY_PREFIX = "platform."
 
 OutcomeValueType = Literal["number", "string", "boolean", "datetime", "json"]
-# How a key's facts combine. ``increment``: each fact is an amount that happened
-# and every fact counts. ``total``: a fact is the total for one period, and a
-# later report for the same period replaces the earlier one.
-OutcomeSemantics = Literal["increment", "total"]
+# How a plugin reports a key. ``events``: one fact for each event, and every
+# fact counts. ``periods``: one number for each period, and a later report for
+# the same period replaces the earlier one.
+OutcomeReporting = Literal["events", "periods"]
+# What a number means. ``flow``: an amount that happened, so amounts add up over
+# time. ``level``: a reading of how much exists at a time, so readings do not.
+OutcomeKind = Literal["flow", "level"]
 OutcomeGrain = Literal["hour", "day", "week", "month"]
 # A named, versioned contract for the value of a json key. The service checks
 # every write against it.
@@ -35,8 +41,41 @@ MAX_OUTCOME_DEDUPE_KEY_LENGTH = 200
 MAX_OUTCOME_DIMENSIONS = 8
 MAX_OUTCOME_DIMENSION_VALUE_LENGTH = 64
 OutcomeAggregation = Literal[
-    "sum", "count", "avg", "min", "max", "count_true", "count_false"
+    "sum", "count", "avg", "min", "max", "last", "count_true", "count_false"
 ]
+
+
+def allowed_aggregations(
+    value_type: OutcomeValueType, kind: OutcomeKind, reporting: OutcomeReporting
+) -> list[OutcomeAggregation]:
+    """The reads that mean something for a key. ``avg`` of readings reported for
+    each event depends on how often the plugin reports, so only a level reported
+    by period may average."""
+    if value_type == "boolean":
+        return ["count", "count_true", "count_false"]
+    if value_type != "number":
+        return ["count"]
+    if kind == "flow":
+        return ["sum", "count", "avg", "min", "max"]
+    allowed: list[OutcomeAggregation] = ["last", "min", "max", "count"]
+    if reporting == "periods":
+        allowed.insert(1, "avg")
+    return allowed
+
+
+def check_aggregation(
+    key: str,
+    value_type: OutcomeValueType,
+    kind: OutcomeKind,
+    reporting: OutcomeReporting,
+    operation: OutcomeAggregation,
+) -> None:
+    allowed = allowed_aggregations(value_type, kind, reporting)
+    if operation not in allowed:
+        raise ValueError(
+            f"{operation} does not apply to outcome key {key!r}, a {kind} of type "
+            f"{value_type}. Use one of: {', '.join(allowed)}"
+        )
 
 
 def validate_outcome_payload_size(payload: dict[str, Any]) -> dict[str, Any]:

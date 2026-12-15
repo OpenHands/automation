@@ -3,7 +3,7 @@
 import re
 from datetime import UTC, datetime, timedelta
 
-from openhands.automation.outcome_values import OutcomeGrain, OutcomeSemantics
+from openhands.automation.outcome_values import OutcomeGrain, OutcomeReporting
 from openhands.automation.utils import to_utc, utcnow
 
 
@@ -50,7 +50,7 @@ def parse_period(period: str, grain: OutcomeGrain) -> datetime:
 
 def resolve_effective_at(
     key: str,
-    semantics: OutcomeSemantics,
+    reporting: OutcomeReporting,
     grain: OutcomeGrain | None,
     *,
     period: str | None,
@@ -60,30 +60,31 @@ def resolve_effective_at(
 ) -> datetime:
     """The time a fact counts at, after checking the fields fit the key.
 
-    A ``total`` fact counts at the start of its period. An ``increment`` fact
-    counts at the ``effective_at`` it was sent with, or now.
+    A fact reported by period counts at the start of its period. A fact reported
+    for each event counts at the ``effective_at`` it was sent with, or now.
     """
     now = now or utcnow()
-    if semantics == "total":
+    if reporting == "periods":
         if grain is None:
-            raise ValueError(f"Outcome key {key!r} is a total with no grain")
+            raise ValueError(f"Outcome key {key!r} is reported by period with no grain")
         if period is None:
             _, form, example = _PERIODS[grain]
             raise ValueError(
-                f"Outcome key {key!r} is a total. Send period as {form}, "
+                f"Outcome key {key!r} is reported by period. Send period as {form}, "
                 f"for example {example}"
             )
         if effective_at is not None or dedupe_key is not None:
             raise ValueError(
-                f"Outcome key {key!r} is a total. A later report for the same "
-                "period replaces the earlier one, so effective_at and "
+                f"Outcome key {key!r} is reported by period. A later report for "
+                "the same period replaces the earlier one, so effective_at and "
                 "dedupe_key do not apply"
             )
         counts_at = parse_period(period, grain)
     else:
         if period is not None:
             raise ValueError(
-                f"Outcome key {key!r} is an increment. period applies only to totals"
+                f"Outcome key {key!r} is reported for each event. period applies "
+                "only to a key reported by period"
             )
         try:
             counts_at = to_utc(effective_at) if effective_at is not None else now

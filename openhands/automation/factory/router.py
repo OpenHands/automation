@@ -25,7 +25,11 @@ from openhands.automation.factory.spec_protection import (
 )
 from openhands.automation.models import Automation, AutomationOutcomeValue, Factory
 from openhands.automation.outcome_key_registry import OutcomeKeys
-from openhands.automation.outcome_values import MAX_OUTCOME_KEYS, validate_outcome_key
+from openhands.automation.outcome_values import (
+    CURRENT_OUTCOME_CONTRACT,
+    MAX_OUTCOME_KEYS,
+    validate_outcome_key,
+)
 from openhands.automation.schemas import (
     FactoryCreate,
     FactoryListResponse,
@@ -132,6 +136,19 @@ async def factory_outcome_key_in_use(
 
 def _outcome_keys(factory: Factory) -> dict[str, dict[str, Any]]:
     return dict(factory.outcome_keys or {})
+
+
+def _stored_definition(definition: OutcomeKeyDefinition) -> dict[str, Any]:
+    """The form a key is stored in. The service stamps the current contract."""
+    return definition.model_copy(
+        update={"contract": CURRENT_OUTCOME_CONTRACT}
+    ).model_dump(by_alias=True, exclude_defaults=True)
+
+
+def _same_meaning(a: OutcomeKeyDefinition, b: OutcomeKeyDefinition) -> bool:
+    return a.model_copy(update={"contract": 0}) == b.model_copy(
+        update={"contract": 0}
+    )
 
 
 def _checked_outcome_key(key: str) -> str:
@@ -242,7 +259,7 @@ async def create_factory(
         org_id=user.org_id,
         name=data.name,
         outcome_keys={
-            key: definition.model_dump(by_alias=True, exclude_defaults=True)
+            key: _stored_definition(definition)
             for key, definition in data.outcome_keys.items()
         },
     )
@@ -334,18 +351,18 @@ async def put_factory_outcome_key(
         OutcomeKeys.read({key: keys[key]}).supported.get(key) if key in keys else None
     )
     unreadable = key in keys and current is None
-    if (
-        unreadable or (current is not None and current != data)
-    ) and await factory_outcome_key_in_use(session, factory.id, key):
+    changed = unreadable or (current is not None and not _same_meaning(current, data))
+    if changed and await factory_outcome_key_in_use(session, factory.id, key):
         raise _key_conflict(key)
     if key not in keys and len(keys) >= MAX_OUTCOME_KEYS:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, "Too many outcome keys"
         )
-    keys[key] = data.model_dump(by_alias=True, exclude_defaults=True)
-    factory.outcome_keys = keys
-    await session.flush()
-    await session.refresh(factory)
+    if changed or current is None:
+        keys[key] = _stored_definition(data)
+        factory.outcome_keys = keys
+        await session.flush()
+        await session.refresh(factory)
     count = await _count_live(session, factory.id)
     return factory_response(factory, count)
 

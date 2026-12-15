@@ -37,7 +37,8 @@ from openhands.automation.outcome_shapes import TableColumn, check_table_columns
 from openhands.automation.outcome_values import (
     MAX_OUTCOME_KEYS,
     OutcomeGrain,
-    OutcomeSemantics,
+    OutcomeKind,
+    OutcomeReporting,
     OutcomeShape,
     OutcomeValueType,
     validate_outcome_key,
@@ -1442,21 +1443,32 @@ class OutcomeKeyDefinition(BaseModel):
         default=0,
         strict=True,
         description=(
-            "The contract version of this key. 0, the alpha shape, is the only one "
-            "this release reads. A stored key with no contract is contract 0."
+            "The contract version of this key. 0 is the alpha shape, and a stored "
+            "key with no contract is contract 0. The service writes contract 1. A "
+            "request may send 0 or 1."
         ),
     )
-    semantics: OutcomeSemantics = Field(
-        default="increment",
+    reporting: OutcomeReporting = Field(
+        default="events",
         description=(
-            "increment: every fact counts, which is how keys worked before "
-            "semantics existed. total: a fact is the total for one period, and "
-            "the latest report for a period replaces earlier ones."
+            "How the plugin reports the number. events: one fact for each event, "
+            "and every fact counts. periods: one number for each period, and the "
+            "latest report for a period replaces earlier ones."
+        ),
+    )
+    kind: OutcomeKind = Field(
+        default="flow",
+        description=(
+            "What the number means. flow: an amount that happened, so amounts add "
+            "up over time. level: a reading of how much exists at a time, so "
+            "readings do not add up over time."
         ),
     )
     grain: OutcomeGrain | None = Field(
         default=None,
-        description="The period size of a total. Required for a total, and only then.",
+        description=(
+            "The period size of a key reported by period. Required then, and only then."
+        ),
     )
     shape: OutcomeShape | None = Field(
         default=None,
@@ -1470,23 +1482,37 @@ class OutcomeKeyDefinition(BaseModel):
         description="The columns of a table.v1 key. Required for it, and only then.",
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def refuse_semantics(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "semantics" in data:
+            raise ValueError(
+                "semantics was replaced by reporting and kind. "
+                "A total is reporting: periods"
+            )
+        return data
+
     @field_validator("contract")
     @classmethod
     def check_contract(cls, value: int) -> int:
-        if value != 0:
+        if value not in (0, 1):
             raise ValueError(f"This release does not support contract {value}")
         return value
 
     @model_validator(mode="after")
-    def check_semantics(self) -> "OutcomeKeyDefinition":
+    def check_reporting_and_kind(self) -> "OutcomeKeyDefinition":
         self._check_shape()
-        if self.semantics == "total":
+        if self.kind == "level" and self.value_type != "number":
+            raise ValueError("A level must be a number")
+        if self.reporting == "periods":
             if self.grain is None:
-                raise ValueError("A total needs a grain: hour, day, week or month")
+                raise ValueError(
+                    "A key reported by period needs a grain: hour, day, week or month"
+                )
             if self.value_type != "number":
-                raise ValueError("A total must be a number")
+                raise ValueError("A key reported by period must be a number")
         elif self.grain is not None:
-            raise ValueError("grain applies only to a total")
+            raise ValueError("grain applies only to a key reported by period")
         return self
 
     def _check_shape(self) -> None:
@@ -1496,8 +1522,10 @@ class OutcomeKeyDefinition(BaseModel):
             return
         if self.value_type != "json":
             raise ValueError("A shape applies only to a json key")
-        if self.semantics != "increment":
-            raise ValueError("A key with a shape must use increment semantics")
+        if self.reporting != "events" or self.kind != "flow":
+            raise ValueError(
+                "A key with a shape must be a flow reported for each event"
+            )
         if self.columns is None:
             raise ValueError("A table.v1 key needs columns")
         check_table_columns(self.columns)

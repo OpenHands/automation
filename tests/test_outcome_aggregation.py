@@ -244,7 +244,7 @@ async def test_total_aggregation_keeps_the_latest_report_for_each_period(
     factory = Factory(
         org_id=org_id,
         name="Totals factory",
-        outcome_keys={"t": {"type": "number", "semantics": "total", "grain": "day"}},
+        outcome_keys={"t": {"type": "number", "reporting": "periods", "grain": "day"}},
     )
     async_session.add(factory)
     await async_session.commit()
