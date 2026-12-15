@@ -62,7 +62,7 @@ def _assert_generic_operation_allowed(
         _raise_factory_spec_conflict(resource, identifier)
 
 
-def _assert_generic_automation_operation_allowed(automation: Automation) -> None:
+def assert_generic_automation_operation_allowed(automation: Automation) -> None:
     _assert_generic_operation_allowed(
         "automation",
         managed=is_factory_spec_managed_automation(automation),
@@ -70,33 +70,9 @@ def _assert_generic_automation_operation_allowed(automation: Automation) -> None
     )
 
 
-def _assert_generic_factory_operation_allowed(factory: Factory) -> None:
+def assert_generic_factory_operation_allowed(factory: Factory) -> None:
     _assert_generic_operation_allowed(
         "factory",
         managed=is_factory_spec_managed_factory(factory),
         identifier=factory_spec_identifier_for_factory(factory),
     )
-
-
-def assert_generic_automation_update_allowed(automation: Automation) -> None:
-    _assert_generic_automation_operation_allowed(automation)
-
-
-def assert_generic_automation_delete_allowed(automation: Automation) -> None:
-    _assert_generic_automation_operation_allowed(automation)
-
-
-def assert_generic_factory_update_allowed(factory: Factory) -> None:
-    _assert_generic_factory_operation_allowed(factory)
-
-
-def assert_generic_factory_delete_allowed(factory: Factory) -> None:
-    _assert_generic_factory_operation_allowed(factory)
-
-
-def assert_generic_factory_detach_allowed(
-    factory: Factory,
-    automation: Automation,
-) -> None:
-    _assert_generic_automation_operation_allowed(automation)
-    _assert_generic_factory_operation_allowed(factory)
