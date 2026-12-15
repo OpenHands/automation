@@ -532,63 +532,6 @@ def with_current_preset_runner(tarball_bytes: bytes) -> bytes:
     return _replace_files_in_tarball(tarball_bytes, files) or tarball_bytes
 
 
-# The user content a prompt preset tarball carries; everything else in it is the
-# service's runner, which a capped run always takes from this release.
-_PROMPT_PRESET_USER_FILES = ("prompt.txt", "repos_config.json")
-# The entrypoint and setup script a capped run must have. Capped runs are cloud
-# only, so the POSIX layout.
-STOCK_PROMPT_ENTRYPOINT = ".venv/bin/python main.py"
-STOCK_PROMPT_SETUP_SCRIPT = "setup.sh"
-
-
-def stock_prompt_tarball(tarball_bytes: bytes) -> bytes | None:
-    """Rebuild a prompt preset tarball from the stock runner, or None.
-
-    A capped run's conversation is verified before the runner starts, so the
-    runner must be the service's own: one that attaches to that conversation.
-    Unlike ``with_current_preset_runner``, which copies every other member
-    through, this keeps only the user's content (``prompt.txt`` and
-    ``repos_config.json``) and adds the current runner files, so no member of
-    the stored archive (a module that shadows an import, a replaced hook) runs.
-    None when the archive is not a prompt preset: no ``prompt.txt``, no prompt
-    runner ``main.py``, or content that is not UTF-8 text.
-    """
-    try:
-        with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tar:
-            members = {m.name: m for m in tar.getmembers() if m.isfile()}
-            if "prompt.txt" not in members or "main.py" not in members:
-                return None
-            main = tar.extractfile(members["main.py"])
-            head = main.read(64) if main is not None else b""
-            prompt_prefixes = tuple(
-                prefix for prefix, kind in _PRESET_RUNNER_KINDS if kind == "prompt"
-            )
-            if not head.startswith(prompt_prefixes):
-                return None
-            user_files: dict[str, str] = {}
-            for name in _PROMPT_PRESET_USER_FILES:
-                if name not in members:
-                    continue
-                extracted = tar.extractfile(members[name])
-                user_files[name] = (
-                    extracted.read() if extracted is not None else b""
-                ).decode("utf-8")
-    except (tarfile.TarError, OSError, EOFError, UnicodeDecodeError):
-        return None
-
-    preset_files = _load_prompt_preset_files()
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
-        for name in ("main.py", "outcome_prompt.py", "finish_tool_hook.py"):
-            _add_file_to_tar(tar, name, preset_files[name])
-        _add_file_to_tar(
-            tar, STOCK_PROMPT_SETUP_SCRIPT, preset_files["setup.sh"], mode=0o755
-        )
-        for name, content in user_files.items():
-            _add_file_to_tar(tar, name, content)
-    return buffer.getvalue()
-
-
 def _delete_storage_object_best_effort(
     file_store: FileStore, storage_path: str
 ) -> None:

@@ -76,12 +76,7 @@ from openhands.automation.plugin_specs import (
     plugin_secret_names,
     runtime_metadata_env,
 )
-from openhands.automation.preset_router import (
-    STOCK_PROMPT_ENTRYPOINT,
-    STOCK_PROMPT_SETUP_SCRIPT,
-    stock_prompt_tarball,
-    with_current_preset_runner,
-)
+from openhands.automation.preset_router import with_current_preset_runner
 from openhands.automation.subjects import conversation_id_for, service_account_id_of
 from openhands.automation.telemetry import (
     capture_automation_event,
@@ -370,18 +365,6 @@ def _budget_mode_conflict(
             "events reach an existing conversation"
         )
     return None
-
-
-async def _capped_prompt_tarball(
-    automation: Automation,
-    session_factory: async_sessionmaker[AsyncSession],
-) -> bytes | None:
-    """The stock runner with the automation's prompt, or None if not a preset."""
-    upload_id = parse_internal_upload_id(automation.tarball_path)
-    assert upload_id is not None  # _budget_mode_conflict checked it
-    async with session_factory() as session:
-        stored = await _download_internal_tarball(upload_id, automation.org_id, session)
-    return stock_prompt_tarball(stored)
 
 
 def _repository_split(
@@ -1148,39 +1131,8 @@ async def _execute_run(
     effective_timeout = resolve_automation_timeout_seconds(automation.timeout)
 
     # A capped run must run capped or not at all: fail before any
-    # preflight or sandbox when the cap cannot be applied and verified here,
-    # or its tarball is not a prompt preset the stock runner can replace.
+    # preflight or sandbox when the cap cannot be applied here.
     budget_conflict = _budget_mode_conflict(automation, run, backend)
-    capped_tarball: bytes | None = None
-    if (
-        run.max_budget_per_run is not None
-        and budget_conflict is None
-        and (automation.preset_metadata or {}).get("preset_type") == "prompt"
-        and parse_internal_upload_id(automation.tarball_path) is not None
-        and automation.entrypoint == STOCK_PROMPT_ENTRYPOINT
-        and automation.setup_script_path == STOCK_PROMPT_SETUP_SCRIPT
-    ):
-        try:
-            capped_tarball = await _capped_prompt_tarball(automation, session_factory)
-        except Exception as exc:
-            logger.error(
-                "Could not read the capped run's tarball: %s", exc, extra=_log_ctx()
-            )
-            await _fail(
-                f"Could not read the automation's tarball: {exc}",
-                status_detail=run_status_detail_from_exception(
-                    exc,
-                    phase=RunStatusPhase.DISPATCH,
-                    source="automation_service",
-                    operation="prepare_tarball",
-                ),
-            )
-            return
-        if capped_tarball is None:
-            budget_conflict = (
-                "max_budget_per_run needs a prompt preset tarball; this "
-                "automation's tarball is not one"
-            )
     if budget_conflict:
         logger.error(
             "Capped run cannot be dispatched: %s", budget_conflict, extra=_log_ctx()
@@ -1663,14 +1615,6 @@ async def _execute_run(
                 "Plugin automation payload built (%d bytes) and %d plugin(s) fetched",
                 len(tarball_source),
                 len(fetched_plugins),
-                extra=_log_ctx(sandbox_id=ctx.sandbox_id),
-            )
-        elif capped_tarball is not None:
-            # Built before the sandbox: the stock runner and the user's prompt.
-            tarball_source = capped_tarball
-            logger.info(
-                "Capped run uses the stock prompt runner (%d bytes)",
-                len(capped_tarball),
                 extra=_log_ctx(sandbox_id=ctx.sandbox_id),
             )
         elif is_http_url(tarball_path):

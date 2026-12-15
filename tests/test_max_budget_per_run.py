@@ -35,12 +35,7 @@ from openhands.automation.models import (
     AutomationRunStatus,
     AutomationState,
 )
-from openhands.automation.preset_router import (
-    CreatePromptAutomationRequest,
-    _generate_plugin_tarball,
-    _generate_tarball,
-    stock_prompt_tarball,
-)
+from openhands.automation.preset_router import CreatePromptAutomationRequest
 from openhands.automation.schemas import (
     MAX_BUDGET_PER_RUN_CONTINUE_CONVERSATION_ERROR,
     UpdateAutomationRequest,
@@ -56,8 +51,6 @@ from openhands.automation.utils.run import create_pending_run
 from openhands.automation.utils.tarball_validation import build_internal_url
 from openhands.automation.utils.webhook import create_automation_run
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
-from openhands.sdk.plugin import PluginSource
-from openhands.workspace import RepoSource
 
 
 TEST_USER_ID = uuid.UUID("12345678-1234-5678-1234-567812345678")
@@ -600,56 +593,13 @@ def _tar_files(tarball: bytes) -> dict[str, str]:
         }
 
 
-class TestStockRunner:
-    def test_keeps_only_the_prompt_and_repositories(self):
-        stored = _tar_files(
-            _generate_tarball("hi", [RepoSource(url="https://github.com/a/b")])
-        )
-        stored.update({"json.py": "raise SystemExit", "finish_tool_hook.py": "x"})
-
-        rebuilt = stock_prompt_tarball(_tar(stored))
-
-        assert rebuilt is not None
-        files = _tar_files(rebuilt)
-        assert set(files) == {
-            "main.py",
-            "outcome_prompt.py",
-            "finish_tool_hook.py",
-            "setup.sh",
-            "prompt.txt",
-            "repos_config.json",
-        }
-        assert files["prompt.txt"] == "hi"
-        assert files["repos_config.json"] == stored["repos_config.json"]
-        assert files["finish_tool_hook.py"] != "x"
-        assert files["main.py"] == _tar_files(_generate_tarball("hi"))["main.py"]
-
-    @pytest.mark.parametrize(
-        "stored",
-        [
-            _tar({"main.py": "print('mine')\n", "prompt.txt": "hi"}),
-            _tar({"run.sh": "echo"}),
-            b"not a tarball",
-        ],
-        ids=["custom-main", "no-preset-files", "not-a-tarball"],
-    )
-    def test_anything_but_a_prompt_preset_is_refused(self, stored):
-        assert stock_prompt_tarball(stored) is None
-
-    def test_a_plugin_preset_is_refused(self):
-        stored = _generate_plugin_tarball(
-            [PluginSource(source="github:acme/plugin")], "hi", []
-        )
-        assert stock_prompt_tarball(stored) is None
-
+class TestBudgetDispatchGate:
     @pytest.mark.asyncio
     async def test_a_prompt_draft_passes_the_dispatch_gate(self, monkeypatch):
-        """The draft's hidden test-run automation is a stock prompt preset."""
-        written: dict[str, bytes] = {}
+        """The draft's hidden test-run automation can carry a run budget."""
         upload_path = build_internal_url(uuid.uuid4())
 
         async def write(**kwargs: Any) -> str:
-            written["tarball"] = kwargs["tarball_content"]
             return upload_path
 
         monkeypatch.setattr(
@@ -685,7 +635,6 @@ class TestStockRunner:
         )
         backend = cast(Any, SimpleNamespace(is_local_mode=False))
         assert _budget_mode_conflict(automation, run, backend) is None
-        assert stock_prompt_tarball(written["tarball"]) is not None
 
 
 # --- Git sync ---------------------------------------------------------------

@@ -43,8 +43,6 @@ from openhands.automation.models import (
     AutomationRunStatus,
 )
 from openhands.automation.preset_router import (
-    STOCK_PROMPT_ENTRYPOINT,
-    STOCK_PROMPT_SETUP_SCRIPT,
     _generate_plugin_tarball,
     _generate_tarball,
 )
@@ -1002,8 +1000,8 @@ class TestExecuteRunStartsTheConversation:
         return {
             "preset_metadata": {"preset_type": "prompt", "prompt": "hi"},
             "tarball_path": build_internal_url(uuid.uuid4()),
-            "entrypoint": STOCK_PROMPT_ENTRYPOINT,
-            "setup_script_path": STOCK_PROMPT_SETUP_SCRIPT,
+            "entrypoint": ".venv/bin/python main.py",
+            "setup_script_path": "setup.sh",
             "max_budget_per_run": 2.5,
             **overrides,
         }
@@ -1489,100 +1487,6 @@ class TestExecuteRunStartsTheConversation:
         mock_execute.assert_awaited_once()
         env_vars = mock_execute.await_args.kwargs["env_vars"]
         assert env_vars["AUTOMATION_MAX_BUDGET_PER_RUN"] == "2.5"
-
-    @pytest.mark.parametrize(
-        "stored",
-        [
-            _tarball({"main.py": "print('mine')\n", "prompt.txt": "hi"}),
-            _tarball({"run.sh": "echo mine"}),
-            b"not a tarball",
-        ],
-        ids=["custom-main", "no-preset-files", "not-a-tarball"],
-    )
-    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
-    async def test_a_capped_run_with_a_spoofed_preset_fails_before_a_sandbox(
-        self,
-        mock_execute,
-        stored,
-        stored_tarball,
-        async_session_factory,
-        mock_settings,
-        mock_client,
-    ):
-        """``preset_metadata`` says prompt, but the upload is custom code."""
-        stored_tarball.return_value = stored
-        run = await self._run(async_session_factory, **self._stock_prompt())
-        backend = self._backend(None)
-
-        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
-            await _execute_run(run, mock_settings, async_session_factory, mock_client)
-
-        stored_tarball.assert_awaited_once()
-        backend.get_execution_context.assert_not_awaited()
-        backend.start_conversation.assert_not_awaited()
-        mock_execute.assert_not_awaited()
-        reloaded = await self._reload(async_session_factory, run.id)
-        assert reloaded.status == AutomationRunStatus.FAILED
-        detail = cast(dict, reloaded.status_detail)
-        assert detail["code"] == "budget_unsupported_mode"
-        assert detail["transient"] is False
-
-    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
-    async def test_an_unreadable_capped_tarball_fails_before_a_sandbox(
-        self,
-        mock_execute,
-        stored_tarball,
-        async_session_factory,
-        mock_settings,
-        mock_client,
-    ):
-        stored_tarball.side_effect = RuntimeError("storage unavailable")
-        run = await self._run(async_session_factory, **self._stock_prompt())
-        backend = self._backend(None)
-
-        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
-            await _execute_run(run, mock_settings, async_session_factory, mock_client)
-
-        backend.get_execution_context.assert_not_awaited()
-        mock_execute.assert_not_awaited()
-        reloaded = await self._reload(async_session_factory, run.id)
-        assert reloaded.status == AutomationRunStatus.FAILED
-        detail = cast(dict, reloaded.status_detail)
-        assert detail["operation"] == "prepare_tarball"
-
-    @patch("openhands.automation.dispatcher.verify_agent_server_budget_capability")
-    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
-    async def test_a_capped_run_drops_every_other_member_of_its_tarball(
-        self,
-        mock_execute,
-        mock_verify,
-        stored_tarball,
-        async_session_factory,
-        mock_settings,
-        mock_client,
-    ):
-        """A module that shadows an import or a replaced hook never runs."""
-        stored_tarball.return_value = _with_members(
-            _generate_tarball("hi"),
-            {"json.py": "raise SystemExit('shadowed')", "finish_tool_hook.py": "x"},
-        )
-        mock_execute.return_value = MagicMock(
-            success=True, bash_command_id="cmd-1", error=None
-        )
-        run = await self._run(async_session_factory, **self._stock_prompt())
-        backend = self._backend(
-            StartedConversation(
-                conversation_id=CONVERSATION_ID, agent_profile_id=PROFILE_ID
-            )
-        )
-
-        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
-            await _execute_run(run, mock_settings, async_session_factory, mock_client)
-
-        sent = mock_execute.await_args.kwargs["tarball_source"]
-        assert "json.py" not in _tar_names(sent)
-        assert _tar_text(sent, "finish_tool_hook.py") != "x"
-        assert _tar_text(sent, "prompt.txt") == "hi"
 
     @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
     async def test_an_uncapped_custom_runner_is_unchanged(
