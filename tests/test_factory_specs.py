@@ -1,8 +1,6 @@
 import asyncio
 import json
-import os
 import shutil
-import subprocess
 import uuid
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -36,7 +34,7 @@ from openhands.automation.models import (
 )
 from openhands.automation.utils import utcnow
 from openhands.automation.utils.change_events import bind_request
-from tests.private_git_server import make_bare_repo
+from tests.private_git_server import _git, make_bare_repo
 
 
 @pytest.fixture
@@ -355,6 +353,25 @@ async def test_preflight_factory_spec_rejects_nul_in_factory_description(tmp_pat
     assert "NUL" in response.errors[0].message
 
 
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_warns_about_other_description_spelling(
+    tmp_path,
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_automation_plugin(repo, "member")
+    factory = _write_factory_plugin(repo, _one_member_factory_manifest())
+    (factory / "Factory.md").write_text("# Title\n")
+
+    response = await _preflight_one_member_factory(repo, factory)
+
+    assert response.valid is True, response.errors
+    assert response.factory is not None
+    assert response.factory.description is None
+    assert len(response.warnings) == 1
+    assert response.warnings[0].startswith("Factory.md is ignored")
+
+
 def test_load_factory_description_checks_size_before_reading(tmp_path, monkeypatch):
     path = tmp_path / "Factory.MD"
     path.write_bytes(b"a" * (FACTORY_DESCRIPTION_MAX_BYTES + 1))
@@ -370,49 +387,32 @@ def test_load_factory_description_checks_size_before_reading(tmp_path, monkeypat
     assert exc_info.value.errors[0].code == "factory_description_too_large"
 
 
-def _git(repo: Path, *args: str) -> str:
-    env = {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "OpenHands Test",
-        "GIT_AUTHOR_EMAIL": "openhands@example.com",
-        "GIT_COMMITTER_NAME": "OpenHands Test",
-        "GIT_COMMITTER_EMAIL": "openhands@example.com",
-    }
-    result = subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        check=True,
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip()
-
-
 @pytest.mark.asyncio
 async def test_preflight_factory_description_tracks_resolved_git_refs(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
-    _git(repo, "init")
+    _git("init", cwd=repo)
+    _git("config", "user.name", "OpenHands Test", cwd=repo)
+    _git("config", "user.email", "openhands@example.com", cwd=repo)
     _write_automation_plugin(repo, "member")
     factory = _write_factory_plugin(
         repo,
         _one_member_factory_manifest(),
         factory_md="# Version one\n",
     )
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "version one")
-    first_ref = _git(repo, "rev-parse", "HEAD")
+    _git("add", ".", cwd=repo)
+    _git("commit", "-m", "version one", cwd=repo)
+    first_ref = _git("rev-parse", "HEAD", cwd=repo)
 
     (factory / "Factory.MD").write_text("# Version two\n")
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "version two")
-    second_ref = _git(repo, "rev-parse", "HEAD")
+    _git("add", ".", cwd=repo)
+    _git("commit", "-m", "version two", cwd=repo)
+    second_ref = _git("rev-parse", "HEAD", cwd=repo)
 
     (factory / "Factory.MD").unlink()
-    _git(repo, "add", ".")
-    _git(repo, "commit", "-m", "remove description")
-    removed_ref = _git(repo, "rev-parse", "HEAD")
+    _git("add", ".", cwd=repo)
+    _git("commit", "-m", "remove description", cwd=repo)
+    removed_ref = _git("rev-parse", "HEAD", cwd=repo)
 
     source = f"file://{repo}"
     first = await _preflight_one_member_factory(

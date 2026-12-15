@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import stat
 import tempfile
@@ -363,46 +364,37 @@ def _check_kind(
 def load_factory_description_markdown(plugin_root: Path) -> str | None:
     """Read a factory plugin's optional root Factory.MD file."""
     factory_description_path = plugin_root / FACTORY_DESCRIPTION_FILENAME
-    try:
-        file_stat = factory_description_path.lstat()
-    except FileNotFoundError:
+    # Match the exact name, also on case-insensitive disks.
+    if FACTORY_DESCRIPTION_FILENAME not in os.listdir(plugin_root):
         logger.info(
             "No %s in the factory plugin; the factory has no description",
             FACTORY_DESCRIPTION_FILENAME,
         )
         return None
-    except OSError as exc:
-        raise FactorySpecError(
-            FactorySpecPreflightError(
-                code="factory_description_unreadable",
-                location=FACTORY_DESCRIPTION_FILENAME,
-                message="Factory.MD exists but cannot be inspected.",
-                hint="Make Factory.MD a readable UTF-8 markdown file.",
-            )
-        ) from exc
-    if not stat.S_ISREG(file_stat.st_mode):
-        raise FactorySpecError(
-            FactorySpecPreflightError(
-                code="factory_description_unreadable",
-                location=FACTORY_DESCRIPTION_FILENAME,
-                message="Factory.MD exists but is not a regular text file.",
-                hint="Make Factory.MD a readable UTF-8 markdown file.",
-            )
-        )
-    if file_stat.st_size > FACTORY_DESCRIPTION_MAX_BYTES:
-        raise FactorySpecError(
-            FactorySpecPreflightError(
-                code="factory_description_too_large",
-                location=FACTORY_DESCRIPTION_FILENAME,
-                message=(
-                    "Factory.MD exceeds the 64 KiB limit "
-                    f"({file_stat.st_size} bytes > "
-                    f"{FACTORY_DESCRIPTION_MAX_BYTES} bytes)."
-                ),
-                hint="Shorten Factory.MD to 64 KiB or less.",
-            )
-        )
     try:
+        file_stat = factory_description_path.lstat()
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise FactorySpecError(
+                FactorySpecPreflightError(
+                    code="factory_description_unreadable",
+                    location=FACTORY_DESCRIPTION_FILENAME,
+                    message="Factory.MD exists but is not a regular text file.",
+                    hint="Make Factory.MD a readable UTF-8 markdown file.",
+                )
+            )
+        if file_stat.st_size > FACTORY_DESCRIPTION_MAX_BYTES:
+            raise FactorySpecError(
+                FactorySpecPreflightError(
+                    code="factory_description_too_large",
+                    location=FACTORY_DESCRIPTION_FILENAME,
+                    message=(
+                        "Factory.MD exceeds the 64 KiB limit "
+                        f"({file_stat.st_size} bytes > "
+                        f"{FACTORY_DESCRIPTION_MAX_BYTES} bytes)."
+                    ),
+                    hint="Shorten Factory.MD to 64 KiB or less.",
+                )
+            )
         data = factory_description_path.read_bytes()
     except OSError as exc:
         raise FactorySpecError(
@@ -431,10 +423,21 @@ def load_factory_description_markdown(plugin_root: Path) -> str | None:
                 code="factory_description_unreadable",
                 location=FACTORY_DESCRIPTION_FILENAME,
                 message="Factory.MD must not contain NUL characters.",
-                hint="Save Factory.MD as UTF-8 markdown text.",
+                hint="Remove the NUL characters from Factory.MD.",
             )
         )
     return text
+
+
+def _factory_description_name_warnings(plugin_root: Path) -> list[str]:
+    """Warn about files that differ from Factory.MD only in case."""
+    return [
+        f"{name} is ignored: the factory description is read only from "
+        f"{FACTORY_DESCRIPTION_FILENAME}, and the name is case-sensitive."
+        for name in sorted(os.listdir(plugin_root))
+        if name != FACTORY_DESCRIPTION_FILENAME
+        and name.casefold() == FACTORY_DESCRIPTION_FILENAME.casefold()
+    ]
 
 
 def _fetch_factory(
@@ -839,6 +842,10 @@ async def _fill_response(
         except FactorySpecError as exc:
             description = None
             response.errors += list(exc.errors)
+        if description is None:
+            response.warnings += await asyncio.to_thread(
+                _factory_description_name_warnings, checked.path
+            )
         manifest = _factory_manifest(checked.manifest)
         response.factory = FactoryPluginPreview(
             source=plugin.source,
