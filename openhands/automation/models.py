@@ -101,6 +101,8 @@ class Factory(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     org_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    spec_identifier: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    spec_metadata: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     # key -> {"type": ...}; the object leaves room for more fields per key.
     outcome_keys: Mapped[dict[str, dict[str, Any]]] = mapped_column(
         JSON, nullable=False, default=dict, server_default=text("'{}'")
@@ -138,10 +140,21 @@ class Factory(Base):
         return spec.get("shape"), spec.get("columns")
 
 
+Index(
+    "ix_factories_spec_identifier",
+    Factory.org_id,
+    Factory.spec_identifier,
+    unique=True,
+)
+
+
 class Automation(Base):
     """An automation definition: what to run and when to trigger it."""
 
     __tablename__ = "automations"
+    __table_args__ = (
+        Index("ix_automations_factory_member", "factory_id", "factory_spec_member_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
@@ -190,6 +203,11 @@ class Automation(Base):
     # Profile IDs belong to the configured Agent Server, not to this database.
     agent_profile_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
 
+    # Hard ceiling in USD on the accumulated LLM cost of each run's fresh
+    # conversation. NULL means no cap. The agent server checks it after every
+    # agent step, so the final step can overshoot.
+    max_budget_per_run: Mapped[float | None] = mapped_column(Float, nullable=True)
+
     # Executable plugin-backed automation spec. When set, the dispatcher fetches
     # the plugin source at run time and packages it as the run tarball.
     plugin_spec: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
@@ -221,6 +239,12 @@ class Automation(Base):
         ForeignKey("factories.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
+    )
+    factory_spec_member_id: Mapped[str | None] = mapped_column(
+        String(100), nullable=True
+    )
+    factory_spec_metadata: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
     )
 
     # Path to SDK code tarball (e.g., S3 or GCS URL)
@@ -459,6 +483,11 @@ class AutomationRun(Base):
     # NULL means "unknown" — e.g. runs that predate cost tracking, or that were
     # force-terminated by the watchdog / cancelled so no callback ever fired.
     cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+    # The automation's max_budget_per_run when the run was created, so a PATCH
+    # while the run waits for dispatch cannot change or drop the cap it runs
+    # with. NULL means the run is uncapped.
+    max_budget_per_run: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     # Pre-computed deadline: started_at + max_duration. Set when transitioning
     # to RUNNING, used by the staleness watchdog for efficient indexed queries.

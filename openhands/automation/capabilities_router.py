@@ -28,7 +28,7 @@ from openhands.automation.event_schemas.catalog import (
     pattern_can_match,
     supported_event_patterns,
 )
-from openhands.automation.factory_router import authorize_factory_change
+from openhands.automation.factory.router import authorize_factory_change
 from openhands.automation.filter_eval import FilterFunctions
 from openhands.automation.providers import builtin_sources
 from openhands.automation.scheduler import POLL_INTERVAL_SECONDS
@@ -144,6 +144,10 @@ async def get_capabilities(
         features.append("webhookDelivery")
     if config.kv.enabled:
         features.extend(["kvStore", "outcomes"])
+    # Runs with max_budget_per_run fail closed unless their agent server
+    # advertises the conversation budget contract. Prompt presets pass it to
+    # the conversation they start; custom SDK code receives it in the run env.
+    features.append("maxBudgetPerRun")
 
     return CapabilitiesResponse(
         ready=True,
