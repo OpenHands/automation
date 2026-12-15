@@ -315,6 +315,8 @@ async def execute_in_context(
     sandbox_id: str | None = None,
     setup_script_path: str | None = None,
     remove_work_dir_on_exit: bool = False,
+    *,
+    timeout_is_resolved: bool = False,
 ) -> DispatchResult:
     """Execute automation code in an existing execution context.
 
@@ -349,7 +351,8 @@ async def execute_in_context(
     Returns:
         DispatchResult with success status
     """
-    timeout = resolve_automation_timeout_seconds(timeout)
+    if not timeout_is_resolved or timeout is None:
+        timeout = resolve_automation_timeout_seconds(timeout)
 
     env_vars = dict(env_vars) if env_vars else {}
 
