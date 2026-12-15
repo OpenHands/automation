@@ -34,20 +34,11 @@ def _raise_factory_spec_conflict(resource: FactorySpecResource) -> NoReturn:
     )
 
 
-def _assert_generic_operation_allowed(
-    resource: FactorySpecResource, *, managed: bool
-) -> None:
-    if managed:
-        _raise_factory_spec_conflict(resource)
+def assert_direct_automation_edit_allowed(automation: Automation) -> None:
+    if is_factory_spec_managed_automation(automation):
+        _raise_factory_spec_conflict("automation")
 
 
-def assert_generic_automation_operation_allowed(automation: Automation) -> None:
-    _assert_generic_operation_allowed(
-        "automation", managed=is_factory_spec_managed_automation(automation)
-    )
-
-
-def assert_generic_factory_operation_allowed(factory: Factory) -> None:
-    _assert_generic_operation_allowed(
-        "factory", managed=is_factory_spec_managed_factory(factory)
-    )
+def assert_direct_factory_edit_allowed(factory: Factory) -> None:
+    if is_factory_spec_managed_factory(factory):
+        _raise_factory_spec_conflict("factory")
