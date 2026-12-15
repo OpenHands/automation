@@ -22,7 +22,9 @@ from openhands.automation.auth import (
 from openhands.automation.db import get_session, set_sqlite_mode, using_sqlite
 from openhands.automation.factory.specs import (
     FACTORY_DESCRIPTION_MAX_BYTES,
+    FactorySpecError,
     FactorySpecPreflightRequest,
+    load_factory_description_markdown,
     preflight_factory_spec,
 )
 from openhands.automation.models import (
@@ -332,6 +334,40 @@ async def test_preflight_factory_spec_rejects_invalid_factory_description_text(
     assert response.errors[0].location == "Factory.MD"
     assert "UTF-8" in response.errors[0].message
     assert "codec" not in response.errors[0].message
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_rejects_nul_in_factory_description(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_automation_plugin(repo, "member")
+    factory = _write_factory_plugin(
+        repo,
+        _one_member_factory_manifest(),
+        factory_md="# Title\n".encode("utf-16-le"),
+    )
+
+    response = await _preflight_one_member_factory(repo, factory)
+
+    assert response.valid is False
+    assert response.errors[0].code == "factory_description_unreadable"
+    assert response.errors[0].location == "Factory.MD"
+    assert "NUL" in response.errors[0].message
+
+
+def test_load_factory_description_checks_size_before_reading(tmp_path, monkeypatch):
+    path = tmp_path / "Factory.MD"
+    path.write_bytes(b"a" * (FACTORY_DESCRIPTION_MAX_BYTES + 1))
+
+    def read_bytes(self):
+        raise AssertionError("read before the size check")
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+
+    with pytest.raises(FactorySpecError) as exc_info:
+        load_factory_description_markdown(tmp_path)
+
+    assert exc_info.value.errors[0].code == "factory_description_too_large"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -1233,6 +1269,23 @@ async def test_install_factory_spec_edited_local_folder_conflicts(
     plugin = json.loads(plugin_json.read_text())
     plugin["factory"]["automations"].pop()
     plugin_json.write_text(json.dumps(plugin))
+
+    second = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 409, second.text
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_edited_local_description_conflicts(
+    async_client, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    _repo, factory, body = _single_repo_factory(tmp_path, factory_md="old\n")
+    first = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+    (factory / "Factory.MD").write_text("new\n")
 
     second = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
 

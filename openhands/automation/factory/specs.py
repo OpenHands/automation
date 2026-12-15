@@ -382,6 +382,19 @@ def load_factory_description_markdown(plugin_root: Path) -> str | None:
                 hint="Make Factory.MD a readable UTF-8 markdown file.",
             )
         )
+    if file_stat.st_size > FACTORY_DESCRIPTION_MAX_BYTES:
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="factory_description_too_large",
+                location=FACTORY_DESCRIPTION_FILENAME,
+                message=(
+                    "Factory.MD exceeds the 64 KiB limit "
+                    f"({file_stat.st_size} bytes > "
+                    f"{FACTORY_DESCRIPTION_MAX_BYTES} bytes)."
+                ),
+                hint="Shorten Factory.MD to 64 KiB or less.",
+            )
+        )
     try:
         data = path.read_bytes()
     except OSError as exc:
@@ -393,20 +406,8 @@ def load_factory_description_markdown(plugin_root: Path) -> str | None:
                 hint="Make Factory.MD a readable UTF-8 markdown file.",
             )
         ) from exc
-    if len(data) > FACTORY_DESCRIPTION_MAX_BYTES:
-        raise FactorySpecError(
-            FactorySpecPreflightError(
-                code="factory_description_too_large",
-                location=FACTORY_DESCRIPTION_FILENAME,
-                message=(
-                    "Factory.MD exceeds the 64 KiB limit "
-                    f"({len(data)} bytes > {FACTORY_DESCRIPTION_MAX_BYTES} bytes)."
-                ),
-                hint="Shorten Factory.MD to 64 KiB or less.",
-            )
-        )
     try:
-        return data.decode("utf-8")
+        text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise FactorySpecError(
             FactorySpecPreflightError(
@@ -416,6 +417,17 @@ def load_factory_description_markdown(plugin_root: Path) -> str | None:
                 hint="Save Factory.MD as UTF-8 markdown text.",
             )
         ) from exc
+    # Valid UTF-8, but Postgres text columns cannot store it.
+    if "\x00" in text:
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="factory_description_unreadable",
+                location=FACTORY_DESCRIPTION_FILENAME,
+                message="Factory.MD must not contain NUL characters.",
+                hint="Save Factory.MD as UTF-8 markdown text.",
+            )
+        )
+    return text
 
 
 def _fetch_factory(
