@@ -2,29 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, NoReturn
 
 from fastapi import HTTPException, status
 
 from openhands.automation.models import Automation, Factory
 
 
-def factory_spec_identifier_for_factory(factory: Factory) -> str | None:
-    if factory.spec_identifier:
-        return factory.spec_identifier
-    metadata = factory.spec_metadata if isinstance(factory.spec_metadata, dict) else {}
-    identifier = metadata.get("identifier")
-    return identifier if isinstance(identifier, str) and identifier else None
-
-
-def factory_spec_identifier_for_automation(automation: Automation) -> str | None:
-    metadata = (
-        automation.factory_spec_metadata
-        if isinstance(automation.factory_spec_metadata, dict)
-        else {}
-    )
-    identifier = metadata.get("identifier")
-    return identifier if isinstance(identifier, str) and identifier else None
+FactorySpecResource = Literal["automation", "factory"]
 
 
 def is_factory_spec_managed_factory(factory: Factory) -> bool:
@@ -38,17 +23,11 @@ def is_factory_spec_managed_automation(automation: Automation) -> bool:
     )
 
 
-FactorySpecResource = Literal["automation", "factory"]
-
-
-def _raise_factory_spec_conflict(
-    resource: FactorySpecResource, identifier: str | None
-) -> None:
-    identifier = identifier or "unknown"
+def _raise_factory_spec_conflict(resource: FactorySpecResource) -> NoReturn:
     raise HTTPException(
         status_code=status.HTTP_409_CONFLICT,
         detail=(
-            f"This {resource} is managed by factory spec {identifier}. "
+            f"This {resource} is managed by a factory spec. "
             f"Update the factory spec instance instead of editing this {resource} "
             "directly."
         ),
@@ -56,23 +35,19 @@ def _raise_factory_spec_conflict(
 
 
 def _assert_generic_operation_allowed(
-    resource: FactorySpecResource, *, managed: bool, identifier: str | None
+    resource: FactorySpecResource, *, managed: bool
 ) -> None:
     if managed:
-        _raise_factory_spec_conflict(resource, identifier)
+        _raise_factory_spec_conflict(resource)
 
 
 def assert_generic_automation_operation_allowed(automation: Automation) -> None:
     _assert_generic_operation_allowed(
-        "automation",
-        managed=is_factory_spec_managed_automation(automation),
-        identifier=factory_spec_identifier_for_automation(automation),
+        "automation", managed=is_factory_spec_managed_automation(automation)
     )
 
 
 def assert_generic_factory_operation_allowed(factory: Factory) -> None:
     _assert_generic_operation_allowed(
-        "factory",
-        managed=is_factory_spec_managed_factory(factory),
-        identifier=factory_spec_identifier_for_factory(factory),
+        "factory", managed=is_factory_spec_managed_factory(factory)
     )
