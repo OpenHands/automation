@@ -1,0 +1,415 @@
+"""Rules a factory spec preflight applies to what the factory author wrote."""
+
+import json
+import threading
+from pathlib import Path
+
+import pytest
+
+from openhands.automation import plugin_specs
+from openhands.automation.factory import specs as factory_specs
+from openhands.automation.factory.specs import (
+    FactorySpecPreflightRequest,
+    FactorySpecPreflightResponse,
+    preflight_factory_spec,
+)
+from tests.private_git_server import PrivateGitServer, make_bare_repo
+
+
+CRON = {"type": "cron", "schedule": "0 9 * * *"}
+TOKEN = "ghp_test_token"
+
+
+def _factory(automations: list[dict], inputs_schema: dict | None = None) -> str:
+    factory: dict = {
+        "schema_version": "openhands.factory.plugin.v1",
+        "automations": automations,
+    }
+    if inputs_schema is not None:
+        factory["inputs_schema"] = inputs_schema
+    return json.dumps({"name": "factory", "version": "0.1.0", "factory": factory})
+
+
+def _automation(config_schema: dict | None = None, **extra) -> dict:
+    return {
+        "schema_version": "openhands.automation.plugin.v1",
+        "entrypoint": {"command": "python3 main.py"},
+        "config_schema": config_schema or {"type": "object"},
+        **extra,
+    }
+
+
+def _plugin(config_schema: dict | None = None, **extra) -> str:
+    automation = _automation(config_schema, **extra)
+    return json.dumps({"name": "member", "version": "0.1.0", "automation": automation})
+
+
+def _member(member_id: str = "m", **extra) -> dict:
+    return {"id": member_id, "plugin": {"repo_path": "m"}, "trigger": CRON, **extra}
+
+
+async def _preflight_files(
+    root: Path, files: dict[str, str], inputs: dict | None = None
+) -> FactorySpecPreflightResponse:
+    for relative, content in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    return await preflight_factory_spec(
+        FactorySpecPreflightRequest.model_validate(
+            {
+                "plugin": {"source": str(root), "repo_path": "factory"},
+                "inputs": inputs or {},
+            }
+        )
+    )
+
+
+async def _preflight_member(
+    root: Path,
+    member: dict,
+    plugin: str,
+    *,
+    inputs_schema: dict | None = None,
+    inputs: dict | None = None,
+) -> FactorySpecPreflightResponse:
+    files = {
+        "factory/.plugin/plugin.json": _factory([member], inputs_schema),
+        "m/.plugin/plugin.json": plugin,
+    }
+    return await _preflight_files(root, files, inputs)
+
+
+def _errors(response: FactorySpecPreflightResponse) -> list[tuple[str, str]]:
+    return [(error.code, error.location) for error in response.errors]
+
+
+class _Secrets:
+    """A lookup that records which names were asked for."""
+
+    def __init__(self) -> None:
+        self.asked: set[str] = set()
+
+    async def __call__(self, names):
+        self.asked.update(names)
+        return dict.fromkeys(names, TOKEN)
+
+
+def _private(server: PrivateGitServer, name: str) -> str:
+    return server.url.replace("://", "://x:${GIT_TOKEN}@") + f"/{name}.git"
+
+
+async def _preflight_git(
+    source: str, secrets: _Secrets, approved: list[str] | None = None
+) -> FactorySpecPreflightResponse:
+    return await preflight_factory_spec(
+        FactorySpecPreflightRequest.model_validate(
+            {
+                "plugin": {"source": source, "repo_path": "factory", "ref": "main"},
+                "approved_secret_sources": approved or [],
+            }
+        ),
+        secrets=secrets,
+    )
+
+
+@pytest.mark.parametrize("where", ["member", "runtime_plugin"])
+async def test_manifest_chosen_source_needs_approval_to_get_a_secret(tmp_path, where):
+    with PrivateGitServer(tmp_path / "git", TOKEN) as server:
+        private = _private(server, "other")
+        make_bare_repo(
+            tmp_path / "git",
+            "other",
+            {".plugin/plugin.json": _plugin(), "main.py": ""},
+        )
+        if where == "member":
+            member = {"id": "m", "plugin": {"source": private}, "trigger": CRON}
+            plugin = _plugin()
+        else:
+            member = _member()
+            plugin = _plugin(runtime={"plugins": [{"source": private}]})
+        make_bare_repo(
+            tmp_path,
+            "factory",
+            {
+                "factory/.plugin/plugin.json": _factory([member]),
+                "m/.plugin/plugin.json": plugin,
+            },
+        )
+        factory = (tmp_path / "factory.git").as_uri()
+
+        secrets = _Secrets()
+        refused = await _preflight_git(factory, secrets)
+        assert _errors(refused) == [
+            ("member_secret_approval_required", "factory.automations.m.plugin")
+        ]
+        assert "GIT_TOKEN" in refused.errors[0].message
+        assert "127.0.0.1" in refused.errors[0].message
+        # Nothing was looked up, and the host was not even contacted.
+        assert secrets.asked == set()
+        assert server.requests == []
+
+        other = await _preflight_git(factory, secrets, [f"{private}/"])
+        assert not other.valid
+        assert server.requests == []
+
+        approved = await _preflight_git(factory, secrets, [private])
+        assert approved.valid, approved.errors
+        assert secrets.asked == {"GIT_TOKEN"}
+
+
+async def test_same_repository_members_share_one_authenticated_fetch(tmp_path):
+    root = tmp_path / "git"
+    catalog = {
+        "name": "catalog",
+        "setup": {
+            "bundle": {
+                "entrypoint": "python3 main.py",
+                "files": {"main.py": "shared/main.py"},
+            }
+        },
+    }
+    sha = make_bare_repo(
+        root,
+        "factory",
+        {
+            "factory/.plugin/plugin.json": _factory(
+                [
+                    _member("plugin"),
+                    _member("legacy", plugin={"repo_path": "legacy"}),
+                    _member("catalog", plugin={"repo_path": "catalog"}),
+                ]
+            ),
+            "m/.plugin/plugin.json": _plugin(),
+            # A plain plugin.json next to the older automation manifest.
+            "legacy/.plugin/plugin.json": '{"name": "legacy", "version": "0.1.0"}',
+            "legacy/automation-plugin.json": json.dumps(
+                {"name": "legacy", **_automation()}
+            ),
+            "catalog/manifest.json": json.dumps(catalog),
+            "shared/main.py": "",
+        },
+    )
+    with PrivateGitServer(root, TOKEN) as server:
+        response = await _preflight_git(_private(server, "factory"), _Secrets())
+        fetches = [
+            path for path, ok in server.requests if ok and path.endswith("info/refs")
+        ]
+
+    assert response.valid, response.errors
+    assert len(fetches) == 1
+    assert {member.plugin.resolved_ref for member in response.members} == {sha}
+    assert all(member.plugin.requested_ref == "main" for member in response.members)
+
+
+@pytest.mark.parametrize("schema", ["inputs", "config"])
+async def test_schema_references_are_never_fetched(tmp_path, schema):
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"x": {"const": "file-content"}}')
+    remote = {
+        "type": "object",
+        "properties": {"x": {"$ref": f"{outside.as_uri()}#/x"}},
+    }
+    response = await _preflight_member(
+        tmp_path / "repo",
+        _member(config_template={"x": "?"} if schema == "config" else {}),
+        _plugin(remote if schema == "config" else None),
+        inputs_schema=remote if schema == "inputs" else None,
+        inputs={"x": "?"},
+    )
+
+    assert not response.valid
+    assert "file-content" not in response.model_dump_json()
+
+
+async def test_member_defaults_do_not_leak_into_other_members(tmp_path):
+    closed = {
+        "type": "object",
+        "properties": {"settings": {"type": "object", "additionalProperties": False}},
+    }
+    with_default = {
+        "type": "object",
+        "properties": {
+            "settings": {
+                "type": "object",
+                "properties": {"mode": {"type": "string", "default": "auto"}},
+            }
+        },
+    }
+    template = {"settings": "{{ inputs.settings }}"}
+    members = [
+        _member("closed", config_template=template),
+        _member("open", plugin={"repo_path": "open"}, config_template=template),
+    ]
+    for index, automations in enumerate([members, members[::-1]]):
+        response = await _preflight_files(
+            tmp_path / str(index),
+            {
+                "factory/.plugin/plugin.json": _factory(automations),
+                "m/.plugin/plugin.json": _plugin(closed),
+                "open/.plugin/plugin.json": _plugin(with_default),
+            },
+            {"settings": {}},
+        )
+        assert response.valid, response.errors
+        configs = {member.id: member.config for member in response.members}
+        assert configs == {
+            "closed": {"settings": {}},
+            "open": {"settings": {"mode": "auto"}},
+        }
+        assert response.inputs == {"settings": {}}
+
+
+@pytest.mark.parametrize(
+    "template",
+    ["{{ inputs.repo-name }}", "{{ input.repo }}", "a {{ inputs.repos.0 }} b"],
+)
+@pytest.mark.parametrize("field", ["config_template", "trigger_template", "trigger"])
+async def test_unsupported_templates_are_errors(tmp_path, template, field):
+    event = {
+        "type": "event",
+        "source": "github",
+        "on": "push",
+        "filter": f"repository.full_name == '{template}'",
+    }
+    extra = {
+        "config_template": {"config_template": {"x": template}},
+        "trigger_template": {"trigger": None, "trigger_template": event},
+        "trigger": {"trigger": event},
+    }[field]
+    response = await _preflight_member(
+        tmp_path, _member(**extra), _plugin(), inputs={"repo-name": "a", "repos": ["b"]}
+    )
+
+    expected = (
+        ("member_config_template_invalid", "factory.automations.m.config_template")
+        if field == "config_template"
+        else ("member_trigger_invalid", "factory.automations.m.trigger")
+    )
+    assert _errors(response) == [expected]
+
+
+async def test_braces_in_an_input_value_are_kept(tmp_path):
+    response = await _preflight_member(
+        tmp_path,
+        _member(config_template={"x": "say {{ inputs.text }}"}),
+        _plugin(),
+        inputs={"text": "{{ not.a.template }}"},
+    )
+
+    assert response.valid, response.errors
+    assert response.members[0].config == {"x": "say {{ not.a.template }}"}
+
+
+@pytest.mark.parametrize(
+    ("trigger", "runtime", "expected"),
+    [
+        (None, {}, ("member_trigger_missing", "factory.automations.m.trigger")),
+        (
+            CRON,
+            {"llm_profile": {"required": True}},
+            ("member_profile_missing", "factory.automations.m.plugin"),
+        ),
+        (
+            CRON,
+            {"agent_profile": {"required": True}, "llm_profile": {"default_name": "d"}},
+            ("member_profile_missing", "factory.automations.m.plugin"),
+        ),
+        (
+            CRON,
+            {"agent_profile": {"default_name": "d"}, "llm_profile": {"required": True}},
+            None,
+        ),
+    ],
+)
+async def test_what_install_would_refuse_is_reported(
+    tmp_path, trigger, runtime, expected
+):
+    response = await _preflight_member(
+        tmp_path, _member(trigger=trigger), _plugin(runtime=runtime)
+    )
+
+    assert _errors(response) == ([expected] if expected else [])
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        {"$ref": "#/$defs/missing"},
+        {"type": "strng"},
+        {"type": "string", "pattern": "("},
+        {"$ref": "#"},
+    ],
+)
+async def test_a_broken_schema_is_a_member_error(tmp_path, broken):
+    schema = {"type": "object", "properties": {"x": broken}}
+    files = {
+        "factory/.plugin/plugin.json": _factory(
+            [
+                _member("broken", config_template={"x": "v"}),
+                _member("other", plugin={"repo_path": "missing"}),
+            ]
+        ),
+        "m/.plugin/plugin.json": _plugin(schema),
+    }
+    response = await _preflight_files(tmp_path, files)
+
+    # The other member's error is still reported.
+    assert len(response.errors) == 2
+    assert response.errors[0].location.startswith("factory.automations.broken")
+    assert response.errors[1].location.startswith("factory.automations.other")
+
+
+async def test_boolean_subschemas_are_valid(tmp_path):
+    schema = {"type": "object", "properties": {"x": True}}
+    response = await _preflight_member(
+        tmp_path,
+        _member(config_template={"x": "{{ inputs.x }}"}),
+        _plugin(schema),
+        inputs_schema=schema,
+        inputs={"x": 1},
+    )
+
+    assert response.valid, response.errors
+
+
+async def test_preflight_stops_at_its_timeout_without_blocking_the_loop(
+    tmp_path, monkeypatch
+):
+    release = threading.Event()
+
+    def hang(**kwargs):
+        release.wait(10)
+        raise OSError("released")
+
+    monkeypatch.setattr(factory_specs, "fetch_plugin_strict", hang)
+    try:
+        # The timeout can only fire if the fetch leaves the event loop free.
+        response = await preflight_factory_spec(
+            FactorySpecPreflightRequest.model_validate(
+                {"plugin": {"source": str(tmp_path)}}
+            ),
+            timeout_seconds=0.05,
+        )
+    finally:
+        release.set()
+
+    assert _errors(response) == [("factory_preflight_timeout", "plugin")]
+
+
+def test_schema_defaults_are_copied():
+    schema = {
+        "type": "object",
+        "properties": {
+            "a": {
+                "type": "object",
+                "default": {},
+                "properties": {"b": {"default": 1}},
+            }
+        },
+    }
+    config: dict = {}
+
+    assert plugin_specs.apply_defaults_and_validate(schema, config) == []
+    assert config == {"a": {"b": 1}}
+    assert schema["properties"]["a"]["default"] == {}

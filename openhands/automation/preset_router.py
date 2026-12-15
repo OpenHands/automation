@@ -45,7 +45,7 @@ from openhands.automation.auth import (
 from openhands.automation.config import get_config
 from openhands.automation.constants import MODEL_PROFILE_PATTERN
 from openhands.automation.db import get_session
-from openhands.automation.factory_router import (
+from openhands.automation.factory.router import (
     authorize_factory_for_create,
     lock_factory_for_assignment,
     reject_factory_conflict,

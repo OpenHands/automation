@@ -54,6 +54,7 @@ from openhands.automation.exceptions import (
     TarballNotFoundError,
 )
 from openhands.automation.execution import execute_in_context, upload_files
+from openhands.automation.factory.token import create_factory_token
 from openhands.automation.models import (
     Automation,
     AutomationRun,
@@ -87,7 +88,6 @@ from openhands.automation.utils.app_server_repos import (
     RepositorySplit,
     split_repositories,
 )
-from openhands.automation.utils.factory_token import create_factory_token
 from openhands.automation.utils.finish_plugin import (
     finish_plugin_dir,
     finish_plugin_files,

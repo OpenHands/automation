@@ -56,7 +56,10 @@ automation/
 │       ├── draft_router.py     # Saved setup draft CRUD and test dispatch routes
 │       ├── draft_schemas.py    # Draft body validation and normalization
 │       ├── event_router.py     # Receives webhook events, triggers automations
-│       ├── factory_router.py   # Factory CRUD (named groups of automations)
+│       ├── factory/            # Factory CRUD, specs, protections, and run token helpers
+│       │   ├── router.py       # Factory CRUD (named groups of automations)
+│       │   ├── specs.py        # Factory-spec manifest preflight and preview logic
+│       │   └── token.py        # Factory run token signing helpers
 │       ├── exceptions.py       # Transient vs terminal failure exceptions
 │       ├── execution.py        # Sandbox lifecycle: create → upload → execute → delete
 │       ├── filter_eval.py      # JMESPath-based filter evaluation for event matching
@@ -367,7 +370,7 @@ things such a holder needs. The first consumer is worklogs (append-only logs
 scoped to a factory), which the OpenHands server stores and serves
 (OpenHands/enterprise#1297); nothing here is specific to them.
 
-- **Run token** (`utils/factory_token.py`): the dispatcher injects
+- **Run token** (`factory/token.py`): the dispatcher injects
   `AUTOMATION_FACTORY_TOKEN` next to `AUTOMATION_KV_TOKEN`. It is an HS256 JWT
   signed with a key derived from `AUTOMATION_SERVICE_KEY` by HKDF-SHA256 (zero
   salt, 32 bytes, info `openhands-factory-run-token-v1`); the raw service key
