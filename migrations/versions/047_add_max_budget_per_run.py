@@ -1,7 +1,7 @@
 """Add an optional per-run LLM cost cap to automations and snapshot it on runs.
 
-Revision ID: 045
-Revises: 044
+Revision ID: 047
+Revises: 046
 Create Date: 2026-12-07
 """
 
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 
-revision: str = "045"
-down_revision: str = "044"
+revision: str = "047"
+down_revision: str = "046"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

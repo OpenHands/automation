@@ -1,4 +1,4 @@
-"""Migration 045: existing automations and runs stay uncapped."""
+"""Migration 047: existing automations and runs stay uncapped."""
 
 import os
 import sqlite3
