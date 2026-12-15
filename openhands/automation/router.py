@@ -928,6 +928,7 @@ _CHANGE_LABELS = {
     "requested_ref": "requested ref",
     "resolved_sha": "resolved commit",
     "rendered_config": "rendered config",
+    "outcome_stream_name": "outcome stream name",
     "runtime_requirements": "runtime requirements",
 }
 
@@ -978,6 +979,8 @@ def _member_change(
     target_trigger = target.trigger.model_dump() if target.trigger else None
     if metadata.get("trigger") != target_trigger:
         changed.append("trigger")
+    if automation.outcome_stream_name != target.manifest.outcome_stream_name:
+        changed.append("outcome_stream_name")
     # Members installed before the runtime was recorded have nothing to compare.
     installed_runtime = metadata.get("runtime")
     warnings = (
@@ -1528,16 +1531,13 @@ def _plugin_runtime_fields(
             }
             for item in pinned_required_plugins
         ]
-    stream_name = (
-        manifest.outcomes.stream_name if manifest.outcomes is not None else None
-    )
     return {
         "plugin_spec": {
             "plugin": plugin.model_dump(exclude_none=True),
             "config": plugin_config,
             **pins,
         },
-        "outcome_stream_name": stream_name,
+        "outcome_stream_name": manifest.outcome_stream_name,
         "manifest": manifest,
         "model": model,
         "agent_profile_id": agent_profile_id,
@@ -2043,9 +2043,7 @@ async def update_automation(
         )
         # A config edit must not repin code or change the selected profiles.
         update_data["plugin_spec"] = {**auto.plugin_spec, "config": resolved_config}
-        update_data["outcome_stream_name"] = (
-            manifest.outcomes.stream_name if manifest.outcomes is not None else None
-        )
+        update_data["outcome_stream_name"] = manifest.outcome_stream_name
 
     # Handle trigger field mapping (only if trigger has a real value)
     if body.trigger is not None:

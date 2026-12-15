@@ -282,6 +282,7 @@ def _install_fake_runtime(
                 "tarball_path": "plugin-spec://runtime",
                 "setup_script_path": None,
                 "entrypoint": "python main.py",
+                "outcome_stream_name": member.manifest.outcome_stream_name,
             },
             trigger,
             None,
@@ -462,48 +463,18 @@ async def test_update_apply_refreshes_stream_names_and_preserves_historic_facts(
     target = _preflight_response(
         [
             _member_preview(
-                "review", resolved_ref="sha-new", stream_name="security-review"
+                "review", resolved_ref="sha-old", stream_name="security-review"
             ),
             _member_preview("triage", resolved_ref="sha-add", stream_name="triage"),
         ]
     )
     _install_fake_preflight(monkeypatch, target)
+    _install_fake_runtime(monkeypatch)
 
-    async def fake_runtime(*, member, **kwargs):
-        trigger = CronTrigger.model_validate(member.trigger.model_dump())
-        return (
-            {
-                "plugin_spec": {
-                    "plugin": {
-                        "source": member.plugin.source,
-                        "repo_path": member.plugin.repo_path,
-                        "ref": member.plugin.resolved_ref,
-                    },
-                    "config": member.config,
-                },
-                "manifest": member.manifest,
-                "model": None,
-                "agent_profile_id": None,
-                "tarball_path": "plugin-spec://runtime",
-                "setup_script_path": None,
-                "entrypoint": "python main.py",
-                "outcome_stream_name": member.manifest.outcomes.stream_name
-                if member.manifest.outcomes is not None
-                else None,
-            },
-            trigger,
-            None,
-        )
-
-    monkeypatch.setattr(
-        "openhands.automation.router._prepare_factory_spec_member_runtime", fake_runtime
-    )
-
-    response = await async_client.post(
-        f"{FACTORY_SPEC}/{factory.id}/update",
-        json={"mode": "repull"},
-        headers=AUTH_HEADERS,
-    )
+    preview = await _preview(async_client, factory.id)
+    review = next(c for c in preview["changes"] if c["member_id"] == "review")
+    assert review["changed_fields"] == ["outcome_stream_name"]
+    response = await _update(async_client, factory.id)
 
     assert response.status_code == 200, response.text
     rows = list(await async_session.scalars(select(Automation)))

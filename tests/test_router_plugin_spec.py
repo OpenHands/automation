@@ -147,6 +147,13 @@ def _write_plugin_automation(plugin: Path, manifest: dict) -> None:
     (plugin / ".plugin" / "plugin.json").write_text(json.dumps(metadata))
 
 
+def _write_plugin_with_outcomes(root: Path, outcomes: dict) -> Path:
+    plugin = write_plugin(root)
+    manifest = json.loads((plugin / "automation-plugin.json").read_text())
+    _write_plugin_automation(plugin, {**manifest, "outcomes": outcomes})
+    return plugin
+
+
 def write_suggested_trigger_plugin(root: Path, suggested_trigger: dict) -> Path:
     plugin = write_conversation_plugin(root)
     data = json.loads((plugin / "automation-plugin.json").read_text())
@@ -192,10 +199,7 @@ async def test_create_plugin_spec_automation(
 async def test_create_plugin_spec_stores_manifest_outcome_stream_name(
     async_client, tmp_path, agent_profiles_api
 ):
-    plugin = write_plugin(tmp_path)
-    manifest = json.loads((plugin / "automation-plugin.json").read_text())
-    manifest["outcomes"] = {"stream_name": "code-review"}
-    _write_plugin_automation(plugin, manifest)
+    plugin = _write_plugin_with_outcomes(tmp_path, {"stream_name": "code-review"})
 
     response = await async_client.post(
         "/api/automation/v1/plugin-spec",
@@ -216,14 +220,12 @@ async def test_patch_plugin_spec_updates_and_clears_outcome_stream_name(
     async_client, tmp_path, agent_profiles_api
 ):
     plugin_v1 = write_plugin(tmp_path / "v1")
-    plugin_v2 = write_plugin(tmp_path / "v2")
-    manifest_v2 = json.loads((plugin_v2 / "automation-plugin.json").read_text())
-    manifest_v2["outcomes"] = {"stream_name": "code-review"}
-    _write_plugin_automation(plugin_v2, manifest_v2)
-    plugin_v3 = write_plugin(tmp_path / "v3")
-    manifest_v3 = json.loads((plugin_v3 / "automation-plugin.json").read_text())
-    manifest_v3["outcomes"] = {"stream_name": "security-review"}
-    _write_plugin_automation(plugin_v3, manifest_v3)
+    plugin_v2 = _write_plugin_with_outcomes(
+        tmp_path / "v2", {"stream_name": "code-review"}
+    )
+    plugin_v3 = _write_plugin_with_outcomes(
+        tmp_path / "v3", {"stream_name": "security-review"}
+    )
     plugin_v4 = write_plugin(tmp_path / "v4")
 
     created = await async_client.post(
@@ -1434,10 +1436,7 @@ async def test_preflight_plugin_spec_returns_manifest_and_suggested_trigger(
 async def test_preflight_plugin_spec_returns_manifest_outcome_stream_name(
     async_client, tmp_path
 ):
-    plugin = write_plugin(tmp_path)
-    manifest = json.loads((plugin / "automation-plugin.json").read_text())
-    manifest["outcomes"] = {"stream_name": "code-review"}
-    _write_plugin_automation(plugin, manifest)
+    plugin = _write_plugin_with_outcomes(tmp_path, {"stream_name": "code-review"})
 
     response = await async_client.get(
         "/api/automation/v1/plugin-spec/preflight",
@@ -1465,10 +1464,7 @@ async def test_preflight_plugin_spec_returns_manifest_outcome_stream_name(
 async def test_preflight_plugin_spec_rejects_invalid_outcome_stream_name(
     async_client, tmp_path, outcomes
 ):
-    plugin = write_plugin(tmp_path)
-    manifest = json.loads((plugin / "automation-plugin.json").read_text())
-    manifest["outcomes"] = outcomes
-    _write_plugin_automation(plugin, manifest)
+    plugin = _write_plugin_with_outcomes(tmp_path, outcomes)
 
     response = await async_client.get(
         "/api/automation/v1/plugin-spec/preflight",

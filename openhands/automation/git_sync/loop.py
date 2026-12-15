@@ -653,15 +653,11 @@ async def _validate_and_resolve_fields(
         validate_agent_profile_selection(agent_profile_id, fields.get("model"))
     except HTTPException as exc:
         raise ValueError(exc.detail) from exc
-    raw_stream_name = fields.get("outcome_stream_name")
-    if raw_stream_name is not None and not isinstance(raw_stream_name, str):
-        raise ValueError("automation.yaml 'outcome_stream_name' must be a string")
-    outcome_stream_name = None
-    if raw_stream_name is not None:
-        try:
-            outcome_stream_name = validate_outcome_stream_name(raw_stream_name)
-        except ValueError as exc:
-            raise ValueError(str(exc)) from exc
+    outcome_stream_name = fields.get("outcome_stream_name")
+    if outcome_stream_name is not None:
+        if not isinstance(outcome_stream_name, str):
+            raise ValueError("automation.yaml 'outcome_stream_name' must be a string")
+        validate_outcome_stream_name(outcome_stream_name)
 
     plugin_spec = fields.get("plugin_spec")
     if plugin_spec is not None:

@@ -407,6 +407,10 @@ class AutomationPluginDefinition(BaseModel):
     dedupe: AutomationPluginDedupe | None = None
     outcomes: AutomationPluginOutcomes | None = None
 
+    @property
+    def outcome_stream_name(self) -> str | None:
+        return self.outcomes.stream_name if self.outcomes is not None else None
+
     @model_validator(mode="after")
     def validate_config_schema(self) -> AutomationPluginDefinition:
         schema_type = self.config_schema.get("type") if self.config_schema else "object"
