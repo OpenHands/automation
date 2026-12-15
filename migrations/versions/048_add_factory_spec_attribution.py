@@ -1,7 +1,7 @@
 """Add factory spec attribution.
 
-Revision ID: 047
-Revises: 046
+Revision ID: 048
+Revises: 047
 Create Date: 2026-12-12
 """
 
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 
-revision: str = "047"
-down_revision: str = "046"
+revision: str = "048"
+down_revision: str = "047"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
