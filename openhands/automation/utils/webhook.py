@@ -297,6 +297,7 @@ async def create_automation_run(
         trigger_event_id=trigger_event_id,
         observability_parent_span_context=observability_parent_span_context,
         observability_associations=observability_associations,
+        max_budget_per_run=automation.max_budget_per_run,
     )
     session.add(run)
     automation.last_triggered_at = utcnow()

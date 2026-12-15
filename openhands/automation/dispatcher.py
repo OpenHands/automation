@@ -76,7 +76,11 @@ from openhands.automation.plugin_specs import (
     plugin_secret_names,
     runtime_metadata_env,
 )
-from openhands.automation.preset_router import with_current_preset_runner
+from openhands.automation.preset_router import (
+    is_stock_preset_invocation,
+    preset_runner_kind,
+    with_current_preset_runner,
+)
 from openhands.automation.subjects import conversation_id_for, service_account_id_of
 from openhands.automation.telemetry import (
     capture_automation_event,
@@ -87,6 +91,13 @@ from openhands.automation.utils.api_key import APIKeyError
 from openhands.automation.utils.app_server_repos import (
     RepositorySplit,
     split_repositories,
+)
+from openhands.automation.utils.conversation_budget import (
+    BUDGET_UNSUPPORTED,
+    BUDGET_UNSUPPORTED_MODE,
+    CAPPED_CONVERSATION_KEY,
+    MAX_BUDGET_PER_RUN_ENV,
+    verify_agent_server_budget_capability,
 )
 from openhands.automation.utils.finish_plugin import (
     finish_plugin_dir,
@@ -102,6 +113,7 @@ from openhands.automation.utils.run import (
     expire_aged_deferred_runs,
     mark_run_status,
     mark_run_terminal,
+    record_run_metadata,
     requeue_deferred_run,
     run_is_running,
     update_bash_command_id,
@@ -273,6 +285,8 @@ def _conversation_start(
     env_vars: dict[str, str],
     runner_takes_repository_list: bool = False,
     git_connections: Mapping[str, str | None] | None = None,
+    preset_kind: str | None = None,
+    require_matching_preset_runner: bool = False,
 ) -> ConversationStart | None:
     """What the app server needs to start this run's conversation, or None.
 
@@ -298,6 +312,8 @@ def _conversation_start(
         ]
         repositories: list[dict[str, Any]] = []
     elif preset_type in _STOCK_PRESET_TYPES:
+        if require_matching_preset_runner and preset_kind != preset_type:
+            return None
         preset_plugins: list[dict[str, Any]] = []
         if preset_type == "plugin":
             preset_plugins = (automation.preset_metadata or {}).get("plugins") or []
@@ -330,7 +346,30 @@ def _conversation_start(
         plugins=plugins,
         tags=_conversation_tags(automation, run),
         repositories=repositories,
+        # If the service starts the conversation, the cap belongs in that
+        # start request. Otherwise the run env carries it for SDK code to pass
+        # to conversations it creates.
+        max_budget_per_run=run.max_budget_per_run,
     )
+
+
+def _budget_mode_conflict(run: AutomationRun) -> str | None:
+    """Why a capped run cannot run capped here, or None (uncapped runs too).
+
+    A run that continues an existing subject conversation has no fresh
+    conversation start where the cap can be applied. Other run shapes are
+    allowed: stock presets pass the cap to the conversation they create, while
+    custom SDK code receives it in ``AUTOMATION_MAX_BUDGET_PER_RUN`` and must
+    apply it to the conversations it starts.
+    """
+    if run.max_budget_per_run is None:
+        return None
+    if run.subject_key:
+        return (
+            "max_budget_per_run cannot apply to a continue_conversation run: its "
+            "events reach an existing conversation"
+        )
+    return None
 
 
 def _repository_split(
@@ -467,7 +506,7 @@ def _conversation_start_status_detail(exc: Exception) -> dict[str, Any]:
             transient=exc.transient,
             source=(
                 "agent_server"
-                if exc.code == "finish_plugin_upload"
+                if exc.code in ("finish_plugin_upload", BUDGET_UNSUPPORTED)
                 else "openhands_api"
             ),
             operation="start_conversation",
@@ -1096,6 +1135,27 @@ async def _execute_run(
     # drives both the bash command timeout and the watchdog cleanup deadline.
     effective_timeout = resolve_automation_timeout_seconds(automation.timeout)
 
+    # A capped run must run capped or not at all: fail before any
+    # preflight or sandbox when the cap cannot be applied here.
+    budget_conflict = _budget_mode_conflict(run)
+    if budget_conflict:
+        logger.error(
+            "Capped run cannot be dispatched: %s", budget_conflict, extra=_log_ctx()
+        )
+        await _fail(
+            budget_conflict,
+            status_detail=make_run_status_detail(
+                phase=RunStatusPhase.DISPATCH,
+                kind=RunStatusDetailKind.BLOCKED,
+                detail=budget_conflict,
+                transient=False,
+                source="automation_service",
+                operation="start_conversation",
+                code=BUDGET_UNSUPPORTED_MODE,
+            ),
+        )
+        return
+
     # 2. Preflight plugin automations before creating a sandbox. The agent server
     # performs the real fetch after it is ready, but this catches bad sources,
     # refs, manifests, and required plugins without consuming sandbox capacity.
@@ -1401,6 +1461,25 @@ async def _execute_run(
         if automation.plugin_spec:
             plugin_env.update(runtime_metadata_env(work_dir))
 
+    if run.max_budget_per_run is not None:
+        try:
+            await verify_agent_server_budget_capability(
+                client, ctx.agent_url, ctx.session_key
+            )
+        except Exception as exc:
+            logger.warning(
+                "Agent server budget capability check failed: %s",
+                exc,
+                exc_info=True,
+                extra=_log_ctx(sandbox_id=ctx.sandbox_id),
+            )
+            await backend.release_context(client, ctx)
+            await _fail(
+                str(exc),
+                status_detail=_conversation_start_status_detail(exc),
+            )
+            return
+
     # 4. Build env vars (must be after get_execution_context for cloud mode API key)
     callback_url = f"{settings.resolved_base_url.rstrip('/')}/v1/runs/{run_id}/complete"
     env_vars = backend.build_env_vars()
@@ -1445,6 +1524,8 @@ async def _execute_run(
             )
     if automation.model:
         env_vars["AUTOMATION_MODEL"] = automation.model
+    if run.max_budget_per_run is not None:
+        env_vars[MAX_BUDGET_PER_RUN_ENV] = repr(run.max_budget_per_run)
     if ctx.sandbox_id:
         env_vars["SANDBOX_ID"] = ctx.sandbox_id
         env_vars["SESSION_API_KEY"] = ctx.session_key
@@ -1662,6 +1743,23 @@ async def _execute_run(
     # app server; a conversation the runner creates on the sandbox's own agent
     # server gets none of them. The stock runners attach to the one started here.
     runner_takes_repository_list = _runner_takes_repository_list(tarball_source)
+    preset_kind = (
+        preset_runner_kind(tarball_source)
+        if isinstance(tarball_source, bytes)
+        else None
+    )
+    require_matching_preset_runner = (
+        run.max_budget_per_run is not None
+        and (automation.preset_metadata or {}).get("preset_type") in _STOCK_PRESET_TYPES
+    )
+    if require_matching_preset_runner and not is_stock_preset_invocation(
+        automation.entrypoint, automation.setup_script_path
+    ):
+        # Preset metadata can survive a tarball or entrypoint patch. In that
+        # shape, pre-starting an app-server conversation would cap an orphaned
+        # conversation while the custom runner creates (or skips) its own. Leave
+        # preset_kind unset so custom SDK code gets AUTOMATION_MAX_BUDGET_PER_RUN.
+        preset_kind = None
     git_connections = None
     if (
         runner_takes_repository_list
@@ -1679,6 +1777,8 @@ async def _execute_run(
         env_vars,
         runner_takes_repository_list=runner_takes_repository_list,
         git_connections=git_connections,
+        preset_kind=preset_kind,
+        require_matching_preset_runner=require_matching_preset_runner,
     )
     if conversation_start is not None:
         started: StartedConversation | None = None
@@ -1702,6 +1802,14 @@ async def _execute_run(
                     client, ctx, conversation_start
                 )
             except ConversationStartUnavailable as exc:
+                # The runner's own conversation would run uncapped.
+                if conversation_start.max_budget_per_run is not None:
+                    raise ConversationStartError(
+                        f"{exc}. Only the OpenHands API can start a conversation "
+                        "with max_budget_per_run.",
+                        status_code=exc.status_code,
+                        code=BUDGET_UNSUPPORTED,
+                    ) from exc
                 # The sandbox's own agent server has no agent profiles.
                 if conversation_start.agent_profile_id is None:
                     raise
@@ -1715,6 +1823,16 @@ async def _execute_run(
                 _check_launched_profile(started, conversation_start.agent_profile_id)
             if shared_sandbox:
                 _check_shared_sandbox_run(started, tarball_source)
+            if (
+                conversation_start.max_budget_per_run is not None
+                and started is None
+                and not backend.is_local_mode
+            ):
+                raise ConversationStartError(
+                    "This deployment did not start the run's conversation, so "
+                    "max_budget_per_run cannot be applied",
+                    code=BUDGET_UNSUPPORTED,
+                )
         except ConversationStartUnavailable as exc:
             # An app server without this contract, and no profile requested:
             # the runner creates the conversation as before.
@@ -1744,6 +1862,12 @@ async def _execute_run(
                 # The runner clones and works in the conversation's own folder.
                 env_vars["AUTOMATION_WORKSPACE_DIR"] = started.workspace_dir
                 run.conversation_id = started.conversation_id
+            if conversation_start.max_budget_per_run is not None:
+                await record_run_metadata(
+                    session_factory,
+                    run.id,
+                    {CAPPED_CONVERSATION_KEY: started.conversation_id},
+                )
             if conversation_start.repositories:
                 env_vars["AUTOMATION_RUNNER_REPOS"] = json.dumps(
                     _runner_repositories(

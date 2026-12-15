@@ -120,6 +120,9 @@ from openhands.automation.utils.api_key import (
 )
 from openhands.automation.utils.callback_error import format_callback_error
 from openhands.automation.utils.change_events import AuditActor, set_audit_actor
+from openhands.automation.utils.conversation_budget import (
+    max_budget_per_run_conflict,
+)
 from openhands.automation.utils.conversation_outcome import (
     fetch_latest_finish_tool_response_for_run,
 )
@@ -334,6 +337,7 @@ async def create_automation(
         description=body.description,
         model=model,
         agent_profile_id=body.agent_profile_id,
+        max_budget_per_run=body.max_budget_per_run,
         preset_metadata=preset_metadata,
         trigger=body.trigger.model_dump(),
         observability_associations=body.observability_associations,
@@ -426,6 +430,10 @@ async def create_automation_from_plugin_spec(
         keep_alive = continue_conversation_keep_alive(trigger, body.keep_alive)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if budget_conflict := max_budget_per_run_conflict(
+        body.max_budget_per_run, trigger=trigger
+    ):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, budget_conflict)
 
     state = model_automation_state(body.state, body.enabled)
     preset_metadata: dict[str, Any] = {"preset_type": "plugin_spec"}
@@ -445,6 +453,7 @@ async def create_automation_from_plugin_spec(
         factory_id=body.factory_id,
         model=runtime_fields["model"],
         agent_profile_id=runtime_fields["agent_profile_id"],
+        max_budget_per_run=body.max_budget_per_run,
         trigger=trigger.model_dump(),
         observability_associations=body.observability_associations,
         tarball_path=runtime_fields["tarball_path"],
@@ -1171,6 +1180,18 @@ async def update_automation(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if settled_keep_alive is not keep_alive:
         update_data["keep_alive"] = settled_keep_alive
+
+    # The cap needs a fresh conversation. A continued conversation cannot apply
+    # a new cap to later turns. Checked on the merged view, since a trigger
+    # change alone can conflict with a stored cap. Null clears it and is always
+    # accepted.
+    if "max_budget_per_run" in update_data or body.trigger is not None:
+        budget_conflict = max_budget_per_run_conflict(
+            update_data.get("max_budget_per_run", auto.max_budget_per_run),
+            trigger=trigger,
+        )
+        if budget_conflict:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, budget_conflict)
 
     disable_event: AutomationDisableEvent | None = None
     skip_pending_reason: str | None = None

@@ -34,6 +34,9 @@ from openhands.automation.schemas import (
     validate_command_string,
 )
 from openhands.automation.tags import normalize_tags
+from openhands.automation.utils.conversation_budget import (
+    max_budget_per_run_field,
+)
 from openhands.automation.utils.timeout import validate_automation_timeout
 from openhands.sdk.plugin import PluginSource
 from openhands.workspace import RepoSource
@@ -193,6 +196,7 @@ class PromptAutomationDraftBody(_BaseDraftBody):
 
     prompt: str | None = Field(default=None, min_length=1, max_length=50000)
     repos: list[RepoSource] | None = None
+    max_budget_per_run: float | None = max_budget_per_run_field()
 
     @model_validator(mode="before")
     @classmethod
