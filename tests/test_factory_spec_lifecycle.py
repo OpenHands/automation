@@ -296,7 +296,7 @@ def _install_fake_runtime(
 async def _update(client, factory_id, **body):
     return await client.post(
         f"{FACTORY_SPEC}/{factory_id}/update",
-        json={"mode": "repull", **body},
+        json=body or {},
         headers=AUTH_HEADERS,
     )
 
@@ -304,7 +304,7 @@ async def _update(client, factory_id, **body):
 async def _preview(client, factory_id, **body):
     response = await client.post(
         f"{FACTORY_SPEC}/{factory_id}/update/preflight",
-        json={"mode": "repull", **body},
+        json=body or {},
         headers=AUTH_HEADERS,
     )
     assert response.status_code == 200, response.text
@@ -346,7 +346,7 @@ async def test_update_preflight_diff_is_read_only(
 
     response = await async_client.post(
         f"{FACTORY_SPEC}/{factory.id}/update/preflight",
-        json={"mode": "repull"},
+        json={},
         headers=AUTH_HEADERS,
     )
 
@@ -362,6 +362,10 @@ async def test_update_preflight_diff_is_read_only(
         "warnings": 1,
     }
     changes = {change["member_id"]: change for change in body["changes"]}
+    assert changes["added"]["type"] == "added"
+    assert changes["commit-moved"]["type"] == "updated"
+    assert changes["removed"]["type"] == "removed"
+    assert changes["unchanged"]["type"] == "unchanged"
     assert changes["commit-moved"]["before"]["requested_ref"] == "main"
     assert changes["commit-moved"]["after"]["requested_ref"] == "main"
     assert changes["commit-moved"]["changed_fields"] == ["resolved_sha"]
@@ -404,14 +408,14 @@ async def test_update_apply_requires_destructive_confirmation_and_then_applies(
 
     rejected = await async_client.post(
         f"{FACTORY_SPEC}/{factory.id}/update",
-        json={"mode": "repull"},
+        json={},
         headers=AUTH_HEADERS,
     )
     assert rejected.status_code == 409, rejected.text
 
     applied = await async_client.post(
         f"{FACTORY_SPEC}/{factory.id}/update",
-        json={"mode": "repull", "confirm_destructive": True},
+        json={"confirm_destructive": True},
         headers=AUTH_HEADERS,
     )
     assert applied.status_code == 200, applied.text
@@ -433,7 +437,7 @@ async def test_update_apply_requires_destructive_confirmation_and_then_applies(
 
     second = await async_client.post(
         f"{FACTORY_SPEC}/{factory.id}/update/preflight",
-        json={"mode": "repull"},
+        json={},
         headers=AUTH_HEADERS,
     )
     assert second.status_code == 200, second.text
@@ -503,7 +507,7 @@ async def test_update_apply_preflight_failure_has_no_writes(
 
     response = await async_client.post(
         f"{FACTORY_SPEC}/{factory.id}/update",
-        json={"mode": "repull"},
+        json={},
         headers=AUTH_HEADERS,
     )
 
@@ -591,7 +595,7 @@ async def test_lifecycle_routes_require_manage_automations(
     client_method = getattr(readonly_client, method)
     kwargs: dict[str, Any] = {"headers": AUTH_HEADERS}
     if method == "post":
-        kwargs["json"] = {"mode": "repull"}
+        kwargs["json"] = {}
 
     response = await client_method(url, **kwargs)
 
@@ -612,7 +616,7 @@ async def test_lifecycle_routes_404_for_non_spec_factories(
     client_method = getattr(async_client, method)
     kwargs: dict[str, Any] = {"headers": AUTH_HEADERS}
     if method == "post":
-        kwargs["json"] = {"mode": "repull"}
+        kwargs["json"] = {}
 
     response = await client_method(url, **kwargs)
 

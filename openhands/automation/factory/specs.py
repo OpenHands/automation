@@ -13,6 +13,7 @@ from collections import Counter
 from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from copy import deepcopy
+from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Literal
 from urllib.parse import urlparse
@@ -158,10 +159,14 @@ class FactoryPluginManifest(PluginIdentity, FactoryPluginDefinition):
     """Complete factory plugin metadata resolved from a plugin manifest."""
 
 
+class FactoryPluginSource(AutomationPluginSource):
+    """Source of the factory plugin to preflight, install, or update."""
+
+
 class FactorySpecPreflightRequest(_StrictModel):
     """Read-only factory preflight request."""
 
-    plugin: AutomationPluginSource
+    plugin: FactoryPluginSource
     inputs: dict[str, Any] = Field(default_factory=dict)
     approved_secret_sources: list[str] = Field(
         default_factory=list,
@@ -191,8 +196,7 @@ class FactorySpecInstallRequest(FactorySpecPreflightRequest):
 class FactorySpecUpdateRequest(_StrictModel):
     """Update an installed factory spec by re-pulling or changing its plugin."""
 
-    mode: Literal["repull"] | None = None
-    plugin: AutomationPluginSource | None = None
+    plugin: FactoryPluginSource | None = None
     inputs: dict[str, Any] | None = Field(
         default=None, description="New setup inputs; omitted, the installed ones."
     )
@@ -211,14 +215,6 @@ class FactorySpecUpdateRequest(_StrictModel):
             "reused: the secrets are those of whoever makes this request."
         ),
     )
-
-    @model_validator(mode="after")
-    def validate_update_target(self) -> FactorySpecUpdateRequest:
-        if self.mode is None and self.plugin is None:
-            raise ValueError("Either mode='repull' or plugin must be provided")
-        if self.mode is not None and self.plugin is not None:
-            raise ValueError("Only one of mode or plugin may be provided")
-        return self
 
 
 class _ResolvedPlugin(_StrictModel):
@@ -280,15 +276,19 @@ class FactorySpecChangeSource(_StrictModel):
     resolved_sha: str | None = None
 
 
-class FactorySpecChangeEntry(_StrictModel):
-    """Per-member update preview entry."""
+class FactorySpecChangeType(StrEnum):
+    """Factory automation update preview change type."""
 
-    type: Literal[
-        "member_added",
-        "member_updated",
-        "member_removed",
-        "member_unchanged",
-    ]
+    ADDED = "added"
+    UPDATED = "updated"
+    REMOVED = "removed"
+    UNCHANGED = "unchanged"
+
+
+class FactorySpecChangeEntry(_StrictModel):
+    """Per-automation update preview entry."""
+
+    type: FactorySpecChangeType
     member_id: str
     destructive: bool
     message: str
