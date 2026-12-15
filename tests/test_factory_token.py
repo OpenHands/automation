@@ -20,13 +20,13 @@ from sqlalchemy import select
 
 from openhands.automation.config import Settings
 from openhands.automation.execution import build_tarball
-from openhands.automation.models import AutomationRun
 from openhands.automation.factory.token import (
     MAX_AUTOMATION_NAME_LENGTH,
     create_factory_token,
     derive_factory_token_signing_key,
     hkdf_sha256,
 )
+from openhands.automation.models import AutomationRun
 from tests.test_cloud_run_env import SCRIPT_FILES, _dispatch
 
 
