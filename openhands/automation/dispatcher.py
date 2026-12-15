@@ -81,6 +81,7 @@ from openhands.automation.preset_router import (
     preset_runner_kind,
     with_current_preset_runner,
 )
+from openhands.automation.runtime_policy import RUN_TIMEOUT_METADATA_KEY
 from openhands.automation.subjects import conversation_id_for, service_account_id_of
 from openhands.automation.telemetry import (
     capture_automation_event,
@@ -1133,7 +1134,12 @@ async def _execute_run(
 
     # 1. Calculate effective timeout (doesn't depend on ctx). This same value
     # drives both the bash command timeout and the watchdog cleanup deadline.
-    effective_timeout = resolve_automation_timeout_seconds(automation.timeout)
+    stored_timeout = (run.run_metadata or {}).get(RUN_TIMEOUT_METADATA_KEY)
+    effective_timeout = (
+        resolve_automation_timeout_seconds(automation.timeout)
+        if stored_timeout is None
+        else stored_timeout
+    )
 
     # A capped run must run capped or not at all: fail before any
     # preflight or sandbox when the cap cannot be applied here.
@@ -1891,6 +1897,7 @@ async def _execute_run(
             work_dir=work_dir,
             env_vars=env_vars,
             timeout=effective_timeout,
+            timeout_is_resolved=stored_timeout is not None,
             run_id=run_id,
             sandbox_id=ctx.sandbox_id,
             # A plugin spec stores its manifest's setup script, which lives in
@@ -2095,6 +2102,15 @@ async def dispatch_pending_runs(
                 # runs that die during provisioning. Once the bash command
                 # actually starts, _execute_run resets timeout_at to
                 # bash-start + run budget + margin (phase 2).
+                if config.service.uses_runtime_timeout_policy:
+                    run.run_metadata = {
+                        **(run.run_metadata or {}),
+                        RUN_TIMEOUT_METADATA_KEY: run_timeout_seconds,
+                    }
+                elif run.run_metadata and RUN_TIMEOUT_METADATA_KEY in run.run_metadata:
+                    metadata = dict(run.run_metadata)
+                    metadata.pop(RUN_TIMEOUT_METADATA_KEY)
+                    run.run_metadata = metadata
                 provisioning_deadline = _provisioning_deadline_seconds(
                     run_timeout_seconds
                 )

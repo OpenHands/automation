@@ -105,7 +105,7 @@ def test_existing_rows_survive_the_upgrade_with_no_factory(tmp_path):
 def test_factory_description_upgrade_preserves_existing_factories(tmp_path):
     db_path = str(tmp_path / "factory-description.db")
     db_url = f"sqlite:///{db_path}"
-    _alembic(db_url, "upgrade", "046")
+    _alembic(db_url, "upgrade", "048")
     factory_id = uuid.uuid4()
     with sqlite3.connect(db_path) as con:
         con.execute(
