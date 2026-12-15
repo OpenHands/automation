@@ -113,9 +113,9 @@ async def test_create_returns_the_factory(async_client):
     assert data["name"] == "Software Factory"
     assert data["automation_count"] == 0
     assert uuid.UUID(data["id"])
+    assert data["description"] is None
     assert {"created_at", "updated_at"} <= data.keys()
     assert "slug" not in data
-    assert "description" not in data
 
 
 @pytest.mark.parametrize(

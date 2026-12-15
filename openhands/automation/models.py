@@ -101,6 +101,7 @@ class Factory(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     org_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
     spec_identifier: Mapped[str | None] = mapped_column(String(255), nullable=True)
     spec_metadata: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     # key -> {"type": ...}; the object leaves room for more fields per key.

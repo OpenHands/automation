@@ -65,6 +65,7 @@ def factory_response(factory: Factory, automation_count: int) -> FactoryResponse
     return FactoryResponse(
         id=factory.id,
         name=factory.name,
+        description=factory.description,
         spec_identifier=factory.spec_identifier,
         spec_metadata=factory.spec_metadata,
         spec_managed=factory.spec_metadata is not None,

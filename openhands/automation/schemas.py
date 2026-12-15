@@ -1525,6 +1525,7 @@ class FactoryUpdate(BaseModel):
 class FactoryResponse(BaseModel):
     id: uuid.UUID
     name: str
+    description: str | None = None
     spec_identifier: str | None = None
     spec_metadata: dict[str, Any] | None = None
     spec_managed: bool = False

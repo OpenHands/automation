@@ -603,9 +603,11 @@ async def _installed_factory_spec(
     )
     if same and plugin.resolved_ref is None:
         # A local folder has no commit to compare.
-        same = stored.get("source") == plugin.source and metadata.get(
-            "manifest"
-        ) == plugin.manifest.model_dump(mode="json")
+        same = (
+            stored.get("source") == plugin.source
+            and metadata.get("manifest") == plugin.manifest.model_dump(mode="json")
+            and existing.description == plugin.description
+        )
     if same:
         return existing
     raise HTTPException(
@@ -741,6 +743,7 @@ async def install_factory_spec(
         id=factory_id,
         org_id=user.org_id,
         name=body.name,
+        description=preflight.factory.description,
         spec_identifier=body.identifier,
         spec_metadata={
             "kind": "factory_spec",

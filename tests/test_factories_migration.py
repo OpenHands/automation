@@ -94,12 +94,34 @@ def test_existing_rows_survive_the_upgrade_with_no_factory(tmp_path):
         "id",
         "org_id",
         "name",
+        "description",
         "spec_identifier",
         "spec_metadata",
         "outcome_keys",
         "created_at",
         "updated_at",
     }
+
+
+def test_factory_description_upgrade_preserves_existing_factories(tmp_path):
+    db_path = str(tmp_path / "factory-description.db")
+    db_url = f"sqlite:///{db_path}"
+    _alembic(db_url, "upgrade", "048")
+    factory_id = uuid.uuid4()
+    with sqlite3.connect(db_path) as con:
+        con.execute(
+            "INSERT INTO factories (id, org_id, name) VALUES (?,?,?)",
+            (factory_id.hex, uuid.uuid4().hex, "legacy factory"),
+        )
+
+    _alembic(db_url, "upgrade", "head")
+
+    with sqlite3.connect(db_path) as con:
+        row = con.execute(
+            "SELECT name, description FROM factories WHERE id = ?",
+            (factory_id.hex,),
+        ).fetchone()
+    assert row == ("legacy factory", None)
 
 
 def test_the_upgrade_adds_one_head_and_downgrades(tmp_path):
