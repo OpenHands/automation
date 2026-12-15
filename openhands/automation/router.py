@@ -1535,7 +1535,7 @@ async def install_factory_spec(
         response.status_code = status.HTTP_200_OK
         return await _factory_spec_install_response(session, existing)
 
-    factory_plugin = plugin.model_dump(exclude={"manifest"})
+    factory_plugin = _factory_plugin_provenance(preflight)
     templates = {
         member.id: member.config_template for member in plugin.manifest.automations
     }
