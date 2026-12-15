@@ -2,6 +2,7 @@ import uuid
 from typing import Any
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -267,7 +268,7 @@ def _install_fake_runtime(
                 },
                 "manifest": member.manifest,
                 "model": None,
-                "agent_profile_id": kwargs.get("current_agent_profile_id"),
+                "agent_profile_id": None,
                 "tarball_path": "plugin-spec://runtime",
                 "setup_script_path": None,
                 "entrypoint": "python main.py",
@@ -654,33 +655,97 @@ async def test_update_refuses_when_members_change_before_the_lock(
     assert len(list(rows)) == 1
 
 
-@pytest.mark.asyncio
-async def test_update_keeps_each_member_running_as_its_owner(
-    async_client, async_session, monkeypatch
-):
-    owner, profile = uuid.uuid4(), uuid.uuid4()
-    factory, automations = await _seed_factory(async_session, {"keep": {}})
+def _install_profile_lists(
+    monkeypatch: pytest.MonkeyPatch, profiles: dict[uuid.UUID, uuid.UUID]
+) -> None:
+    """As the app server: each caller sees only its own (personal) profile."""
+
+    async def validate(agent_profile_id, agent_profile_name, _tools, _req, user, **_):
+        own = profiles[user.user_id]
+        if agent_profile_id is not None:
+            if agent_profile_id != own:
+                raise HTTPException(
+                    422, f"Agent profile `{agent_profile_id}` not found"
+                )
+            return agent_profile_id
+        return own if agent_profile_name else None
+
+    monkeypatch.setattr(
+        "openhands.automation.router.validate_agent_profile_allowlists", validate
+    )
+
+
+async def _seed_member_of_another_user(async_session, owner, profile):
+    factory, automations = await _seed_factory(
+        async_session, {"keep": {"secret": "TOKEN"}}
+    )
     automations["keep"].user_id = owner
     automations["keep"].agent_profile_id = profile
+    automations["keep"].model = "owner-model"
     await async_session.commit()
+    return factory, automations["keep"]
+
+
+@pytest.mark.asyncio
+async def test_update_keeps_the_owners_personal_profile(
+    async_client, async_session, monkeypatch
+):
+    owner, owner_profile, my_profile = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    _install_profile_lists(monkeypatch, {owner: owner_profile, USER_ID: my_profile})
+    factory, kept = await _seed_member_of_another_user(
+        async_session, owner, owner_profile
+    )
     _install_fake_preflight(
         monkeypatch,
-        _preflight_response([_member_preview("keep"), _member_preview("new")]),
+        _preflight_response(
+            [
+                _member_preview("keep", secret="TOKEN"),
+                _member_preview("new", secret="TOKEN"),
+            ]
+        ),
     )
-    calls: list[dict[str, Any]] = []
-    _install_fake_runtime(monkeypatch, calls)
 
     response = await _update(async_client, factory.id)
 
     assert response.status_code == 200, response.text
-    by_member = {call["member"]: call for call in calls}
-    assert by_member["keep"]["run_as_user_id"] == owner
-    assert by_member["keep"]["current_agent_profile_id"] == profile
-    assert by_member["new"]["run_as_user_id"] == USER_ID
-    assert by_member["new"]["current_agent_profile_id"] is None
-    await async_session.refresh(automations["keep"])
-    assert automations["keep"].user_id == owner
-    assert automations["keep"].agent_profile_id == profile
+    await async_session.refresh(kept)
+    assert (kept.user_id, kept.agent_profile_id, kept.model) == (
+        owner,
+        owner_profile,
+        "owner-model",
+    )
+    new = await async_session.scalar(
+        select(Automation).where(Automation.factory_spec_member_id == "new")
+    )
+    assert new is not None
+    assert (new.user_id, new.agent_profile_id) == (USER_ID, my_profile)
+
+
+@pytest.mark.asyncio
+async def test_update_refuses_new_profile_requirements_it_cannot_check(
+    async_client, async_session, monkeypatch
+):
+    owner, owner_profile = uuid.uuid4(), uuid.uuid4()
+    _install_profile_lists(monkeypatch, {owner: owner_profile, USER_ID: uuid.uuid4()})
+    factory, kept = await _seed_member_of_another_user(
+        async_session, owner, owner_profile
+    )
+    _install_fake_preflight(
+        monkeypatch,
+        _preflight_response([_member_preview("keep", secret="OTHER_TOKEN")]),
+    )
+
+    response = await _update(async_client, factory.id)
+
+    assert response.status_code == 422, response.text
+    assert "changes its profile requirements" in response.json()["detail"]
+    await async_session.refresh(kept)
+    await async_session.refresh(factory)
+    assert kept.factory_spec_metadata is not None
+    assert kept.factory_spec_metadata["plugin"]["resolved_ref"] == "sha-old"
+    assert (kept.agent_profile_id, kept.deleted_at) == (owner_profile, None)
+    assert factory.spec_metadata is not None
+    assert factory.spec_metadata["factory_plugin"]["resolved_ref"] == "factory-sha-old"
 
 
 @pytest.mark.asyncio

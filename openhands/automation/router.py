@@ -87,6 +87,7 @@ from openhands.automation.observability import (
 from openhands.automation.outcome_parser_registry import validate_parser_registry
 from openhands.automation.plugin_secrets import preflight_secret_lookup
 from openhands.automation.plugin_specs import (
+    AutomationPluginManifest,
     AutomationPluginSource,
     CreatePluginSpecAutomationRequest,
     PluginSecretLookup,
@@ -694,29 +695,69 @@ async def _prepare_factory_spec_member_runtime(
     request: Request,
     user: AuthenticatedUser,
     session: AsyncSession,
-    run_as_user_id: uuid.UUID,
-    current_agent_profile_id: uuid.UUID | None = None,
+    existing: Automation | None = None,
 ) -> tuple[dict[str, Any], Any, bool | None]:
-    """Automation fields of a preflighted member, without fetching it again."""
-    runtime_fields = await _resolve_plugin_spec_runtime_fields(
-        plugin=AutomationPluginSource(
-            source=member.plugin.source,
-            repo_path=member.plugin.repo_path,
-            ref=member.plugin.requested_ref,
-        ),
-        plugin_config=member.config,
-        request=request,
-        user=user,
-        run_as_user_id=run_as_user_id,
-        pin_ref=True,
-        current_agent_profile_id=current_agent_profile_id,
-        checked=(
-            member.config,
-            member.manifest,
-            member.plugin.resolved_ref,
-            member.runtime.required_plugins,
-        ),
+    """Automation fields of a preflighted member, without fetching it again.
+
+    ``existing`` is the automation the member updates in place. While the
+    manifest keeps its profile requirements, it keeps its model and agent
+    profile as they are: the profile may be personal to the user it runs as,
+    so the caller could not look it up, as for PATCH when the app server
+    refuses the profile API.
+    """
+    plugin = AutomationPluginSource(
+        source=member.plugin.source,
+        repo_path=member.plugin.repo_path,
+        ref=member.plugin.requested_ref,
     )
+    installed = (
+        (existing.factory_spec_metadata or {}).get("manifest") if existing else None
+    )
+    if (
+        existing is not None
+        and installed is not None
+        and _profile_requirements_signature(member.manifest)
+        == _profile_requirements_signature(
+            AutomationPluginManifest.model_validate(installed)
+        )
+    ):
+        runtime_fields = _plugin_runtime_fields(
+            plugin=plugin,
+            plugin_config=member.config,
+            manifest=member.manifest,
+            model=existing.model,
+            agent_profile_id=existing.agent_profile_id,
+            pinned_ref=member.plugin.resolved_ref,
+            pinned_required_plugins=member.runtime.required_plugins,
+        )
+    else:
+        try:
+            runtime_fields = await _resolve_plugin_spec_runtime_fields(
+                plugin=plugin,
+                plugin_config=member.config,
+                request=request,
+                user=user,
+                run_as_user_id=existing.user_id if existing else user.user_id,
+                pin_ref=True,
+                current_agent_profile_id=existing.agent_profile_id
+                if existing
+                else None,
+                checked=(
+                    member.config,
+                    member.manifest,
+                    member.plugin.resolved_ref,
+                    member.runtime.required_plugins,
+                ),
+            )
+        except HTTPException as exc:
+            if existing is None or existing.user_id == user.user_id:
+                raise
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                f"Member {member.id} changes its profile requirements, and its "
+                f"agent profile could not be checked for you: {exc.detail}. "
+                "The user it runs as can update the factory instead.",
+            ) from exc
     trigger, keep_alive = await _plugin_spec_trigger_and_keep_alive(
         member.trigger, None, runtime_fields, user, session
     )
@@ -1119,15 +1160,12 @@ async def update_factory_spec_instance(
     }
     prepared: dict[str, tuple[dict[str, Any], Any, bool | None]] = {}
     for member in preflight.members:
-        # A member updated in place keeps running as its owner, on its profile.
-        owner = current_by_id[member.id] if member.id in kept else None
         prepared[member.id] = await _prepare_factory_spec_member_runtime(
             member=member,
             request=request,
             user=user,
             session=session,
-            run_as_user_id=owner.user_id if owner else user.user_id,
-            current_agent_profile_id=owner.agent_profile_id if owner else None,
+            existing=current_by_id[member.id] if member.id in kept else None,
         )
 
     factory = await _get_spec_managed_factory(
@@ -1312,7 +1350,6 @@ async def install_factory_spec(
             request=request,
             user=user,
             session=session,
-            run_as_user_id=user.user_id,
         )
         provenance = _member_provenance(member, templates[member.id])
         automation = _factory_spec_member_automation(
