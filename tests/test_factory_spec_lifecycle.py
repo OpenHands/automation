@@ -72,8 +72,8 @@ def _automation_manifest(name: str, *, secret: str | None = None) -> dict[str, A
     }
 
 
-def _member_preview(
-    member_id: str,
+def _factory_automation_preview(
+    factory_automation_key: str,
     *,
     source: str = "github:OpenHands/extensions",
     repo_path: str | None = None,
@@ -84,15 +84,15 @@ def _member_preview(
     secret: str | None = None,
 ) -> dict[str, Any]:
     return {
-        "id": member_id,
+        "id": factory_automation_key,
         "plugin": {
             "source": source,
-            "repo_path": repo_path or f"automations/{member_id}",
+            "repo_path": repo_path or f"automations/{factory_automation_key}",
             "requested_ref": requested_ref,
             "resolved_ref": resolved_ref,
             "same_repository": source == "github:OpenHands/extensions",
         },
-        "manifest": _automation_manifest(member_id, secret=secret),
+        "manifest": _automation_manifest(factory_automation_key, secret=secret),
         "config": config or {"repository": "OpenHands/automation"},
         "trigger": _trigger(schedule),
         "runtime": _runtime(secret=secret),
@@ -100,7 +100,7 @@ def _member_preview(
 
 
 def _preflight_response(
-    members: list[dict[str, Any]],
+    automations: list[dict[str, Any]],
     *,
     valid: bool = True,
     errors: list[FactorySpecPreflightError] | None = None,
@@ -109,12 +109,12 @@ def _preflight_response(
 ) -> FactorySpecPreflightResponse:
     declarations = [
         {
-            "id": member["id"],
-            "plugin": {"repo_path": member["plugin"]["repo_path"]},
-            "config_template": member["config"],
-            "trigger": member["trigger"],
+            "id": automation["id"],
+            "plugin": {"repo_path": automation["plugin"]["repo_path"]},
+            "config_template": automation["config"],
+            "trigger": automation["trigger"],
         }
-        for member in members
+        for automation in automations
     ]
     return FactorySpecPreflightResponse.model_validate(
         {
@@ -140,14 +140,14 @@ def _preflight_response(
                 },
             },
             "inputs": {"repository": "OpenHands/automation"},
-            "members": members if valid else [],
+            "automations": automations if valid else [],
             "errors": [error.model_dump() for error in errors or []],
         }
     )
 
 
-def _member_metadata(
-    member_id: str,
+def _factory_automation_metadata(
+    factory_automation_key: str,
     *,
     source: str = "github:OpenHands/extensions",
     repo_path: str | None = None,
@@ -157,14 +157,14 @@ def _member_metadata(
     schedule: str = "0 9 * * *",
     secret: str | None = None,
 ) -> dict[str, Any]:
-    manifest = _automation_manifest(member_id, secret=secret)
+    manifest = _automation_manifest(factory_automation_key, secret=secret)
     return {
-        "kind": "factory_spec_member",
+        "kind": "factory_spec_automation",
         "identifier": "factory-instance",
-        "member_id": member_id,
+        "factory_automation_key": factory_automation_key,
         "plugin": {
             "source": source,
-            "repo_path": repo_path or f"automations/{member_id}",
+            "repo_path": repo_path or f"automations/{factory_automation_key}",
             "requested_ref": requested_ref,
             "resolved_ref": resolved_ref,
             "same_repository": source == "github:OpenHands/extensions",
@@ -177,16 +177,18 @@ def _member_metadata(
 
 def _automation_row(
     factory_id: uuid.UUID,
-    member_id: str,
+    factory_automation_key: str,
     **metadata_overrides: Any,
 ) -> Automation:
-    metadata = _member_metadata(member_id, **metadata_overrides)
+    metadata = _factory_automation_metadata(
+        factory_automation_key, **metadata_overrides
+    )
     return Automation(
         user_id=USER_ID,
         created_by_user_id=USER_ID,
         org_id=ORG_ID,
-        name=member_id,
-        description=f"{member_id} automation",
+        name=factory_automation_key,
+        description=f"{factory_automation_key} automation",
         trigger=metadata["trigger"],
         tarball_path="plugin-spec://runtime",
         entrypoint="python main.py",
@@ -199,7 +201,7 @@ def _automation_row(
             "config": metadata["config"],
         },
         factory_id=factory_id,
-        factory_spec_member_id=member_id,
+        factory_spec_automation_key=factory_automation_key,
         factory_spec_metadata=metadata,
     )
 
@@ -228,8 +230,10 @@ async def _seed_factory(
     session.add(factory)
     await session.flush()
     automations = {
-        member_id: _automation_row(factory.id, member_id, **spec)
-        for member_id, spec in member_specs.items()
+        factory_automation_key: _automation_row(
+            factory.id, factory_automation_key, **spec
+        )
+        for factory_automation_key, spec in member_specs.items()
     }
     session.add_all(automations.values())
     await session.commit()
@@ -278,7 +282,8 @@ def _install_fake_runtime(
         )
 
     monkeypatch.setattr(
-        "openhands.automation.router._prepare_factory_spec_member_runtime", fake_runtime
+        "openhands.automation.router._prepare_factory_spec_automation_runtime",
+        fake_runtime,
     )
 
 
@@ -316,15 +321,19 @@ async def test_update_preflight_diff_is_read_only(
     )
     target = _preflight_response(
         [
-            _member_preview("unchanged", resolved_ref="sha-old"),
-            _member_preview("ref-moved", requested_ref="v2", resolved_ref="sha-v2"),
-            _member_preview(
+            _factory_automation_preview("unchanged", resolved_ref="sha-old"),
+            _factory_automation_preview(
+                "ref-moved", requested_ref="v2", resolved_ref="sha-v2"
+            ),
+            _factory_automation_preview(
                 "commit-moved", requested_ref="main", resolved_ref="sha-new"
             ),
-            _member_preview(
+            _factory_automation_preview(
                 "reused", source="github:new/source", resolved_ref="sha-new"
             ),
-            _member_preview("added", resolved_ref="sha-added", secret="NEW_TOKEN"),
+            _factory_automation_preview(
+                "added", resolved_ref="sha-added", secret="NEW_TOKEN"
+            ),
         ]
     )
     _install_fake_preflight(monkeypatch, target)
@@ -350,7 +359,7 @@ async def test_update_preflight_diff_is_read_only(
         "destructive": 2,
         "warnings": 1,
     }
-    changes = {change["member_id"]: change for change in body["changes"]}
+    changes = {change["factory_automation_key"]: change for change in body["changes"]}
     assert changes["added"]["type"] == "added"
     assert changes["commit-moved"]["type"] == "updated"
     assert changes["removed"]["type"] == "removed"
@@ -383,11 +392,11 @@ async def test_update_apply_requires_destructive_confirmation_and_then_applies(
     )
     target = _preflight_response(
         [
-            _member_preview("keep", resolved_ref="sha-old"),
-            _member_preview(
+            _factory_automation_preview("keep", resolved_ref="sha-old"),
+            _factory_automation_preview(
                 "replace", source="github:new/source", resolved_ref="sha-new"
             ),
-            _member_preview("add", resolved_ref="sha-add"),
+            _factory_automation_preview("add", resolved_ref="sha-add"),
         ],
         description=None,
     )
@@ -415,7 +424,9 @@ async def test_update_apply_requires_destructive_confirmation_and_then_applies(
         == "factory-sha-new"
     )
     rows = list(await async_session.scalars(select(Automation)))
-    live = {row.factory_spec_member_id: row for row in rows if row.deleted_at is None}
+    live = {
+        row.factory_spec_automation_key: row for row in rows if row.deleted_at is None
+    }
     assert set(live) == {"keep", "replace", "add"}
     assert live["replace"].id != automations["replace"].id
     assert (
@@ -440,9 +451,9 @@ async def test_update_apply_preflight_failure_has_no_writes(
 ):
     factory, automations = await _seed_factory(async_session, {"keep": {}})
     error = FactorySpecPreflightError(
-        code="member_plugin_ref_not_found",
+        code="factory_automation_plugin_ref_not_found",
         location="factory.automations.keep.plugin",
-        message="Cannot resolve member ref",
+        message="Cannot resolve factory automation ref",
         hint="Check the ref.",
     )
     _install_fake_preflight(
@@ -467,21 +478,21 @@ async def test_update_apply_preflight_failure_has_no_writes(
 
 
 @pytest.mark.asyncio
-async def test_delete_factory_spec_instance_cleans_members_and_preserves_non_members(
+async def test_delete_factory_spec_cleans_factory_automations_preserves_manual(
     async_client, async_session
 ):
     factory, automations = await _seed_factory(async_session, {"one": {}, "two": {}})
-    non_member = Automation(
+    non_automation = Automation(
         user_id=USER_ID,
         created_by_user_id=USER_ID,
         org_id=ORG_ID,
-        name="manual member",
+        name="manual automation",
         trigger=_trigger(),
         tarball_path="https://example.com/manual.tgz",
         entrypoint="python main.py",
         factory_id=factory.id,
     )
-    async_session.add(non_member)
+    async_session.add(non_automation)
     await async_session.commit()
 
     response = await async_client.delete(
@@ -493,16 +504,16 @@ async def test_delete_factory_spec_instance_cleans_members_and_preserves_non_mem
     assert set(body["deleted_automation_ids"]) == {
         str(item.id) for item in automations.values()
     }
-    assert body["preserved_automation_ids"] == [str(non_member.id)]
+    assert body["preserved_automation_ids"] == [str(non_automation.id)]
     async_session.expunge(factory)
     assert await async_session.get(Factory, factory.id) is None
     for automation in automations.values():
         await async_session.refresh(automation)
         assert automation.deleted_at is not None
         assert automation.factory_id is None
-    await async_session.refresh(non_member)
-    assert non_member.deleted_at is None
-    assert non_member.factory_id is None
+    await async_session.refresh(non_automation)
+    assert non_automation.deleted_at is None
+    assert non_automation.factory_id is None
 
 
 @pytest.mark.asyncio
@@ -569,16 +580,16 @@ async def test_lifecycle_routes_404_for_non_spec_factories(
 
 
 @pytest.mark.asyncio
-async def test_update_stores_member_ids_and_reports_no_change_afterwards(
+async def test_update_stores_factory_automation_keys_and_reports_no_change_afterwards(
     async_client, async_session, monkeypatch
 ):
     factory, _automations = await _seed_factory(async_session, {"keep": {}})
-    member = _member_preview("keep", resolved_ref="sha-old")
-    member["runtime"]["plugin_source_secrets"] = ["TOKEN"]
-    member["runtime"]["required_plugins"] = [
+    factory_automation = _factory_automation_preview("keep", resolved_ref="sha-old")
+    factory_automation["runtime"]["plugin_source_secrets"] = ["TOKEN"]
+    factory_automation["runtime"]["required_plugins"] = [
         {"source": "github:o/r", "ref": "main", "resolved_ref": "sha-plugin"}
     ]
-    _install_fake_preflight(monkeypatch, _preflight_response([member]))
+    _install_fake_preflight(monkeypatch, _preflight_response([factory_automation]))
     _install_fake_runtime(monkeypatch)
 
     applied = await _update(async_client, factory.id)
@@ -600,7 +611,8 @@ async def test_update_refuses_changes_the_user_did_not_confirm(
     factory, automations = await _seed_factory(async_session, {"a": {}, "b": {}})
     _install_fake_runtime(monkeypatch)
     _install_fake_preflight(
-        monkeypatch, _preflight_response([_member_preview("b", resolved_ref="sha-old")])
+        monkeypatch,
+        _preflight_response([_factory_automation_preview("b", resolved_ref="sha-old")]),
     )
     shown = await _preview(async_client, factory.id)
     # The author pushes again while the user reads the preview.
@@ -632,13 +644,15 @@ async def test_update_refuses_when_members_change_before_the_lock(
     factory, automations = await _seed_factory(async_session, {"keep": {}})
     _install_fake_preflight(
         monkeypatch,
-        _preflight_response([_member_preview("keep"), _member_preview("new")]),
+        _preflight_response(
+            [_factory_automation_preview("keep"), _factory_automation_preview("new")]
+        ),
     )
     _install_fake_runtime(monkeypatch)
-    fake_runtime = router_module._prepare_factory_spec_member_runtime
+    fake_runtime = router_module._prepare_factory_spec_automation_runtime
 
     async def concurrent_update(**kwargs):
-        # Another update adds the member while this one is fetching.
+        # Another update adds the factory automation while this one is fetching.
         if kwargs["member"].id == "new":
             async with async_session_factory() as other:
                 other.add(_automation_row(factory.id, "new"))
@@ -646,7 +660,7 @@ async def test_update_refuses_when_members_change_before_the_lock(
         return await fake_runtime(**kwargs)
 
     monkeypatch.setattr(
-        router_module, "_prepare_factory_spec_member_runtime", concurrent_update
+        router_module, "_prepare_factory_spec_automation_runtime", concurrent_update
     )
 
     response = await _update(async_client, factory.id)
@@ -654,7 +668,7 @@ async def test_update_refuses_when_members_change_before_the_lock(
     assert response.status_code == 409, response.text
     assert "changed since it was previewed" in response.json()["detail"]["message"]
     rows = await async_session.scalars(
-        select(Automation).where(Automation.factory_spec_member_id == "new")
+        select(Automation).where(Automation.factory_spec_automation_key == "new")
     )
     assert len(list(rows)) == 1
 
@@ -679,7 +693,7 @@ def _install_profile_lists(
     )
 
 
-async def _seed_member_of_another_user(async_session, owner, profile):
+async def _seed_factory_automation_of_another_user(async_session, owner, profile):
     factory, automations = await _seed_factory(
         async_session, {"keep": {"secret": "TOKEN"}}
     )
@@ -696,15 +710,15 @@ async def test_update_keeps_the_owners_personal_profile(
 ):
     owner, owner_profile, my_profile = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     _install_profile_lists(monkeypatch, {owner: owner_profile, USER_ID: my_profile})
-    factory, kept = await _seed_member_of_another_user(
+    factory, kept = await _seed_factory_automation_of_another_user(
         async_session, owner, owner_profile
     )
     _install_fake_preflight(
         monkeypatch,
         _preflight_response(
             [
-                _member_preview("keep", secret="TOKEN"),
-                _member_preview("new", secret="TOKEN"),
+                _factory_automation_preview("keep", secret="TOKEN"),
+                _factory_automation_preview("new", secret="TOKEN"),
             ]
         ),
     )
@@ -719,7 +733,7 @@ async def test_update_keeps_the_owners_personal_profile(
         "owner-model",
     )
     new = await async_session.scalar(
-        select(Automation).where(Automation.factory_spec_member_id == "new")
+        select(Automation).where(Automation.factory_spec_automation_key == "new")
     )
     assert new is not None
     assert (new.user_id, new.agent_profile_id) == (USER_ID, my_profile)
@@ -731,12 +745,14 @@ async def test_update_refuses_new_profile_requirements_it_cannot_check(
 ):
     owner, owner_profile = uuid.uuid4(), uuid.uuid4()
     _install_profile_lists(monkeypatch, {owner: owner_profile, USER_ID: uuid.uuid4()})
-    factory, kept = await _seed_member_of_another_user(
+    factory, kept = await _seed_factory_automation_of_another_user(
         async_session, owner, owner_profile
     )
     _install_fake_preflight(
         monkeypatch,
-        _preflight_response([_member_preview("keep", secret="OTHER_TOKEN")]),
+        _preflight_response(
+            [_factory_automation_preview("keep", secret="OTHER_TOKEN")]
+        ),
     )
 
     response = await _update(async_client, factory.id)
@@ -758,7 +774,7 @@ async def test_update_uses_new_inputs_when_given(
 ):
     factory, _automations = await _seed_factory(async_session, {"keep": {}})
     requests: list[Any] = []
-    response = _preflight_response([_member_preview("keep")])
+    response = _preflight_response([_factory_automation_preview("keep")])
 
     async def fake_preflight(request, **kwargs):
         requests.append(request)
@@ -776,11 +792,13 @@ async def test_update_uses_new_inputs_when_given(
 
 
 @pytest.mark.asyncio
-async def test_removed_member_stays_attached_for_its_running_runs(
+async def test_removed_factory_automation_stays_attached_for_its_running_runs(
     async_client, async_session, monkeypatch
 ):
     factory, automations = await _seed_factory(async_session, {"keep": {}, "gone": {}})
-    _install_fake_preflight(monkeypatch, _preflight_response([_member_preview("keep")]))
+    _install_fake_preflight(
+        monkeypatch, _preflight_response([_factory_automation_preview("keep")])
+    )
     _install_fake_runtime(monkeypatch)
 
     response = await _update(async_client, factory.id, confirm_destructive=True)

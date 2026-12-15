@@ -51,7 +51,7 @@ from openhands.automation.factory.spec_protection import (
     is_factory_spec_managed_automation,
 )
 from openhands.automation.factory.specs import (
-    FactoryMemberPreview,
+    FactoryAutomationPreview,
     FactoryPluginPreview,
     FactoryPluginSource,
     FactorySpecChangeEntry,
@@ -542,7 +542,7 @@ async def preflight_factory_spec_endpoint(
     return await preflight_factory_spec(
         body,
         allow_local_sources=_allow_local_plugin_sources(),
-        max_members=get_config().service.factory_spec_max_members,
+        max_automations=get_config().service.factory_spec_max_automations,
         secrets=_plugin_secrets_for(request, user.user_id, user.org_id),
     )
 
@@ -641,7 +641,7 @@ async def _factory_spec_install_response(
         await session.scalars(
             select(Automation)
             .where(Automation.factory_id == factory.id, Automation.deleted_at.is_(None))
-            .order_by(Automation.factory_spec_member_id, Automation.id)
+            .order_by(Automation.factory_spec_automation_key, Automation.id)
         )
     ).all()
     return FactorySpecInstallResponse(
@@ -659,10 +659,10 @@ def _factory_plugin_provenance(
     )
 
 
-def _member_provenance(
-    member: FactoryMemberPreview, config_template: Any
+def _factory_automation_provenance(
+    member: FactoryAutomationPreview, config_template: Any
 ) -> dict[str, Any]:
-    """What the factory and the member both record about a member's source."""
+    """Factory provenance recorded on the factory and automation row."""
     return {
         "plugin": member.plugin.model_dump(),
         "config_template": config_template,
@@ -670,19 +670,19 @@ def _member_provenance(
     }
 
 
-def _factory_spec_member_metadata(
+def _factory_spec_automation_metadata(
     *,
     factory_id: uuid.UUID,
     identifier: str,
     factory_plugin: dict[str, Any],
-    member: FactoryMemberPreview,
+    member: FactoryAutomationPreview,
     provenance: dict[str, Any],
     trigger: Any,
 ) -> dict[str, Any]:
     return {
-        "kind": "factory_spec_member",
+        "kind": "factory_spec_automation",
         "identifier": identifier,
-        "member_id": member.id,
+        "factory_automation_key": member.id,
         "factory_id": str(factory_id),
         "factory_plugin": factory_plugin,
         **provenance,
@@ -693,17 +693,17 @@ def _factory_spec_member_metadata(
     }
 
 
-async def _prepare_factory_spec_member_runtime(
+async def _prepare_factory_spec_automation_runtime(
     *,
-    member: FactoryMemberPreview,
+    member: FactoryAutomationPreview,
     request: Request,
     user: AuthenticatedUser,
     session: AsyncSession,
     existing: Automation | None = None,
 ) -> tuple[dict[str, Any], Any, bool | None]:
-    """Automation fields of a preflighted member, without fetching it again.
+    """Automation fields of a preflighted factory automation, without fetching it again.
 
-    ``existing`` is the automation the member updates in place. While the
+    ``existing`` is the automation the factory automation updates in place. While the
     manifest keeps its profile requirements, it keeps its model and agent
     profile as they are: the profile may be personal to the user it runs as,
     so the caller could not look it up, as for PATCH when the app server
@@ -758,9 +758,11 @@ async def _prepare_factory_spec_member_runtime(
                 raise
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
-                f"Member {member.id} changes its profile requirements, and its "
-                f"agent profile could not be checked for you: {exc.detail}. "
-                "The user it runs as can update the factory instead.",
+                (
+                    f"Factory automation {member.id} changes its profile requirements; "
+                    f"agent profile could not be checked for you: {exc.detail}. "
+                    "The user it runs as can update the factory instead."
+                ),
             ) from exc
     trigger, keep_alive = await _plugin_spec_trigger_and_keep_alive(
         member.trigger, None, runtime_fields, user, session
@@ -768,14 +770,14 @@ async def _prepare_factory_spec_member_runtime(
     return runtime_fields, trigger, keep_alive
 
 
-def _factory_spec_member_automation(
+def _factory_spec_managed_automation(
     request: Request,
     user: AuthenticatedUser,
     runtime_fields: dict[str, Any],
     trigger: Any,
     keep_alive: bool | None,
     *,
-    member: FactoryMemberPreview,
+    member: FactoryAutomationPreview,
     factory_id: uuid.UUID,
     metadata: dict[str, Any],
 ) -> Automation:
@@ -793,7 +795,7 @@ def _factory_spec_member_automation(
         description=member.manifest.description,
         preset_metadata={"preset_type": "plugin_spec", "factory_spec": True},
         factory_id=factory_id,
-        factory_spec_member_id=member.id,
+        factory_spec_automation_key=member.id,
         factory_spec_metadata=metadata,
         timeout=default_automation_timeout(None),
         keep_alive=keep_alive,
@@ -829,7 +831,7 @@ async def _get_spec_managed_factory(
     return factory
 
 
-async def _factory_spec_member_automations(
+async def _factory_spec_managed_automations(
     session: AsyncSession, factory: Factory
 ) -> list[Automation]:
     rows = await session.scalars(
@@ -837,21 +839,21 @@ async def _factory_spec_member_automations(
         .where(
             Automation.factory_id == factory.id,
             Automation.deleted_at.is_(None),
-            Automation.factory_spec_member_id.is_not(None),
+            Automation.factory_spec_automation_key.is_not(None),
             Automation.factory_spec_metadata.is_not(None),
         )
-        .order_by(Automation.factory_spec_member_id, Automation.id)
+        .order_by(Automation.factory_spec_automation_key, Automation.id)
         # Read again after the lock: the rows may have changed since.
         .execution_options(populate_existing=True)
     )
     return list(rows)
 
 
-def _by_member_id(automations: list[Automation]) -> dict[str, Automation]:
+def _by_factory_automation_key(automations: list[Automation]) -> dict[str, Automation]:
     return {
-        automation.factory_spec_member_id: automation
+        automation.factory_spec_automation_key: automation
         for automation in automations
-        if automation.factory_spec_member_id is not None
+        if automation.factory_spec_automation_key is not None
     }
 
 
@@ -876,7 +878,7 @@ async def _preflight_factory_spec_update(
             approved_secret_sources=body.approved_secret_sources,
         ),
         allow_local_sources=_allow_local_plugin_sources(),
-        max_members=get_config().service.factory_spec_max_members,
+        max_automations=get_config().service.factory_spec_max_automations,
         secrets=_plugin_secrets_for(request, user.user_id, user.org_id),
     )
 
@@ -893,9 +895,9 @@ _RUNTIME_LABELS = {
 
 
 def _runtime_warnings(
-    member: FactoryMemberPreview, installed: dict[str, Any] | None
+    member: FactoryAutomationPreview, installed: dict[str, Any] | None
 ) -> list[str]:
-    """What a new member needs, or what changed since ``installed``."""
+    """What a new factory automation needs, or what changed since ``installed``."""
     target = member.runtime.model_dump(mode="json")
     if installed is None:
         needs = [
@@ -936,18 +938,20 @@ _CHANGE_LABELS = {
 }
 
 
-def _member_change(
-    member_id: str,
+def _factory_automation_change(
+    factory_automation_key: str,
     automation: Automation | None,
-    target: FactoryMemberPreview | None,
+    target: FactoryAutomationPreview | None,
 ) -> FactorySpecChangeEntry:
     if automation is None:
         assert target is not None
         return FactorySpecChangeEntry(
             type=FactorySpecChangeType.ADDED,
-            member_id=member_id,
+            factory_automation_key=factory_automation_key,
             destructive=False,
-            message=f"Automation {member_id} will be created in this factory.",
+            message=(
+                f"Automation {factory_automation_key} will be created in this factory."
+            ),
             after=_change_source(target.plugin.model_dump()),
             changed_fields=["source", "rendered_config", "trigger"],
             warnings=_runtime_warnings(target, None),
@@ -957,11 +961,11 @@ def _member_change(
     if target is None:
         return FactorySpecChangeEntry(
             type=FactorySpecChangeType.REMOVED,
-            member_id=member_id,
+            factory_automation_key=factory_automation_key,
             destructive=True,
             message=(
-                f"Automation {member_id} is no longer declared and will be "
-                "removed from this factory."
+                f"Automation {factory_automation_key} is no longer declared "
+                "and will be removed from this factory."
             ),
             before=before,
             changed_fields=["removed"],
@@ -992,20 +996,20 @@ def _member_change(
     if warnings:
         changed.append("runtime_requirements")
     if not changed:
-        message = f"Automation {member_id} is unchanged."
+        message = f"Automation {factory_automation_key} is unchanged."
     elif destructive:
         message = (
-            f"Automation {member_id} changes plugin identity and will be recreated "
-            "after destructive confirmation."
+            f"Automation {factory_automation_key} changes plugin identity "
+            "and will be recreated after destructive confirmation."
         )
     else:
         labels = ", ".join(_CHANGE_LABELS.get(field, field) for field in changed)
-        message = f"Automation {member_id} will update {labels}."
+        message = f"Automation {factory_automation_key} will update {labels}."
     return FactorySpecChangeEntry(
         type=FactorySpecChangeType.UPDATED
         if changed
         else FactorySpecChangeType.UNCHANGED,
-        member_id=member_id,
+        factory_automation_key=factory_automation_key,
         destructive=destructive,
         message=message,
         before=before,
@@ -1026,13 +1030,15 @@ def _build_factory_spec_update_preview(
             factory=preflight.factory,
             inputs=preflight.inputs,
         )
-    current_by_id = _by_member_id(current_automations)
-    target_by_id = {member.id: member for member in preflight.members}
+    current_by_id = _by_factory_automation_key(current_automations)
+    target_by_id = {automation.id: automation for automation in preflight.automations}
     changes = [
-        _member_change(
-            member_id, current_by_id.get(member_id), target_by_id.get(member_id)
+        _factory_automation_change(
+            factory_automation_key,
+            current_by_id.get(factory_automation_key),
+            target_by_id.get(factory_automation_key),
         )
-        for member_id in sorted(current_by_id.keys() | target_by_id.keys())
+        for factory_automation_key in sorted(current_by_id.keys() | target_by_id.keys())
     ]
     counts = Counter(change.type for change in changes)
     # Ties a confirmation to these changes of these rows.
@@ -1095,7 +1101,7 @@ def _require_applicable_update(
         )
 
 
-async def _soft_delete_factory_spec_member(
+async def _soft_delete_factory_spec_automation(
     session: AsyncSession, automation: Automation
 ) -> None:
     await _soft_delete_automation(
@@ -1126,7 +1132,7 @@ async def preflight_factory_spec_update_endpoint(
     factory = await _get_spec_managed_factory(session, user.org_id, factory_id)
     preflight = await _preflight_factory_spec_update(factory, body, request, user)
     return _build_factory_spec_update_preview(
-        await _factory_spec_member_automations(session, factory), preflight
+        await _factory_spec_managed_automations(session, factory), preflight
     )
 
 
@@ -1142,14 +1148,14 @@ async def update_factory_spec_instance(
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> FactorySpecInstallResponse:
     """Apply an update. Git and profile lookups run before the factory is
-    locked; the members are then read again, and a change in between is a 409
-    with the new preview."""
+    locked; factory automations are then read again. A concurrent change returns
+    409 with the new preview."""
     require_run_as_permission(
         user, "Only admins and owners can update spec-managed factories"
     )
     factory = await _get_spec_managed_factory(session, user.org_id, factory_id)
     preflight = await _preflight_factory_spec_update(factory, body, request, user)
-    current = await _factory_spec_member_automations(session, factory)
+    current = await _factory_spec_managed_automations(session, factory)
     preview = _build_factory_spec_update_preview(current, preflight)
     _require_applicable_update(
         preview,
@@ -1157,28 +1163,28 @@ async def update_factory_spec_instance(
         confirm_destructive=body.confirm_destructive,
     )
     assert preflight.factory is not None
-    current_by_id = _by_member_id(current)
+    current_by_id = _by_factory_automation_key(current)
     kept = {
-        change.member_id
+        change.factory_automation_key
         for change in preview.changes
         if change.type
         in {FactorySpecChangeType.UPDATED, FactorySpecChangeType.UNCHANGED}
         and not change.destructive
     }
     prepared: dict[str, tuple[dict[str, Any], Any, bool | None]] = {}
-    for member in preflight.members:
-        prepared[member.id] = await _prepare_factory_spec_member_runtime(
-            member=member,
+    for automation in preflight.automations:
+        prepared[automation.id] = await _prepare_factory_spec_automation_runtime(
+            member=automation,
             request=request,
             user=user,
             session=session,
-            existing=current_by_id[member.id] if member.id in kept else None,
+            existing=current_by_id[automation.id] if automation.id in kept else None,
         )
 
     factory = await _get_spec_managed_factory(
         session, user.org_id, factory_id, lock=True
     )
-    current = await _factory_spec_member_automations(session, factory)
+    current = await _factory_spec_managed_automations(session, factory)
     _require_applicable_update(
         _build_factory_spec_update_preview(current, preflight),
         fingerprint=preview.fingerprint,
@@ -1188,41 +1194,41 @@ async def update_factory_spec_instance(
     identifier = factory.spec_identifier or str(factory.id)
     factory_plugin = _factory_plugin_provenance(preflight)
     templates = {
-        member.id: member.config_template
-        for member in preflight.factory.manifest.automations
+        automation.id: automation.config_template
+        for automation in preflight.factory.manifest.automations
     }
-    target_by_id = {member.id: member for member in preflight.members}
+    target_by_id = {automation.id: automation for automation in preflight.automations}
     touched: list[Automation] = []
-    members: list[dict[str, Any]] = []
+    factory_automations: list[dict[str, Any]] = []
     for change in preview.changes:
-        automation = current_by_id.get(change.member_id)
+        automation = current_by_id.get(change.factory_automation_key)
         if automation is not None and (
             change.type == FactorySpecChangeType.REMOVED or change.destructive
         ):
-            await _soft_delete_factory_spec_member(session, automation)
+            await _soft_delete_factory_spec_automation(session, automation)
             touched.append(automation)
             automation = None
-        member = target_by_id.get(change.member_id)
-        if member is None:
+        target = target_by_id.get(change.factory_automation_key)
+        if target is None:
             continue
-        runtime_fields, trigger, keep_alive = prepared[member.id]
-        provenance = _member_provenance(member, templates[member.id])
-        metadata = _factory_spec_member_metadata(
+        runtime_fields, trigger, keep_alive = prepared[target.id]
+        provenance = _factory_automation_provenance(target, templates[target.id])
+        metadata = _factory_spec_automation_metadata(
             factory_id=factory.id,
             identifier=identifier,
             factory_plugin=factory_plugin,
-            member=member,
+            member=target,
             provenance=provenance,
             trigger=trigger,
         )
         if automation is None:
-            automation = _factory_spec_member_automation(
+            automation = _factory_spec_managed_automation(
                 request,
                 user,
                 runtime_fields,
                 trigger,
                 keep_alive,
-                member=member,
+                member=target,
                 factory_id=factory.id,
                 metadata=metadata,
             )
@@ -1231,14 +1237,18 @@ async def update_factory_spec_instance(
             for field, value in runtime_fields.items():
                 if field != "manifest":
                     setattr(automation, field, value)
-            automation.name = member.manifest.name
-            automation.description = member.manifest.description
+            automation.name = target.manifest.name
+            automation.description = target.manifest.description
             automation.trigger = trigger.model_dump()
             automation.keep_alive = keep_alive
             automation.factory_spec_metadata = metadata
         touched.append(automation)
-        members.append(
-            {"id": member.id, "automation_id": str(automation.id), **provenance}
+        factory_automations.append(
+            {
+                "factory_automation_key": target.id,
+                "automation_id": str(automation.id),
+                **provenance,
+            }
         )
 
     factory.description = preflight.factory.description
@@ -1247,7 +1257,7 @@ async def update_factory_spec_instance(
         "factory_plugin": factory_plugin,
         "inputs": preflight.inputs,
         "manifest": preflight.factory.manifest.model_dump(mode="json"),
-        "automations": members,
+        "automations": factory_automations,
     }
     await session.flush()
     for automation in touched:
@@ -1266,14 +1276,14 @@ async def delete_factory_spec_instance(
     session: AsyncSession = Depends(get_session, scope="function"),
     client: Any = Depends(get_http_client),
 ) -> FactorySpecDeleteResponse:
-    """Archive the spec's members, detach every automation, delete the factory."""
+    """Archive spec-created automations, detach automations, delete factory."""
     require_run_as_permission(
         user, "Only admins and owners can delete spec-managed factories"
     )
     factory = await _get_spec_managed_factory(
         session, user.org_id, factory_id, lock=True
     )
-    # Archived members too, through the ORM so each detach reaches the audit.
+    # Include archived factory automations so every detach reaches the audit log.
     rows = list(
         await session.scalars(
             select(Automation).where(Automation.factory_id == factory.id)
@@ -1283,7 +1293,7 @@ async def delete_factory_spec_instance(
     managed = [a for a in live if is_factory_spec_managed_automation(a)]
     preserved = [a for a in live if not is_factory_spec_managed_automation(a)]
     for automation in managed:
-        await _soft_delete_factory_spec_member(session, automation)
+        await _soft_delete_factory_spec_automation(session, automation)
     for automation in rows:
         automation.factory_id = None
     await session.flush()
@@ -1315,14 +1325,14 @@ async def install_factory_spec(
     user: AuthenticatedUser = Depends(require_automation_creator),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> FactorySpecInstallResponse:
-    """Install a spec-managed factory and all member automations."""
+    """Install a spec-managed factory and all factory automations."""
     require_run_as_permission(
         user, "Only admins and owners can install spec-managed factories"
     )
     preflight = await preflight_factory_spec(
         body,
         allow_local_sources=_allow_local_plugin_sources(),
-        max_members=get_config().service.factory_spec_max_members,
+        max_automations=get_config().service.factory_spec_max_automations,
         secrets=_plugin_secrets_for(request, user.user_id, user.org_id),
     )
     if not preflight.valid or preflight.factory is None:
@@ -1342,43 +1352,50 @@ async def install_factory_spec(
 
     factory_plugin = _factory_plugin_provenance(preflight)
     templates = {
-        member.id: member.config_template for member in plugin.manifest.automations
+        automation.id: automation.config_template
+        for automation in plugin.manifest.automations
     }
     factory_id = uuid.uuid4()
     automations: list[Automation] = []
-    members: list[dict[str, Any]] = []
-    for member in preflight.members:
+    factory_automations: list[dict[str, Any]] = []
+    for factory_automation in preflight.automations:
         (
             runtime_fields,
             trigger,
             keep_alive,
-        ) = await _prepare_factory_spec_member_runtime(
-            member=member,
+        ) = await _prepare_factory_spec_automation_runtime(
+            member=factory_automation,
             request=request,
             user=user,
             session=session,
         )
-        provenance = _member_provenance(member, templates[member.id])
-        automation = _factory_spec_member_automation(
+        provenance = _factory_automation_provenance(
+            factory_automation, templates[factory_automation.id]
+        )
+        automation = _factory_spec_managed_automation(
             request,
             user,
             runtime_fields,
             trigger,
             keep_alive,
-            member=member,
+            member=factory_automation,
             factory_id=factory_id,
-            metadata=_factory_spec_member_metadata(
+            metadata=_factory_spec_automation_metadata(
                 factory_id=factory_id,
                 identifier=body.identifier,
                 factory_plugin=factory_plugin,
-                member=member,
+                member=factory_automation,
                 provenance=provenance,
                 trigger=trigger,
             ),
         )
         automations.append(automation)
-        members.append(
-            {"id": member.id, "automation_id": str(automation.id), **provenance}
+        factory_automations.append(
+            {
+                "factory_automation_key": factory_automation.id,
+                "automation_id": str(automation.id),
+                **provenance,
+            }
         )
 
     factory = Factory(
@@ -1393,7 +1410,7 @@ async def install_factory_spec(
             "factory_plugin": factory_plugin,
             "inputs": preflight.inputs,
             "manifest": plugin.manifest.model_dump(mode="json"),
-            "automations": members,
+            "automations": factory_automations,
         },
     )
     session.add(factory)
@@ -1427,7 +1444,9 @@ async def install_factory_spec(
                 {
                     "creation_path": "factory_spec",
                     "factory_spec_identifier": body.identifier,
-                    "factory_spec_member_id": automation.factory_spec_member_id,
+                    "factory_spec_automation_key": (
+                        automation.factory_spec_automation_key
+                    ),
                     "automation_name": automation.name,
                     "is_first_automation_in_org": (
                         (existing_automation_count or 0) == 0 and index == 0

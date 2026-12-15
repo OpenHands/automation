@@ -1387,7 +1387,7 @@ class AutomationResponse(BaseModel):
     prompt: str | None
     preset_metadata: dict | None = None
     plugin_spec: dict | None = None
-    factory_spec_member_id: str | None = None
+    factory_spec_automation_key: str | None = None
     factory_spec_metadata: dict[str, Any] | None = None
     trigger: dict
     observability_associations: dict[str, str] | None = None

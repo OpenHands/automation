@@ -15,7 +15,7 @@ def is_factory_spec_managed_factory(factory: Factory) -> bool:
 
 def is_factory_spec_managed_automation(automation: Automation) -> bool:
     return (
-        automation.factory_spec_member_id is not None
+        automation.factory_spec_automation_key is not None
         and automation.factory_spec_metadata is not None
     )
 
