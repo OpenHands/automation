@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from openhands.automation import factory_specs, plugin_specs
+from openhands.automation import plugin_specs
+from openhands.automation.factory import specs as factory_specs
 from openhands.automation.factory.specs import (
     FactorySpecPreflightRequest,
     FactorySpecPreflightResponse,
