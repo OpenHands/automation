@@ -1,7 +1,7 @@
 """Add an optional factory markdown description.
 
-Revision ID: 047
-Revises: 046
+Revision ID: 049
+Revises: 048
 Create Date: 2026-12-12
 """
 
@@ -11,8 +11,8 @@ from alembic import op
 from sqlalchemy import Column, Text
 
 
-revision: str = "047"
-down_revision: str = "046"
+revision: str = "049"
+down_revision: str = "048"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
