@@ -20,7 +20,9 @@ from openhands.automation.auth import (
 )
 from openhands.automation.db import get_session, using_sqlite
 from openhands.automation.factory.spec_protection import (
+    assert_generic_factory_delete_allowed,
     assert_generic_factory_detach_allowed,
+    assert_generic_factory_update_allowed,
 )
 from openhands.automation.models import Automation, AutomationOutcomeValue, Factory
 from openhands.automation.outcome_values import MAX_OUTCOME_KEYS, validate_outcome_key
@@ -303,6 +305,7 @@ async def rename_factory(
 ) -> FactoryResponse:
     """Rename a factory."""
     factory = await get_org_factory(session, user.org_id, factory_id)
+    assert_generic_factory_update_allowed(factory)
     factory.name = data.name
     await session.flush()
     await session.refresh(factory)
@@ -330,6 +333,7 @@ async def put_factory_outcome_key(
 ) -> FactoryResponse:
     _checked_outcome_key(key)
     factory = await get_org_factory(session, user.org_id, factory_id, lock="update")
+    assert_generic_factory_update_allowed(factory)
     keys = _outcome_keys(factory)
     current = OutcomeKeyDefinition.model_validate(keys[key]) if key in keys else None
     if (
@@ -362,6 +366,7 @@ async def delete_factory_outcome_key(
 ) -> None:
     _checked_outcome_key(key)
     factory = await get_org_factory(session, user.org_id, factory_id, lock="update")
+    assert_generic_factory_update_allowed(factory)
     keys = _outcome_keys(factory)
     if key not in keys:
         return
@@ -388,6 +393,7 @@ async def delete_factory(
     delete.
     """
     factory = await get_org_factory(session, user.org_id, factory_id, lock="update")
+    assert_generic_factory_delete_allowed(factory)
 
     # Loaded and set through the ORM, not left to the foreign key's SET NULL, so
     # each detach reaches the automation change audit.

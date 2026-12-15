@@ -2,29 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
-
 from fastapi import HTTPException, status
-from pydantic import BaseModel
 
 from openhands.automation.models import Automation, Factory
-
-
-PROTECTED_FACTORY_SPEC_MEMBER_UPDATE_FIELDS = frozenset(
-    {
-        "agent_profile_id",
-        "config",
-        "entrypoint",
-        "factory_id",
-        "model",
-        "plugin",
-        "prompt",
-        "setup_script_path",
-        "tarball_path",
-        "trigger",
-    }
-)
 
 
 def factory_spec_identifier_for_factory(factory: Factory) -> str | None:
@@ -56,9 +36,11 @@ def is_factory_spec_managed_automation(automation: Automation) -> bool:
     )
 
 
-def factory_spec_automation_conflict(automation: Automation) -> HTTPException:
+def assert_generic_automation_update_allowed(automation: Automation) -> None:
+    if not is_factory_spec_managed_automation(automation):
+        return
     identifier = factory_spec_identifier_for_automation(automation) or "unknown"
-    return HTTPException(
+    raise HTTPException(
         status_code=status.HTTP_409_CONFLICT,
         detail=(
             f"This automation is managed by factory spec {identifier}. "
@@ -68,110 +50,69 @@ def factory_spec_automation_conflict(automation: Automation) -> HTTPException:
     )
 
 
-def factory_spec_factory_conflict(factory: Factory) -> HTTPException:
-    identifier = factory_spec_identifier_for_factory(factory) or "unknown"
-    return HTTPException(
+def assert_generic_automation_delete_allowed(automation: Automation) -> None:
+    if not is_factory_spec_managed_automation(automation):
+        return
+    identifier = factory_spec_identifier_for_automation(automation) or "unknown"
+    raise HTTPException(
         status_code=status.HTTP_409_CONFLICT,
         detail=(
-            f"This factory is managed by factory spec {identifier}. "
-            "Update the factory spec instance instead of editing this factory directly."
+            f"This automation is managed by factory spec {identifier}. "
+            "Update the factory spec instance instead of editing this automation "
+            "directly."
         ),
     )
 
 
-def _json_mapping(value: Any) -> dict[str, Any]:
-    if isinstance(value, BaseModel):
-        value = value.model_dump()
-    if not isinstance(value, Mapping):
-        return {}
-    return {key: item for key, item in value.items() if item is not None}
-
-
-def _plugin_source_changed(automation: Automation, requested: Any) -> bool:
-    if requested is None:
-        return False
-    current_spec = (
-        automation.plugin_spec if isinstance(automation.plugin_spec, dict) else {}
-    )
-    return _json_mapping(current_spec.get("plugin")) != _json_mapping(requested)
-
-
-def _plugin_config_changed(automation: Automation, requested: Any) -> bool:
-    if requested is None:
-        return False
-    current_spec = (
-        automation.plugin_spec if isinstance(automation.plugin_spec, dict) else {}
-    )
-    return current_spec.get("config") != requested
-
-
-def _trigger_changed(automation: Automation, requested: Any) -> bool:
-    metadata = (
-        automation.factory_spec_metadata
-        if isinstance(automation.factory_spec_metadata, dict)
-        else {}
-    )
-    if "trigger" not in metadata:
-        return False
-    return automation.trigger != requested
-
-
-def factory_spec_member_protected_update_fields(
-    automation: Automation, update_data: Mapping[str, Any]
-) -> set[str]:
-    if not is_factory_spec_managed_automation(automation):
-        return set()
-
-    changed: set[str] = set()
-    for field in PROTECTED_FACTORY_SPEC_MEMBER_UPDATE_FIELDS & update_data.keys():
-        requested = update_data[field]
-        if field == "factory_id":
-            if requested != automation.factory_id:
-                changed.add(field)
-        elif field == "plugin":
-            if _plugin_source_changed(automation, requested):
-                changed.add(field)
-        elif field == "config":
-            if _plugin_config_changed(automation, requested):
-                changed.add(field)
-        elif field == "trigger":
-            if _trigger_changed(automation, requested):
-                changed.add(field)
-        elif getattr(automation, field) != requested:
-            changed.add(field)
-    return changed
-
-
-def assert_factory_spec_member_generic_update_allowed(
-    automation: Automation,
-    update_data: Mapping[str, Any],
-    *,
-    allow_factory_spec_managed: bool = False,
-) -> None:
-    if allow_factory_spec_managed:
+def assert_generic_factory_update_allowed(factory: Factory) -> None:
+    if not is_factory_spec_managed_factory(factory):
         return
-    if factory_spec_member_protected_update_fields(automation, update_data):
-        raise factory_spec_automation_conflict(automation)
+    identifier = factory_spec_identifier_for_factory(factory) or "unknown"
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            f"This factory is managed by factory spec {identifier}. "
+            "Update the factory spec instance instead of editing this factory "
+            "directly."
+        ),
+    )
 
 
-def assert_factory_spec_member_generic_delete_allowed(
-    automation: Automation, *, allow_factory_spec_managed: bool = False
-) -> None:
-    if allow_factory_spec_managed:
+def assert_generic_factory_delete_allowed(factory: Factory) -> None:
+    if not is_factory_spec_managed_factory(factory):
         return
-    if is_factory_spec_managed_automation(automation):
-        raise factory_spec_automation_conflict(automation)
+    identifier = factory_spec_identifier_for_factory(factory) or "unknown"
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=(
+            f"This factory is managed by factory spec {identifier}. "
+            "Update the factory spec instance instead of editing this factory "
+            "directly."
+        ),
+    )
 
 
 def assert_generic_factory_detach_allowed(
     factory: Factory,
     automation: Automation,
-    *,
-    allow_factory_spec_managed: bool = False,
 ) -> None:
-    if allow_factory_spec_managed:
-        return
-    if is_factory_spec_managed_factory(factory) and is_factory_spec_managed_automation(
-        automation
-    ):
-        raise factory_spec_automation_conflict(automation)
+    if is_factory_spec_managed_automation(automation):
+        identifier = factory_spec_identifier_for_automation(automation) or "unknown"
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"This automation is managed by factory spec {identifier}. "
+                "Update the factory spec instance instead of editing this automation "
+                "directly."
+            ),
+        )
+    if is_factory_spec_managed_factory(factory):
+        identifier = factory_spec_identifier_for_factory(factory) or "unknown"
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"This factory is managed by factory spec {identifier}. "
+                "Update the factory spec instance instead of editing this factory "
+                "directly."
+            ),
+        )
