@@ -54,7 +54,7 @@ def test_existing_rows_survive_the_upgrade_with_no_factory(tmp_path):
             " VALUES (?,?,?,?)",
             (uuid.uuid4().hex, automation_id.hex, "COMPLETED", "manual"),
         )
-    _alembic(db_url, "upgrade", "046")
+    _alembic(db_url, "upgrade", "head")
 
     engine = create_engine(db_url)
     with Session(engine) as session:
@@ -94,6 +94,7 @@ def test_existing_rows_survive_the_upgrade_with_no_factory(tmp_path):
         "id",
         "org_id",
         "name",
+        "description",
         "spec_identifier",
         "spec_metadata",
         "outcome_keys",
