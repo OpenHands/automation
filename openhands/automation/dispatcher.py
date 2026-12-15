@@ -286,6 +286,7 @@ def _conversation_start(
     runner_takes_repository_list: bool = False,
     git_connections: Mapping[str, str | None] | None = None,
     preset_kind: str | None = None,
+    require_matching_preset_runner: bool = False,
 ) -> ConversationStart | None:
     """What the app server needs to start this run's conversation, or None.
 
@@ -311,7 +312,7 @@ def _conversation_start(
         ]
         repositories: list[dict[str, Any]] = []
     elif preset_type in _STOCK_PRESET_TYPES:
-        if preset_kind is not None and preset_kind != preset_type:
+        if require_matching_preset_runner and preset_kind != preset_type:
             return None
         preset_plugins: list[dict[str, Any]] = []
         if preset_type == "plugin":
@@ -352,18 +353,15 @@ def _conversation_start(
     )
 
 
-def _budget_mode_conflict(
-    automation: Automation, run: AutomationRun, backend: ExecutionBackend
-) -> str | None:
+def _budget_mode_conflict(run: AutomationRun) -> str | None:
     """Why a capped run cannot run capped here, or None (uncapped runs too).
 
     A run that continues an existing subject conversation has no fresh
     conversation start where the cap can be applied. Other run shapes are
-    allowed: prompt presets pass the cap to the conversation they create, while
+    allowed: stock presets pass the cap to the conversation they create, while
     custom SDK code receives it in ``AUTOMATION_MAX_BUDGET_PER_RUN`` and must
     apply it to the conversations it starts.
     """
-    _ = (automation, backend)
     if run.max_budget_per_run is None:
         return None
     if run.subject_key:
@@ -1139,7 +1137,7 @@ async def _execute_run(
 
     # A capped run must run capped or not at all: fail before any
     # preflight or sandbox when the cap cannot be applied here.
-    budget_conflict = _budget_mode_conflict(automation, run, backend)
+    budget_conflict = _budget_mode_conflict(run)
     if budget_conflict:
         logger.error(
             "Capped run cannot be dispatched: %s", budget_conflict, extra=_log_ctx()
@@ -1750,16 +1748,14 @@ async def _execute_run(
         if isinstance(tarball_source, bytes)
         else None
     )
-    preset_type = (automation.preset_metadata or {}).get("preset_type")
-    if run.max_budget_per_run is not None and preset_type in _STOCK_PRESET_TYPES:
-        service_started_cap_safe = (
-            preset_kind == preset_type
-            and is_stock_preset_invocation(
-                automation.entrypoint, automation.setup_script_path
-            )
-        )
-        if not service_started_cap_safe:
-            preset_kind = ""
+    require_matching_preset_runner = (
+        run.max_budget_per_run is not None
+        and (automation.preset_metadata or {}).get("preset_type") in _STOCK_PRESET_TYPES
+    )
+    if require_matching_preset_runner and not is_stock_preset_invocation(
+        automation.entrypoint, automation.setup_script_path
+    ):
+        preset_kind = None
     git_connections = None
     if (
         runner_takes_repository_list
@@ -1778,6 +1774,7 @@ async def _execute_run(
         runner_takes_repository_list=runner_takes_repository_list,
         git_connections=git_connections,
         preset_kind=preset_kind,
+        require_matching_preset_runner=require_matching_preset_runner,
     )
     if conversation_start is not None:
         started: StartedConversation | None = None

@@ -646,8 +646,6 @@ def max_budget_per_run_conflict(
     max_budget_per_run: float | None,
     *,
     trigger: Trigger | dict[str, Any] | None,
-    preset_type: Any = "prompt",
-    plugin_spec: Any = None,
 ) -> str | None:
     """Why an automation cannot carry ``max_budget_per_run``, or None.
 
@@ -656,7 +654,6 @@ def max_budget_per_run_conflict(
     the cap in ``AUTOMATION_MAX_BUDGET_PER_RUN`` and must pass it to the
     conversations it starts.
     """
-    _ = (preset_type, plugin_spec)
     if max_budget_per_run is None:
         return None
     if isinstance(trigger, EventTrigger):

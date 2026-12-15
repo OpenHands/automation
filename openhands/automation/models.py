@@ -191,8 +191,8 @@ class Automation(Base):
     agent_profile_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
 
     # Hard ceiling in USD on the accumulated LLM cost of each run's fresh
-    # conversation (prompt presets only). NULL means no cap. The agent server
-    # checks it after every agent step, so the final step can overshoot.
+    # conversation. NULL means no cap. The agent server checks it after every
+    # agent step, so the final step can overshoot.
     max_budget_per_run: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     # Executable plugin-backed automation spec. When set, the dispatcher fetches

@@ -136,31 +136,16 @@ class TestValidation:
         assert "max_budget_per_run" not in untouched.model_dump(exclude_unset=True)
 
     @pytest.mark.parametrize(
-        ("preset_type", "plugin_spec", "trigger", "expected"),
+        ("trigger", "expected"),
         [
-            ("prompt", None, CRON, None),
-            ("plugin", None, CRON, None),
-            ("plugin_spec", {"plugin": {}}, CRON, None),
-            (None, None, CRON, None),
-            ("prompt", None, CONTINUED, MAX_BUDGET_PER_RUN_CONTINUE_CONVERSATION_ERROR),
+            (CRON, None),
+            (CONTINUED, MAX_BUDGET_PER_RUN_CONTINUE_CONVERSATION_ERROR),
         ],
     )
-    def test_only_continued_conversations_reject_budget_caps(
-        self, preset_type, plugin_spec, trigger, expected
-    ):
-        assert (
-            max_budget_per_run_conflict(
-                1.0, trigger=trigger, preset_type=preset_type, plugin_spec=plugin_spec
-            )
-            == expected
-        )
+    def test_only_continued_conversations_reject_budget_caps(self, trigger, expected):
+        assert max_budget_per_run_conflict(1.0, trigger=trigger) == expected
         # No cap never conflicts: uncapped automations are unchanged.
-        assert (
-            max_budget_per_run_conflict(
-                None, trigger=trigger, preset_type=preset_type, plugin_spec=plugin_spec
-            )
-            is None
-        )
+        assert max_budget_per_run_conflict(None, trigger=trigger) is None
 
 
 # --- Definition: API --------------------------------------------------------
@@ -617,24 +602,13 @@ class TestBudgetDispatchGate:
             body, MagicMock(), MagicMock(), MagicMock(), MagicMock()
         )
 
-        automation = cast(
-            Automation,
-            SimpleNamespace(
-                plugin_spec=None,
-                preset_metadata=fields["preset_metadata"],
-                tarball_path=fields["tarball_path"],
-                entrypoint=fields["entrypoint"],
-                setup_script_path=fields["setup_script_path"],
-            ),
-        )
         run = cast(
             AutomationRun,
             SimpleNamespace(
                 max_budget_per_run=fields["max_budget_per_run"], subject_key=None
             ),
         )
-        backend = cast(Any, SimpleNamespace(is_local_mode=False))
-        assert _budget_mode_conflict(automation, run, backend) is None
+        assert _budget_mode_conflict(run) is None
 
 
 # --- Git sync ---------------------------------------------------------------
