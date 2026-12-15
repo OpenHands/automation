@@ -334,6 +334,7 @@ async def test_preflight_factory_spec_rejects_invalid_factory_description_text(
     assert response.errors[0].code == "factory_description_unreadable"
     assert response.errors[0].location == "Factory.MD"
     assert "UTF-8" in response.errors[0].message
+    assert "codec" not in response.errors[0].message
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -839,6 +840,7 @@ async def test_install_factory_spec_creates_factory_members_and_attribution(
         "repo_path": "factory",
         "requested_ref": None,
         "resolved_ref": None,
+        "description": None,
     }
     assert [item["id"] for item in factory["spec_metadata"]["automations"]] == [
         "member-0",
