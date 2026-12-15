@@ -118,14 +118,13 @@ def _latest_in_each_series(
     the highest time it counts at. Ties go to the fact received last, then to
     the higher id, the same order that picks the latest report of a period.
     """
-    partition = [facts.c.automation_id, facts.c.series]
-    columns = [facts.c.numeric_value]
+    partition: list[ColumnElement] = [facts.c.automation_id, facts.c.series]
     if bucket is not None:
         partition.insert(0, bucket)
-        columns.append(bucket.label("bucket"))
     ranked = (
         select(
-            *columns,
+            facts.c.numeric_value,
+            *([bucket.label("bucket")] if bucket is not None else []),
             func.row_number()
             .over(
                 partition_by=partition,
@@ -140,11 +139,10 @@ def _latest_in_each_series(
         .where(facts.c.numeric_value.is_not(None))
         .subquery("ranked_latest")
     )
-    return (
-        select(*(ranked.c[column.key] for column in columns))
-        .where(ranked.c.latest_rank == 1)
-        .subquery("latest")
-    )
+    kept = [ranked.c.numeric_value]
+    if bucket is not None:
+        kept.append(ranked.c.bucket)
+    return select(*kept).where(ranked.c.latest_rank == 1).subquery("latest")
 
 
 def _operation_filter(

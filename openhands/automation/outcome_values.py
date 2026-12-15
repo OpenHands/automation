@@ -46,7 +46,7 @@ OutcomeAggregation = Literal[
 
 
 def allowed_aggregations(
-    value_type: OutcomeValueType, kind: OutcomeKind, reporting: OutcomeReporting
+    value_type: str, kind: OutcomeKind, reporting: OutcomeReporting
 ) -> list[OutcomeAggregation]:
     """The reads that mean something for a key. ``avg`` of readings reported for
     each event depends on how often the plugin reports, so only a level reported
@@ -65,7 +65,7 @@ def allowed_aggregations(
 
 def check_aggregation(
     key: str,
-    value_type: OutcomeValueType,
+    value_type: str,
     kind: OutcomeKind,
     reporting: OutcomeReporting,
     operation: OutcomeAggregation,
