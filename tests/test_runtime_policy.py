@@ -59,7 +59,7 @@ async def test_service_policy_controls_new_timeouts(monkeypatch):
     [(90_000, 90_000, 86_400), (3_600, 86_400, 3_600), (7_200, 3_600, 3_600)],
 )
 async def test_service_policy_stays_within_runtime_limits(
-    monkeypatch, deployment_max, factory_ttl, expected
+    monkeypatch, caplog, deployment_max, factory_ttl, expected
 ):
     settings = ServiceSettings(
         openhands_api_base_url="https://enterprise.example",
@@ -79,27 +79,42 @@ async def test_service_policy_stays_within_runtime_limits(
     responses = iter(
         [
             httpx.Response(
-                200, json={"max_run_duration": 86_400, "default_run_duration": 86_400}
+                200, json={"max_run_duration": 90_000, "default_run_duration": 900}
             ),
-            httpx.Response(200, json={"max_run_duration": 86_401}),
-            httpx.Response(200, json={"default_run_duration": 86_401}),
+            httpx.Response(
+                200,
+                json={
+                    "max_run_duration": 2_147_483_647,
+                    "default_run_duration": 2_147_483_647,
+                },
+            ),
+            httpx.Response(200, json={"max_run_duration": 2_147_483_648}),
+            httpx.Response(200, json={"default_run_duration": 2_147_483_648}),
         ]
     )
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: next(responses))
     ) as client:
         await runtime_policy.refresh_policy(client, settings)
-        accepted = runtime_policy._policy
-        assert accepted.max_run_duration == 86_400
+        assert runtime_policy._policy.max_run_duration == 90_000
         assert get_max_automation_timeout_seconds() == expected
+        assert default_automation_timeout(None) == 900
+        assert resolve_automation_timeout_seconds(90_000) == expected
+
+        await runtime_policy.refresh_policy(client, settings)
+        accepted = runtime_policy._policy
+        assert accepted.max_run_duration == 2_147_483_647
         assert default_automation_timeout(None) == expected
-        assert resolve_automation_timeout_seconds(86_400) == expected
+        assert resolve_automation_timeout_seconds(2_147_483_647) == expected
         assert validate_automation_timeout(expected) == expected
         with pytest.raises(ValueError, match=f"{expected} seconds"):
             validate_automation_timeout(expected + 1)
-        for _ in range(2):
+        for field in ("max_run_duration", "default_run_duration"):
+            caplog.clear()
             await runtime_policy.refresh_policy(client, settings)
             assert runtime_policy._policy is accepted
+            assert f"invalid fields: {field}" in caplog.text
+            assert "2147483648" not in caplog.text
 
 
 @pytest.mark.asyncio

@@ -1339,11 +1339,21 @@ class TestEffectiveTimeout:
         config = get_config()
         monkeypatch.setattr(config.service, "runtime_timeout_policy_enabled", True)
         monkeypatch.setattr(config.service, "service_key", mock_settings.service_key)
+        monkeypatch.setattr(config.sandbox, "max_run_duration", 120)
         monkeypatch.setattr(
-            runtime_policy,
-            "_policy",
-            runtime_policy.AutomationRuntimePolicy(max_run_duration=120),
+            runtime_policy, "_policy", runtime_policy.AutomationRuntimePolicy()
         )
+        policy_settings = mock_settings.model_copy(
+            update={"runtime_timeout_policy_enabled": True}
+        )
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(
+                200, json={"max_run_duration": 90_000, "default_run_duration": 90}
+            )
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            await runtime_policy.refresh_policy(client, policy_settings)
+        assert runtime_policy._policy.default_run_duration == 90
         async with async_session_factory() as session:
             automation = Automation(
                 user_id=TEST_USER_ID,

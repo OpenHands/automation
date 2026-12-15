@@ -1,10 +1,8 @@
 """Automation timeout policy helpers."""
 
 from openhands.automation.config import get_config
-from openhands.automation.runtime_policy import (
-    MAX_REMOTE_RUN_DURATION_SECONDS,
-    runtime_setting,
-)
+from openhands.automation.runtime_policy import runtime_setting
+from openhands.automation.utils.kv import KV_TOKEN_EXPIRATION_HOURS
 
 
 def get_default_automation_timeout_seconds() -> int:
@@ -30,7 +28,7 @@ def get_max_automation_timeout_seconds() -> int:
     return min(
         runtime_setting("max_run_duration", deployment_max),
         deployment_max,
-        MAX_REMOTE_RUN_DURATION_SECONDS,
+        KV_TOKEN_EXPIRATION_HOURS * 60 * 60,
         config.service.factory_token_ttl_seconds,
     )
 

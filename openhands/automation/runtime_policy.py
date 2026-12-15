@@ -16,11 +16,9 @@ REFRESH_INTERVAL = 30.0
 REQUEST_TIMEOUT = 2.0
 RUN_TIMEOUT_METADATA_KEY = "effective_timeout_seconds"
 
-# The remote contract may not outlast the fixed 24-hour KV token.
-MAX_REMOTE_RUN_DURATION_SECONDS = 86_400
-RunDuration = Annotated[
-    int, Field(strict=True, ge=1, le=MAX_REMOTE_RUN_DURATION_SECONDS)
-]
+# Match Enterprise's persisted wire format. Enforce token and deployment
+# lifetimes when resolving the effective timeout, not when reading a snapshot.
+RunDuration = Annotated[int, Field(strict=True, ge=1, le=2_147_483_647)]
 
 
 class AutomationRuntimePolicy(BaseModel):
@@ -72,7 +70,17 @@ async def refresh_policy(client: httpx.AsyncClient, settings: ServiceSettings) -
             "Could not refresh automation policy (HTTP %s)", exc.response.status_code
         )
         return
-    except (httpx.HTTPError, httpx.InvalidURL, ValidationError, ValueError) as exc:
+    except ValidationError as exc:
+        errors = exc.errors(include_input=False)
+        fields = sorted(
+            {str(error["loc"][0]) if error["loc"] else "response" for error in errors}
+        )
+        logger.warning(
+            "Could not refresh automation policy (invalid fields: %s)",
+            ", ".join(fields),
+        )
+        return
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
         # Keep the last complete, validated snapshot during transient failures.
         logger.warning("Could not refresh automation policy (%s)", type(exc).__name__)
         return
