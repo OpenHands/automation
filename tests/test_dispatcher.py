@@ -1332,28 +1332,35 @@ class TestEffectiveTimeout:
             expected = sandbox_cfg.default_run_duration + sandbox_cfg.run_timeout_margin
             assert expected - 30 < remaining <= expected
 
+    @pytest.mark.parametrize("has_initial_policy", [False, True])
     async def test_dispatched_timeout_survives_policy_refresh(
-        self, async_session_factory, mock_settings, mock_client, monkeypatch
+        self,
+        async_session_factory,
+        mock_settings,
+        mock_client,
+        monkeypatch,
+        has_initial_policy,
     ):
         """A refreshed ceiling cannot change bash or watchdog time for a claimed run."""
         config = get_config()
-        monkeypatch.setattr(config.service, "runtime_timeout_policy_enabled", True)
         monkeypatch.setattr(config.service, "service_key", mock_settings.service_key)
+        assert config.service.uses_runtime_timeout_policy
         monkeypatch.setattr(config.sandbox, "max_run_duration", 120)
         monkeypatch.setattr(
             runtime_policy, "_policy", runtime_policy.AutomationRuntimePolicy()
         )
-        policy_settings = mock_settings.model_copy(
-            update={"runtime_timeout_policy_enabled": True}
+        policy_settings = config.service
+        initial_policy = (
+            {"max_run_duration": 90_000, "default_run_duration": 90}
+            if has_initial_policy
+            else {}
         )
         transport = httpx.MockTransport(
-            lambda request: httpx.Response(
-                200, json={"max_run_duration": 90_000, "default_run_duration": 90}
-            )
+            lambda request: httpx.Response(200, json=initial_policy)
         )
         async with httpx.AsyncClient(transport=transport) as client:
             await runtime_policy.refresh_policy(client, policy_settings)
-        assert runtime_policy._policy.default_run_duration == 90
+        assert runtime_policy._policy.has_overrides is has_initial_policy
         async with async_session_factory() as session:
             automation = Automation(
                 user_id=TEST_USER_ID,

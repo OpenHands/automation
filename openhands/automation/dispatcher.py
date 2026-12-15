@@ -2102,6 +2102,7 @@ async def dispatch_pending_runs(
                 # runs that die during provisioning. Once the bash command
                 # actually starts, _execute_run resets timeout_at to
                 # bash-start + run budget + margin (phase 2).
+                # Freeze the budget even before the first policy arrives.
                 if config.service.uses_runtime_timeout_policy:
                     run.run_metadata = {
                         **(run.run_metadata or {}),

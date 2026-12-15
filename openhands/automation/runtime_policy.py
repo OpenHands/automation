@@ -25,9 +25,25 @@ class AutomationRuntimePolicy(BaseModel):
     max_run_duration: RunDuration | None = None
     default_run_duration: RunDuration | None = None
 
+    @property
+    def has_overrides(self) -> bool:
+        return (
+            self.max_run_duration is not None or self.default_run_duration is not None
+        )
+
 
 _policy = AutomationRuntimePolicy()
 _endpoint_missing = False
+
+
+def runtime_policy_applies() -> bool:
+    settings = get_config().service
+    # Explicit opt-ins already used the policy's safety ceilings when empty.
+    # Automatic discovery preserves deployment-only behavior until it has data.
+    return settings.uses_runtime_timeout_policy and (
+        _policy.has_overrides
+        or "runtime_timeout_policy_enabled" in settings.model_fields_set
+    )
 
 
 def runtime_setting(
@@ -90,7 +106,8 @@ async def refresh_policy(client: httpx.AsyncClient, settings: ServiceSettings) -
         return
     if policy is None:
         if not _endpoint_missing:
-            logger.warning(
+            log = logger.warning if _policy.has_overrides else logger.info
+            log(
                 "Automation policy endpoint returned HTTP 404. "
                 "Keeping last known or deployment timeouts."
             )
