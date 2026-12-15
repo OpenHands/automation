@@ -1,11 +1,13 @@
 """FastAPI router for the automations CRUD API."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
 import unicodedata
 import uuid
+from collections import Counter
 from collections.abc import Coroutine
 from datetime import timedelta
 from typing import Any, Literal
@@ -40,11 +42,13 @@ from openhands.automation.factory.router import (
     authorize_factory_change,
     authorize_factory_for_create,
     factory_response,
+    get_org_factory,
     lock_factory_for_assignment,
     reject_factory_conflict,
 )
 from openhands.automation.factory.spec_protection import (
     assert_direct_automation_edit_allowed,
+    is_factory_spec_managed_automation,
 )
 from openhands.automation.factory.specs import (
     FactoryMemberPreview,
@@ -55,7 +59,6 @@ from openhands.automation.factory.specs import (
     FactorySpecDeleteResponse,
     FactorySpecInstallRequest,
     FactorySpecInstallResponse,
-    FactorySpecPreflightError,
     FactorySpecPreflightRequest,
     FactorySpecPreflightResponse,
     FactorySpecUpdatePreviewResponse,
@@ -84,6 +87,7 @@ from openhands.automation.observability import (
 from openhands.automation.outcome_parser_registry import validate_parser_registry
 from openhands.automation.plugin_secrets import preflight_secret_lookup
 from openhands.automation.plugin_specs import (
+    AutomationPluginManifest,
     AutomationPluginSource,
     CreatePluginSpecAutomationRequest,
     PluginSecretLookup,
@@ -646,22 +650,150 @@ def _factory_plugin_provenance(
     preflight: FactorySpecPreflightResponse,
 ) -> dict[str, Any]:
     assert preflight.factory is not None
+    return preflight.factory.model_dump(
+        include={"source", "repo_path", "requested_ref", "resolved_ref"}
+    )
+
+
+def _member_provenance(
+    member: FactoryMemberPreview, config_template: Any
+) -> dict[str, Any]:
+    """What the factory and the member both record about a member's source."""
     return {
-        "source": preflight.factory.source,
-        "repo_path": preflight.factory.repo_path,
-        "requested_ref": preflight.factory.requested_ref,
-        "resolved_ref": preflight.factory.resolved_ref,
+        "plugin": member.plugin.model_dump(),
+        "config_template": config_template,
+        "config": member.config,
     }
 
 
-def _member_provenance(member: Any) -> dict[str, Any]:
+def _factory_spec_member_metadata(
+    *,
+    factory_id: uuid.UUID,
+    identifier: str,
+    factory_plugin: dict[str, Any],
+    member: FactoryMemberPreview,
+    provenance: dict[str, Any],
+    trigger: Any,
+) -> dict[str, Any]:
     return {
-        "source": member.plugin.source,
-        "repo_path": member.plugin.repo_path,
-        "requested_ref": member.plugin.requested_ref,
-        "resolved_ref": member.plugin.resolved_ref,
-        "same_repository": member.plugin.same_repository,
+        "kind": "factory_spec_member",
+        "identifier": identifier,
+        "member_id": member.id,
+        "factory_id": str(factory_id),
+        "factory_plugin": factory_plugin,
+        **provenance,
+        "trigger": trigger.model_dump(),
+        "manifest": member.manifest.model_dump(mode="json"),
+        # Compared by the next update preview, in the form preflight returns.
+        "runtime": member.runtime.model_dump(mode="json"),
     }
+
+
+async def _prepare_factory_spec_member_runtime(
+    *,
+    member: FactoryMemberPreview,
+    request: Request,
+    user: AuthenticatedUser,
+    session: AsyncSession,
+    existing: Automation | None = None,
+) -> tuple[dict[str, Any], Any, bool | None]:
+    """Automation fields of a preflighted member, without fetching it again.
+
+    ``existing`` is the automation the member updates in place. While the
+    manifest keeps its profile requirements, it keeps its model and agent
+    profile as they are: the profile may be personal to the user it runs as,
+    so the caller could not look it up, as for PATCH when the app server
+    refuses the profile API.
+    """
+    plugin = AutomationPluginSource(
+        source=member.plugin.source,
+        repo_path=member.plugin.repo_path,
+        ref=member.plugin.requested_ref,
+    )
+    installed = (
+        (existing.factory_spec_metadata or {}).get("manifest") if existing else None
+    )
+    if (
+        existing is not None
+        and installed is not None
+        and _profile_requirements_signature(member.manifest)
+        == _profile_requirements_signature(
+            AutomationPluginManifest.model_validate(installed)
+        )
+    ):
+        runtime_fields = _plugin_runtime_fields(
+            plugin=plugin,
+            plugin_config=member.config,
+            manifest=member.manifest,
+            model=existing.model,
+            agent_profile_id=existing.agent_profile_id,
+            pinned_ref=member.plugin.resolved_ref,
+            pinned_required_plugins=member.runtime.required_plugins,
+        )
+    else:
+        try:
+            runtime_fields = await _resolve_plugin_spec_runtime_fields(
+                plugin=plugin,
+                plugin_config=member.config,
+                request=request,
+                user=user,
+                run_as_user_id=existing.user_id if existing else user.user_id,
+                pin_ref=True,
+                current_agent_profile_id=existing.agent_profile_id
+                if existing
+                else None,
+                checked=(
+                    member.config,
+                    member.manifest,
+                    member.plugin.resolved_ref,
+                    member.runtime.required_plugins,
+                ),
+            )
+        except HTTPException as exc:
+            if existing is None or existing.user_id == user.user_id:
+                raise
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                f"Member {member.id} changes its profile requirements, and its "
+                f"agent profile could not be checked for you: {exc.detail}. "
+                "The user it runs as can update the factory instead.",
+            ) from exc
+    trigger, keep_alive = await _plugin_spec_trigger_and_keep_alive(
+        member.trigger, None, runtime_fields, user, session
+    )
+    return runtime_fields, trigger, keep_alive
+
+
+def _factory_spec_member_automation(
+    request: Request,
+    user: AuthenticatedUser,
+    runtime_fields: dict[str, Any],
+    trigger: Any,
+    keep_alive: bool | None,
+    *,
+    member: FactoryMemberPreview,
+    factory_id: uuid.UUID,
+    metadata: dict[str, Any],
+) -> Automation:
+    return _plugin_spec_automation(
+        request,
+        user,
+        runtime_fields,
+        trigger,
+        id=uuid.uuid4(),
+        state=model_automation_state(None, True),
+        user_id=user.user_id,
+        run_as_kind=AutomationRunAsKind.USER,
+        visibility=AutomationVisibility.ORGANIZATION,
+        name=member.manifest.name,
+        description=member.manifest.description,
+        preset_metadata={"preset_type": "plugin_spec", "factory_spec": True},
+        factory_id=factory_id,
+        factory_spec_member_id=member.id,
+        factory_spec_metadata=metadata,
+        timeout=default_automation_timeout(None),
+        keep_alive=keep_alive,
+    )
 
 
 def _factory_spec_not_found() -> HTTPException:
@@ -677,256 +809,20 @@ async def _get_spec_managed_factory(
     *,
     lock: bool = False,
 ) -> Factory:
-    query = select(Factory).where(Factory.org_id == org_id, Factory.id == factory_id)
-    if lock and not using_sqlite():
-        query = query.with_for_update()
-    factory = (await session.execute(query)).scalars().first()
-    if factory is None or factory.spec_metadata is None:
+    """The spec-managed factory, or 404. ``lock`` holds back other writers to
+    it until the transaction ends: a row lock on PostgreSQL, and on SQLite,
+    which has none, its single write lock."""
+    try:
+        if lock and using_sqlite():
+            await lock_factory_for_assignment(session, org_id, factory_id)
+        factory = await get_org_factory(
+            session, org_id, factory_id, lock="update" if lock else None
+        )
+    except HTTPException as exc:
+        raise _factory_spec_not_found() from exc
+    if factory.spec_metadata is None:
         raise _factory_spec_not_found()
     return factory
-
-
-def _factory_spec_inputs(factory: Factory) -> dict[str, Any]:
-    metadata = factory.spec_metadata if isinstance(factory.spec_metadata, dict) else {}
-    inputs = metadata.get("inputs")
-    return dict(inputs) if isinstance(inputs, dict) else {}
-
-
-def _plugin_from_factory_provenance(factory: Factory) -> AutomationPluginSource | None:
-    metadata = factory.spec_metadata if isinstance(factory.spec_metadata, dict) else {}
-    plugin = metadata.get("factory_plugin")
-    if not isinstance(plugin, dict) or not isinstance(plugin.get("source"), str):
-        return None
-    payload = {
-        "source": plugin["source"],
-        **({"repo_path": plugin["repo_path"]} if plugin.get("repo_path") else {}),
-        **({"ref": plugin["requested_ref"]} if plugin.get("requested_ref") else {}),
-    }
-    return AutomationPluginSource.model_validate(payload)
-
-
-def _factory_spec_update_preflight_request(
-    factory: Factory, body: FactorySpecUpdateRequest
-) -> FactorySpecPreflightRequest | FactorySpecPreflightError:
-    plugin = (
-        body.plugin
-        if body.plugin is not None
-        else _plugin_from_factory_provenance(factory)
-    )
-    if plugin is None:
-        return FactorySpecPreflightError(
-            code="factory_spec_provenance_missing",
-            location="factory.spec_metadata.factory_plugin",
-            message="Factory spec provenance is missing its plugin source.",
-            hint=(
-                "Reinstall the factory spec or update it with an explicit "
-                "plugin source."
-            ),
-        )
-    return FactorySpecPreflightRequest(
-        plugin=plugin,
-        inputs=_factory_spec_inputs(factory),
-        approved_secret_sources=body.approved_secret_sources,
-    )
-
-
-def _source_from_member_plugin(plugin: Any) -> FactorySpecChangeSource | None:
-    if not isinstance(plugin, dict) or not isinstance(plugin.get("source"), str):
-        return None
-    return FactorySpecChangeSource(
-        source=plugin["source"],
-        repo_path=plugin.get("repo_path")
-        if isinstance(plugin.get("repo_path"), str)
-        else None,
-        requested_ref=plugin.get("requested_ref")
-        if isinstance(plugin.get("requested_ref"), str)
-        else None,
-        resolved_sha=plugin.get("resolved_ref")
-        if isinstance(plugin.get("resolved_ref"), str)
-        else None,
-    )
-
-
-def _source_from_member_preview(
-    member: FactoryMemberPreview,
-) -> FactorySpecChangeSource:
-    return FactorySpecChangeSource(
-        source=member.plugin.source,
-        repo_path=member.plugin.repo_path,
-        requested_ref=member.plugin.requested_ref,
-        resolved_sha=member.plugin.resolved_ref,
-    )
-
-
-def _trigger_payload(trigger: Any) -> dict[str, Any] | None:
-    if trigger is None:
-        return None
-    if hasattr(trigger, "model_dump"):
-        return trigger.model_dump()
-    return trigger if isinstance(trigger, dict) else None
-
-
-def _without_none_values(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {
-            key: _without_none_values(item)
-            for key, item in value.items()
-            if item is not None
-        }
-    if isinstance(value, list):
-        return [_without_none_values(item) for item in value]
-    return value
-
-
-def _current_runtime_signature(automation: Automation) -> dict[str, Any]:
-    metadata = (
-        automation.factory_spec_metadata
-        if isinstance(automation.factory_spec_metadata, dict)
-        else {}
-    )
-    manifest = metadata.get("manifest") if isinstance(metadata, dict) else None
-    runtime = manifest.get("runtime") if isinstance(manifest, dict) else None
-    runtime = runtime if isinstance(runtime, dict) else {}
-    agent_profile = runtime.get("agent_profile")
-    agent_profile = agent_profile if isinstance(agent_profile, dict) else None
-    llm_profile = runtime.get("llm_profile")
-    llm_profile = llm_profile if isinstance(llm_profile, dict) else None
-    plugin_spec = (
-        automation.plugin_spec if isinstance(automation.plugin_spec, dict) else {}
-    )
-    required_plugins = plugin_spec.get("required_plugins")
-    return {
-        "agent_profile": _without_none_values(agent_profile),
-        "llm_profile": _without_none_values(llm_profile),
-        "required_tools": sorted(agent_profile.get("allowed_tools") or [])
-        if agent_profile
-        else [],
-        "required_mcp_servers": sorted(
-            agent_profile.get("allowed_mcp_server_refs") or []
-        )
-        if agent_profile
-        else [],
-        "required_secrets": sorted(agent_profile.get("allowed_secret_refs") or [])
-        if agent_profile
-        else [],
-        "plugin_source_secrets": [],
-        "required_plugins": required_plugins
-        if isinstance(required_plugins, list)
-        else [],
-    }
-
-
-def _runtime_warning_message(
-    member: FactoryMemberPreview, current: dict[str, Any] | None
-) -> str | None:
-    target = member.runtime.model_dump()
-    if current == target:
-        return None
-    changed: list[str] = []
-    if current is None:
-        prefix = "New member requires"
-        if target.get("agent_profile"):
-            changed.append("an agent profile")
-        if target.get("llm_profile"):
-            changed.append("an LLM profile")
-        if target.get("required_tools"):
-            changed.append("tools: " + ", ".join(target["required_tools"]))
-        if target.get("required_mcp_servers"):
-            changed.append("MCP servers: " + ", ".join(target["required_mcp_servers"]))
-        if target.get("required_secrets"):
-            changed.append("secrets: " + ", ".join(target["required_secrets"]))
-        if target.get("plugin_source_secrets"):
-            changed.append(
-                "plugin source secrets: " + ", ".join(target["plugin_source_secrets"])
-            )
-        if target.get("required_plugins"):
-            changed.append("secondary plugins")
-    else:
-        prefix = "Runtime requirements will change"
-        for key, label in (
-            ("agent_profile", "agent profile"),
-            ("llm_profile", "LLM profile"),
-            ("required_tools", "tools"),
-            ("required_mcp_servers", "MCP servers"),
-            ("required_secrets", "secrets"),
-            ("plugin_source_secrets", "plugin source secrets"),
-            ("required_plugins", "secondary plugins"),
-        ):
-            if current.get(key) != target.get(key):
-                changed.append(label)
-    if not changed:
-        return None
-    return f"{prefix}: {', '.join(changed)}."
-
-
-def _changed_member_fields(
-    automation: Automation, target: FactoryMemberPreview
-) -> tuple[list[str], bool, list[str]]:
-    metadata = (
-        automation.factory_spec_metadata
-        if isinstance(automation.factory_spec_metadata, dict)
-        else {}
-    )
-    before = _source_from_member_plugin(metadata.get("plugin"))
-    after = _source_from_member_preview(target)
-    changed: list[str] = []
-    destructive = False
-    if before is None:
-        destructive = True
-        changed.append("source")
-    else:
-        if before.source != after.source:
-            changed.append("source")
-            destructive = True
-        if before.repo_path != after.repo_path:
-            changed.append("repo_path")
-            destructive = True
-        if before.requested_ref != after.requested_ref:
-            changed.append("requested_ref")
-        if before.resolved_sha != after.resolved_sha:
-            changed.append("resolved_sha")
-    if metadata.get("config") != target.config:
-        changed.append("rendered_config")
-    if metadata.get("trigger") != _trigger_payload(target.trigger):
-        changed.append("trigger")
-    current_runtime = _current_runtime_signature(automation)
-    warning = _runtime_warning_message(target, current_runtime)
-    warnings = [warning] if warning else []
-    if warning:
-        changed.append("runtime_requirements")
-    return changed, destructive, warnings
-
-
-def _member_update_message(
-    member_id: str, changed: list[str], destructive: bool
-) -> str:
-    if destructive:
-        return (
-            f"Member {member_id} changes plugin identity and will be recreated "
-            "after destructive confirmation."
-        )
-    labels = {
-        "requested_ref": "requested ref",
-        "resolved_sha": "resolved commit",
-        "rendered_config": "rendered config",
-        "trigger": "trigger",
-        "runtime_requirements": "runtime requirements",
-    }
-    changed_labels = [labels.get(item, item) for item in changed]
-    return f"Member {member_id} will update {', '.join(changed_labels)}."
-
-
-def _summarize_factory_spec_changes(
-    changes: list[FactorySpecChangeEntry],
-) -> FactorySpecChangeSummary:
-    return FactorySpecChangeSummary(
-        added=sum(1 for change in changes if change.type == "member_added"),
-        updated=sum(1 for change in changes if change.type == "member_updated"),
-        removed=sum(1 for change in changes if change.type == "member_removed"),
-        unchanged=sum(1 for change in changes if change.type == "member_unchanged"),
-        destructive=sum(1 for change in changes if change.destructive),
-        warnings=sum(len(change.warnings) for change in changes),
-    )
 
 
 async def _factory_spec_member_automations(
@@ -941,8 +837,176 @@ async def _factory_spec_member_automations(
             Automation.factory_spec_metadata.is_not(None),
         )
         .order_by(Automation.factory_spec_member_id, Automation.id)
+        # Read again after the lock: the rows may have changed since.
+        .execution_options(populate_existing=True)
     )
     return list(rows)
+
+
+def _by_member_id(automations: list[Automation]) -> dict[str, Automation]:
+    return {
+        automation.factory_spec_member_id: automation
+        for automation in automations
+        if automation.factory_spec_member_id is not None
+    }
+
+
+async def _preflight_factory_spec_update(
+    factory: Factory,
+    body: FactorySpecUpdateRequest,
+    request: Request,
+    user: AuthenticatedUser,
+) -> FactorySpecPreflightResponse:
+    metadata = factory.spec_metadata or {}
+    installed = metadata["factory_plugin"]
+    plugin = body.plugin or AutomationPluginSource(
+        source=installed["source"],
+        repo_path=installed.get("repo_path"),
+        ref=installed.get("requested_ref"),
+    )
+    inputs = body.inputs if body.inputs is not None else metadata.get("inputs", {})
+    return await preflight_factory_spec(
+        FactorySpecPreflightRequest(
+            plugin=plugin,
+            inputs=inputs,
+            approved_secret_sources=body.approved_secret_sources,
+        ),
+        allow_local_sources=_allow_local_plugin_sources(),
+        max_members=get_config().service.factory_spec_max_members,
+        secrets=_plugin_secrets_for(request, user.user_id, user.org_id),
+    )
+
+
+_RUNTIME_LABELS = {
+    "agent_profile": "agent profile",
+    "llm_profile": "LLM profile",
+    "required_tools": "tools",
+    "required_mcp_servers": "MCP servers",
+    "required_secrets": "secrets",
+    "plugin_source_secrets": "plugin source secrets",
+    "required_plugins": "secondary plugins",
+}
+
+
+def _runtime_warnings(
+    member: FactoryMemberPreview, installed: dict[str, Any] | None
+) -> list[str]:
+    """What a new member needs, or what changed since ``installed``."""
+    target = member.runtime.model_dump(mode="json")
+    if installed is None:
+        needs = [
+            f"{label}: {', '.join(target[key])}"
+            if isinstance(target[key], list)
+            and all(isinstance(item, str) for item in target[key])
+            else label
+            for key, label in _RUNTIME_LABELS.items()
+            if target[key]
+        ]
+        return [f"New member requires: {', '.join(needs)}."] if needs else []
+    changed = [
+        label
+        for key, label in _RUNTIME_LABELS.items()
+        if installed.get(key) != target[key]
+    ]
+    if not changed:
+        return []
+    return [f"Runtime requirements will change: {', '.join(changed)}."]
+
+
+def _change_source(plugin: dict[str, Any] | None) -> FactorySpecChangeSource | None:
+    if not plugin:
+        return None
+    return FactorySpecChangeSource(
+        source=plugin["source"],
+        repo_path=plugin.get("repo_path"),
+        requested_ref=plugin.get("requested_ref"),
+        resolved_sha=plugin.get("resolved_ref"),
+    )
+
+
+_CHANGE_LABELS = {
+    "requested_ref": "requested ref",
+    "resolved_sha": "resolved commit",
+    "rendered_config": "rendered config",
+    "runtime_requirements": "runtime requirements",
+}
+
+
+def _member_change(
+    member_id: str,
+    automation: Automation | None,
+    target: FactoryMemberPreview | None,
+) -> FactorySpecChangeEntry:
+    if automation is None:
+        assert target is not None
+        return FactorySpecChangeEntry(
+            type="member_added",
+            member_id=member_id,
+            destructive=False,
+            message=f"Member {member_id} will be created in this factory.",
+            after=_change_source(target.plugin.model_dump()),
+            changed_fields=["source", "rendered_config", "trigger"],
+            warnings=_runtime_warnings(target, None),
+        )
+    metadata = automation.factory_spec_metadata or {}
+    before = _change_source(metadata.get("plugin"))
+    if target is None:
+        return FactorySpecChangeEntry(
+            type="member_removed",
+            member_id=member_id,
+            destructive=True,
+            message=(
+                f"Member {member_id} is no longer declared and will be "
+                "removed from this factory."
+            ),
+            before=before,
+            changed_fields=["removed"],
+        )
+    after = _change_source(target.plugin.model_dump())
+    changed = (
+        [
+            field
+            for field in ("source", "repo_path", "requested_ref", "resolved_sha")
+            if getattr(before, field) != getattr(after, field)
+        ]
+        if before is not None
+        else ["source"]
+    )
+    destructive = bool({"source", "repo_path"} & set(changed))
+    if metadata.get("config") != target.config:
+        changed.append("rendered_config")
+    target_trigger = target.trigger.model_dump() if target.trigger else None
+    if metadata.get("trigger") != target_trigger:
+        changed.append("trigger")
+    # Members installed before the runtime was recorded have nothing to compare.
+    installed_runtime = metadata.get("runtime")
+    warnings = (
+        _runtime_warnings(target, installed_runtime)
+        if installed_runtime is not None
+        else []
+    )
+    if warnings:
+        changed.append("runtime_requirements")
+    if not changed:
+        message = f"Member {member_id} is unchanged."
+    elif destructive:
+        message = (
+            f"Member {member_id} changes plugin identity and will be recreated "
+            "after destructive confirmation."
+        )
+    else:
+        labels = ", ".join(_CHANGE_LABELS.get(field, field) for field in changed)
+        message = f"Member {member_id} will update {labels}."
+    return FactorySpecChangeEntry(
+        type="member_updated" if changed else "member_unchanged",
+        member_id=member_id,
+        destructive=destructive,
+        message=message,
+        before=before,
+        after=after,
+        changed_fields=changed,
+        warnings=warnings,
+    )
 
 
 def _build_factory_spec_update_preview(
@@ -956,309 +1020,85 @@ def _build_factory_spec_update_preview(
             factory=preflight.factory,
             inputs=preflight.inputs,
         )
-    current_by_id = {
-        automation.factory_spec_member_id: automation
-        for automation in current_automations
-        if automation.factory_spec_member_id is not None
-    }
+    current_by_id = _by_member_id(current_automations)
     target_by_id = {member.id: member for member in preflight.members}
-    changes: list[FactorySpecChangeEntry] = []
-    for member_id in sorted(set(current_by_id) | set(target_by_id)):
-        current = current_by_id.get(member_id)
-        target = target_by_id.get(member_id)
-        if current is None and target is not None:
-            warning = _runtime_warning_message(target, None)
-            changes.append(
-                FactorySpecChangeEntry(
-                    type="member_added",
-                    member_id=member_id,
-                    destructive=False,
-                    message=f"Member {member_id} will be created in this factory.",
-                    after=_source_from_member_preview(target),
-                    changed_fields=["source", "rendered_config", "trigger"],
-                    warnings=[warning] if warning else [],
-                )
-            )
-        elif current is not None and target is None:
-            metadata = (
-                current.factory_spec_metadata
-                if isinstance(current.factory_spec_metadata, dict)
-                else {}
-            )
-            changes.append(
-                FactorySpecChangeEntry(
-                    type="member_removed",
-                    member_id=member_id,
-                    destructive=True,
-                    message=(
-                        f"Member {member_id} is no longer declared and will be "
-                        "removed from this factory."
-                    ),
-                    before=_source_from_member_plugin(metadata.get("plugin")),
-                    changed_fields=["removed"],
-                )
-            )
-        elif current is not None and target is not None:
-            changed, destructive, warnings = _changed_member_fields(current, target)
-            metadata = (
-                current.factory_spec_metadata
-                if isinstance(current.factory_spec_metadata, dict)
-                else {}
-            )
-            before = _source_from_member_plugin(metadata.get("plugin"))
-            after = _source_from_member_preview(target)
-            if changed:
-                changes.append(
-                    FactorySpecChangeEntry(
-                        type="member_updated",
-                        member_id=member_id,
-                        destructive=destructive,
-                        message=_member_update_message(member_id, changed, destructive),
-                        before=before,
-                        after=after,
-                        changed_fields=changed,
-                        warnings=warnings,
-                    )
-                )
-            else:
-                changes.append(
-                    FactorySpecChangeEntry(
-                        type="member_unchanged",
-                        member_id=member_id,
-                        destructive=False,
-                        message=f"Member {member_id} is unchanged.",
-                        before=before,
-                        after=after,
-                    )
-                )
+    changes = [
+        _member_change(
+            member_id, current_by_id.get(member_id), target_by_id.get(member_id)
+        )
+        for member_id in sorted(current_by_id.keys() | target_by_id.keys())
+    ]
+    counts = Counter(change.type for change in changes)
+    # Ties a confirmation to these changes of these rows.
+    fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "changes": [change.model_dump(mode="json") for change in changes],
+                "automations": [str(row.id) for row in current_automations],
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
     return FactorySpecUpdatePreviewResponse(
         valid=True,
-        summary=_summarize_factory_spec_changes(changes),
+        summary=FactorySpecChangeSummary(
+            added=counts["member_added"],
+            updated=counts["member_updated"],
+            removed=counts["member_removed"],
+            unchanged=counts["member_unchanged"],
+            destructive=sum(change.destructive for change in changes),
+            warnings=sum(len(change.warnings) for change in changes),
+        ),
         changes=changes,
         factory=preflight.factory,
         inputs=preflight.inputs,
+        fingerprint=fingerprint,
     )
 
 
-async def _preflight_factory_spec_update(
+def _require_applicable_update(
+    preview: FactorySpecUpdatePreviewResponse,
     *,
-    factory: Factory,
-    body: FactorySpecUpdateRequest,
-    request: Request,
-    user: AuthenticatedUser,
-    session: AsyncSession,
-) -> tuple[FactorySpecUpdatePreviewResponse, FactorySpecPreflightResponse | None]:
-    preflight_request = _factory_spec_update_preflight_request(factory, body)
-    if isinstance(preflight_request, FactorySpecPreflightError):
-        return (
-            FactorySpecUpdatePreviewResponse(valid=False, errors=[preflight_request]),
-            None,
+    fingerprint: str | None,
+    confirm_destructive: bool,
+) -> None:
+    if not preview.valid:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "message": "Factory spec update preflight failed",
+                "preview": preview.model_dump(mode="json"),
+                "errors": [error.model_dump() for error in preview.errors],
+            },
         )
-    preflight = await preflight_factory_spec(
-        preflight_request,
-        allow_local_sources=_allow_local_plugin_sources(),
-        max_members=get_config().service.factory_spec_max_members,
-        secrets=_plugin_secrets_for(request, user.user_id, user.org_id),
-    )
-    current = await _factory_spec_member_automations(session, factory)
-    return _build_factory_spec_update_preview(current, preflight), preflight
-
-
-def _factory_plugin_provenance_from_preview(
-    preflight: FactorySpecPreflightResponse,
-) -> dict[str, Any]:
-    return _factory_plugin_provenance(preflight)
-
-
-def _member_metadata_for_update(
-    *,
-    factory: Factory,
-    identifier: str,
-    factory_plugin: dict[str, Any],
-    member: FactoryMemberPreview,
-    declared: Any,
-    runtime_fields: dict[str, Any],
-    trigger: Any,
-) -> dict[str, Any]:
-    return {
-        "kind": "factory_spec_member",
-        "identifier": identifier,
-        "member_id": member.id,
-        "factory_id": str(factory.id),
-        "factory_plugin": factory_plugin,
-        "plugin": _member_provenance(member),
-        "config_template": declared.config_template,
-        "config": runtime_fields["plugin_spec"]["config"],
-        "trigger": trigger.model_dump(),
-        "manifest": member.manifest.model_dump(mode="json"),
-    }
+    if fingerprint is not None and fingerprint != preview.fingerprint:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail={
+                "message": "The factory spec update changed since it was previewed",
+                "preview": preview.model_dump(mode="json"),
+            },
+        )
+    if preview.summary.destructive and not confirm_destructive:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail={
+                "message": "Factory spec update contains destructive changes",
+                "preview": preview.model_dump(mode="json"),
+            },
+        )
 
 
 async def _soft_delete_factory_spec_member(
     session: AsyncSession, automation: Automation
 ) -> None:
-    was_enabled = automation.enabled
-    now = utcnow()
-    automation.enabled = False
-    automation.state = ModelAutomationState.INACTIVE
-    automation.deleted_at = now
-    automation.factory_id = None
-    if was_enabled:
-        disabled_detail = {"reason": "factory_spec_delete", "source": "factory_spec"}
-        automation.disabled_reason = "factory_spec_delete"
-        automation.disabled_detail = disabled_detail
-        automation.disabled_at = now
-        session.add(
-            AutomationDisableEvent(
-                automation_id=automation.id,
-                reason="factory_spec_delete",
-                detail=disabled_detail,
-                source="factory_spec_delete",
-            )
-        )
-    await skip_pending_runs_for_disabled_automation(
+    await _soft_delete_automation(
         session,
-        automation.id,
-        reason="Automation removed by factory spec update",
-        disabled_detail=automation.disabled_detail,
-        completed_at=now,
-        include_manual=True,
+        automation,
+        reason="factory_spec_delete",
+        detail_source="factory_spec",
+        skip_reason="Automation removed by factory spec update",
     )
-
-
-async def _prepare_factory_spec_member_runtime(
-    *,
-    member: FactoryMemberPreview,
-    request: Request,
-    user: AuthenticatedUser,
-    session: AsyncSession,
-) -> tuple[dict[str, Any], Any, bool | None]:
-    pinned_plugin = AutomationPluginSource(
-        source=member.plugin.source,
-        repo_path=member.plugin.repo_path,
-        ref=member.plugin.resolved_ref or member.plugin.requested_ref,
-    )
-    runtime_fields = await _resolve_plugin_spec_runtime_fields(
-        plugin=pinned_plugin,
-        plugin_config=member.config,
-        request=request,
-        user=user,
-        run_as_user_id=user.user_id,
-        pin_ref=True,
-    )
-    trigger = await _resolve_plugin_spec_trigger(
-        requested_trigger=member.trigger,
-        manifest=runtime_fields["manifest"],
-        plugin_config=runtime_fields["plugin_spec"]["config"],
-        user=user,
-        session=session,
-    )
-    await require_compatible_trigger(user.org_id, trigger.model_dump(), session)
-    try:
-        keep_alive = continue_conversation_keep_alive(trigger, None)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return runtime_fields, trigger, keep_alive
-
-
-def _factory_spec_identifier(factory: Factory) -> str:
-    if factory.spec_identifier:
-        return factory.spec_identifier
-    metadata = factory.spec_metadata if isinstance(factory.spec_metadata, dict) else {}
-    identifier = metadata.get("identifier")
-    return identifier if isinstance(identifier, str) else str(factory.id)
-
-
-async def _create_factory_spec_member_automation(
-    *,
-    session: AsyncSession,
-    request: Request,
-    user: AuthenticatedUser,
-    factory: Factory,
-    identifier: str,
-    factory_plugin: dict[str, Any],
-    member: FactoryMemberPreview,
-    declared: Any,
-    runtime_fields: dict[str, Any],
-    trigger: Any,
-    keep_alive: bool | None,
-) -> Automation:
-    state = model_automation_state(None, True)
-    automation = Automation(
-        user_id=user.user_id,
-        run_as_kind=AutomationRunAsKind.USER,
-        created_by_user_id=user.user_id,
-        visibility=AutomationVisibility.ORGANIZATION,
-        org_id=user.org_id,
-        name=member.manifest.name,
-        description=member.manifest.description,
-        prompt=None,
-        preset_metadata={"preset_type": "plugin_spec", "factory_spec": True},
-        plugin_spec=runtime_fields["plugin_spec"],
-        outcome_stream_name=runtime_fields["outcome_stream_name"],
-        factory_id=factory.id,
-        factory_spec_member_id=member.id,
-        factory_spec_metadata=_member_metadata_for_update(
-            factory=factory,
-            identifier=identifier,
-            factory_plugin=factory_plugin,
-            member=member,
-            declared=declared,
-            runtime_fields=runtime_fields,
-            trigger=trigger,
-        ),
-        model=runtime_fields["model"],
-        agent_profile_id=runtime_fields["agent_profile_id"],
-        trigger=trigger.model_dump(),
-        tarball_path=runtime_fields["tarball_path"],
-        setup_script_path=runtime_fields["setup_script_path"],
-        entrypoint=runtime_fields["entrypoint"],
-        timeout=default_automation_timeout(None),
-        keep_alive=keep_alive,
-        enabled=automation_state_enabled(state),
-        state=state,
-        telemetry_distinct_id=get_request_telemetry_context(
-            request
-        ).frontend_distinct_id,
-    )
-    session.add(automation)
-    return automation
-
-
-async def _update_factory_spec_member_automation(
-    *,
-    automation: Automation,
-    factory: Factory,
-    identifier: str,
-    factory_plugin: dict[str, Any],
-    member: FactoryMemberPreview,
-    declared: Any,
-    runtime_fields: dict[str, Any],
-    trigger: Any,
-    keep_alive: bool | None,
-) -> None:
-    automation.name = member.manifest.name
-    automation.description = member.manifest.description
-    automation.plugin_spec = runtime_fields["plugin_spec"]
-    automation.outcome_stream_name = runtime_fields["outcome_stream_name"]
-    automation.factory_id = factory.id
-    automation.factory_spec_member_id = member.id
-    automation.factory_spec_metadata = _member_metadata_for_update(
-        factory=factory,
-        identifier=identifier,
-        factory_plugin=factory_plugin,
-        member=member,
-        declared=declared,
-        runtime_fields=runtime_fields,
-        trigger=trigger,
-    )
-    automation.model = runtime_fields["model"]
-    automation.agent_profile_id = runtime_fields["agent_profile_id"]
-    automation.trigger = trigger.model_dump()
-    automation.tarball_path = runtime_fields["tarball_path"]
-    automation.setup_script_path = runtime_fields["setup_script_path"]
-    automation.entrypoint = runtime_fields["entrypoint"]
-    automation.keep_alive = keep_alive
 
 
 @router.post(
@@ -1278,14 +1118,10 @@ async def preflight_factory_spec_update_endpoint(
             detail="Only admins and owners can update spec-managed factories",
         )
     factory = await _get_spec_managed_factory(session, user.org_id, factory_id)
-    preview, _preflight = await _preflight_factory_spec_update(
-        factory=factory,
-        body=body,
-        request=request,
-        user=user,
-        session=session,
+    preflight = await _preflight_factory_spec_update(factory, body, request, user)
+    return _build_factory_spec_update_preview(
+        await _factory_spec_member_automations(session, factory), preflight
     )
-    return preview
 
 
 @router.post(
@@ -1299,50 +1135,29 @@ async def update_factory_spec_instance(
     user: AuthenticatedUser = Depends(require_automation_creator),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> FactorySpecInstallResponse:
+    """Apply an update. Git and profile lookups run before the factory is
+    locked; the members are then read again, and a change in between is a 409
+    with the new preview."""
     require_run_as_permission(
         user, "Only admins and owners can update spec-managed factories"
     )
-    factory = await _get_spec_managed_factory(
-        session, user.org_id, factory_id, lock=True
-    )
-    preview, preflight = await _preflight_factory_spec_update(
-        factory=factory,
-        body=body,
-        request=request,
-        user=user,
-        session=session,
-    )
-    if not preview.valid or preflight is None or preflight.factory is None:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={
-                "message": "Factory spec update preflight failed",
-                "preview": preview.model_dump(mode="json"),
-                "errors": [error.model_dump() for error in preview.errors],
-            },
-        )
-    if preview.summary.destructive and not body.confirm_destructive:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            detail={
-                "message": "Factory spec update contains destructive changes",
-                "preview": preview.model_dump(mode="json"),
-            },
-        )
-
+    factory = await _get_spec_managed_factory(session, user.org_id, factory_id)
+    preflight = await _preflight_factory_spec_update(factory, body, request, user)
     current = await _factory_spec_member_automations(session, factory)
-    current_by_id = {
-        automation.factory_spec_member_id: automation
-        for automation in current
-        if automation.factory_spec_member_id is not None
+    preview = _build_factory_spec_update_preview(current, preflight)
+    _require_applicable_update(
+        preview,
+        fingerprint=body.fingerprint,
+        confirm_destructive=body.confirm_destructive,
+    )
+    assert preflight.factory is not None
+    current_by_id = _by_member_id(current)
+    kept = {
+        change.member_id
+        for change in preview.changes
+        if change.type in {"member_updated", "member_unchanged"}
+        and not change.destructive
     }
-    target_by_id = {member.id: member for member in preflight.members}
-    declared_by_id = {
-        member.id: member for member in preflight.factory.manifest.automations
-    }
-    factory_plugin = _factory_plugin_provenance_from_preview(preflight)
-    identifier = _factory_spec_identifier(factory)
-
     prepared: dict[str, tuple[dict[str, Any], Any, bool | None]] = {}
     for member in preflight.members:
         prepared[member.id] = await _prepare_factory_spec_member_runtime(
@@ -1350,98 +1165,82 @@ async def update_factory_spec_instance(
             request=request,
             user=user,
             session=session,
+            existing=current_by_id[member.id] if member.id in kept else None,
         )
 
+    factory = await _get_spec_managed_factory(
+        session, user.org_id, factory_id, lock=True
+    )
+    current = await _factory_spec_member_automations(session, factory)
+    _require_applicable_update(
+        _build_factory_spec_update_preview(current, preflight),
+        fingerprint=preview.fingerprint,
+        confirm_destructive=body.confirm_destructive,
+    )
+
+    identifier = factory.spec_identifier or str(factory.id)
+    factory_plugin = _factory_plugin_provenance(preflight)
+    templates = {
+        member.id: member.config_template
+        for member in preflight.factory.manifest.automations
+    }
+    target_by_id = {member.id: member for member in preflight.members}
     touched: list[Automation] = []
-    member_metadata_for_factory: list[dict[str, Any]] = []
+    members: list[dict[str, Any]] = []
     for change in preview.changes:
-        current_automation = current_by_id.get(change.member_id)
-        target_member = target_by_id.get(change.member_id)
-        if change.type == "member_removed" and current_automation is not None:
-            await _soft_delete_factory_spec_member(session, current_automation)
-            touched.append(current_automation)
-            continue
-        if target_member is None:
-            continue
-        runtime_fields, trigger, keep_alive = prepared[target_member.id]
-        declared = declared_by_id[target_member.id]
-        if current_automation is None:
-            automation = await _create_factory_spec_member_automation(
-                session=session,
-                request=request,
-                user=user,
-                factory=factory,
-                identifier=identifier,
-                factory_plugin=factory_plugin,
-                member=target_member,
-                declared=declared,
-                runtime_fields=runtime_fields,
-                trigger=trigger,
-                keep_alive=keep_alive,
-            )
+        automation = current_by_id.get(change.member_id)
+        if automation is not None and (
+            change.type == "member_removed" or change.destructive
+        ):
+            await _soft_delete_factory_spec_member(session, automation)
             touched.append(automation)
-        elif change.destructive:
-            await _soft_delete_factory_spec_member(session, current_automation)
-            touched.append(current_automation)
-            automation = await _create_factory_spec_member_automation(
-                session=session,
-                request=request,
-                user=user,
-                factory=factory,
-                identifier=identifier,
-                factory_plugin=factory_plugin,
-                member=target_member,
-                declared=declared,
-                runtime_fields=runtime_fields,
-                trigger=trigger,
-                keep_alive=keep_alive,
+            automation = None
+        member = target_by_id.get(change.member_id)
+        if member is None:
+            continue
+        runtime_fields, trigger, keep_alive = prepared[member.id]
+        provenance = _member_provenance(member, templates[member.id])
+        metadata = _factory_spec_member_metadata(
+            factory_id=factory.id,
+            identifier=identifier,
+            factory_plugin=factory_plugin,
+            member=member,
+            provenance=provenance,
+            trigger=trigger,
+        )
+        if automation is None:
+            automation = _factory_spec_member_automation(
+                request,
+                user,
+                runtime_fields,
+                trigger,
+                keep_alive,
+                member=member,
+                factory_id=factory.id,
+                metadata=metadata,
             )
-            touched.append(automation)
-        elif change.type in {"member_updated", "member_unchanged"}:
-            await _update_factory_spec_member_automation(
-                automation=current_automation,
-                factory=factory,
-                identifier=identifier,
-                factory_plugin=factory_plugin,
-                member=target_member,
-                declared=declared,
-                runtime_fields=runtime_fields,
-                trigger=trigger,
-                keep_alive=keep_alive,
-            )
-            touched.append(current_automation)
-        member_metadata_for_factory.append(
-            {
-                "id": target_member.id,
-                "automation_id": None,
-                "plugin": _member_provenance(target_member),
-                "config_template": declared.config_template,
-                "config": runtime_fields["plugin_spec"]["config"],
-            }
+            session.add(automation)
+        else:
+            for field, value in runtime_fields.items():
+                if field != "manifest":
+                    setattr(automation, field, value)
+            automation.name = member.manifest.name
+            automation.description = member.manifest.description
+            automation.trigger = trigger.model_dump()
+            automation.keep_alive = keep_alive
+            automation.factory_spec_metadata = metadata
+        touched.append(automation)
+        members.append(
+            {"id": member.id, "automation_id": str(automation.id), **provenance}
         )
 
     factory.description = preflight.factory.description
     factory.spec_metadata = {
         **(factory.spec_metadata or {}),
-        "kind": "factory_spec",
-        "identifier": identifier,
         "factory_plugin": factory_plugin,
         "inputs": preflight.inputs,
         "manifest": preflight.factory.manifest.model_dump(mode="json"),
-        "automations": member_metadata_for_factory,
-    }
-    await session.flush()
-
-    live_members = await _factory_spec_member_automations(session, factory)
-    live_by_member_id = {
-        automation.factory_spec_member_id: automation for automation in live_members
-    }
-    for metadata in member_metadata_for_factory:
-        automation = live_by_member_id.get(metadata["id"])
-        metadata["automation_id"] = str(automation.id) if automation else None
-    factory.spec_metadata = {
-        **(factory.spec_metadata or {}),
-        "automations": member_metadata_for_factory,
+        "automations": members,
     }
     await session.flush()
     for automation in touched:
@@ -1460,36 +1259,26 @@ async def delete_factory_spec_instance(
     session: AsyncSession = Depends(get_session, scope="function"),
     client: Any = Depends(get_http_client),
 ) -> FactorySpecDeleteResponse:
+    """Archive the spec's members, detach every automation, delete the factory."""
     require_run_as_permission(
         user, "Only admins and owners can delete spec-managed factories"
     )
     factory = await _get_spec_managed_factory(
         session, user.org_id, factory_id, lock=True
     )
+    # Archived members too, through the ORM so each detach reaches the audit.
     rows = list(
         await session.scalars(
-            select(Automation).where(
-                Automation.factory_id == factory.id,
-                Automation.deleted_at.is_(None),
-            )
+            select(Automation).where(Automation.factory_id == factory.id)
         )
     )
-    managed: list[Automation] = []
-    preserved: list[Automation] = []
-    for automation in rows:
-        if (
-            automation.factory_spec_member_id is not None
-            and automation.factory_spec_metadata is not None
-        ):
-            managed.append(automation)
-        else:
-            preserved.append(automation)
-
+    live = [automation for automation in rows if automation.deleted_at is None]
+    managed = [a for a in live if is_factory_spec_managed_automation(a)]
+    preserved = [a for a in live if not is_factory_spec_managed_automation(a)]
     for automation in managed:
         await _soft_delete_factory_spec_member(session, automation)
-    for automation in preserved:
+    for automation in rows:
         automation.factory_id = None
-
     await session.flush()
     await session.execute(
         delete(Factory)
@@ -1497,7 +1286,7 @@ async def delete_factory_spec_instance(
         .execution_options(synchronize_session=False)
     )
     await session.flush()
-    for automation in [*managed, *preserved]:
+    for automation in live:
         await mark_git_sync_dirty(session, automation)
     background_tasks.add_task(notify_factory_deleted, client, user.org_id, factory_id)
     return FactorySpecDeleteResponse(
@@ -1552,59 +1341,33 @@ async def install_factory_spec(
     automations: list[Automation] = []
     members: list[dict[str, Any]] = []
     for member in preflight.members:
-        runtime_fields = await _resolve_plugin_spec_runtime_fields(
-            plugin=AutomationPluginSource(
-                source=member.plugin.source,
-                repo_path=member.plugin.repo_path,
-                ref=member.plugin.requested_ref,
-            ),
-            plugin_config=member.config,
+        (
+            runtime_fields,
+            trigger,
+            keep_alive,
+        ) = await _prepare_factory_spec_member_runtime(
+            member=member,
             request=request,
             user=user,
-            run_as_user_id=user.user_id,
-            pin_ref=True,
-            checked=(
-                member.config,
-                member.manifest,
-                member.plugin.resolved_ref,
-                member.runtime.required_plugins,
-            ),
+            session=session,
         )
-        trigger, keep_alive = await _plugin_spec_trigger_and_keep_alive(
-            member.trigger, None, runtime_fields, user, session
-        )
-        provenance = {
-            "plugin": member.plugin.model_dump(),
-            "config_template": templates[member.id],
-            "config": member.config,
-        }
-        automation = _plugin_spec_automation(
+        provenance = _member_provenance(member, templates[member.id])
+        automation = _factory_spec_member_automation(
             request,
             user,
             runtime_fields,
             trigger,
-            id=uuid.uuid4(),
-            state=model_automation_state(None, True),
-            user_id=user.user_id,
-            run_as_kind=AutomationRunAsKind.USER,
-            visibility=AutomationVisibility.ORGANIZATION,
-            name=member.manifest.name,
-            description=member.manifest.description,
-            preset_metadata={"preset_type": "plugin_spec", "factory_spec": True},
+            keep_alive,
+            member=member,
             factory_id=factory_id,
-            factory_spec_member_id=member.id,
-            factory_spec_metadata={
-                "kind": "factory_spec_member",
-                "identifier": body.identifier,
-                "member_id": member.id,
-                "factory_id": str(factory_id),
-                "factory_plugin": factory_plugin,
-                **provenance,
-                "trigger": trigger.model_dump(),
-                "manifest": member.manifest.model_dump(mode="json"),
-            },
-            timeout=default_automation_timeout(None),
-            keep_alive=keep_alive,
+            metadata=_factory_spec_member_metadata(
+                factory_id=factory_id,
+                identifier=body.identifier,
+                factory_plugin=factory_plugin,
+                member=member,
+                provenance=provenance,
+                trigger=trigger,
+            ),
         )
         automations.append(automation)
         members.append(
@@ -2486,6 +2249,43 @@ async def update_automation(
     return AutomationResponse.model_validate(auto)
 
 
+async def _soft_delete_automation(
+    session: AsyncSession,
+    auto: Automation,
+    *,
+    reason: str,
+    detail_source: str,
+    skip_reason: str,
+) -> None:
+    """Archive an automation: turn it off, record why, and skip its pending runs."""
+    was_enabled = auto.enabled
+    auto.enabled = False
+    auto.state = ModelAutomationState.INACTIVE
+    deleted_at = utcnow()
+    auto.deleted_at = deleted_at
+    if was_enabled:
+        disabled_detail = {"reason": reason, "source": detail_source}
+        auto.disabled_reason = reason
+        auto.disabled_detail = disabled_detail
+        auto.disabled_at = deleted_at
+        session.add(
+            AutomationDisableEvent(
+                automation_id=auto.id,
+                reason=reason,
+                detail=disabled_detail,
+                source=reason,
+            )
+        )
+    await skip_pending_runs_for_disabled_automation(
+        session,
+        auto.id,
+        reason=skip_reason,
+        disabled_detail=auto.disabled_detail,
+        completed_at=deleted_at,
+        include_manual=True,
+    )
+
+
 @router.delete("/{automation_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_automation(
     automation_id: uuid.UUID,
@@ -2497,31 +2297,12 @@ async def delete_automation(
     auto = await _get_org_automation(session, automation_id, user)
     await _assert_can_manage(auto, user)
     assert_direct_automation_edit_allowed(auto)
-    was_enabled = auto.enabled
-    auto.enabled = False
-    auto.state = ModelAutomationState.INACTIVE
-    deleted_at = utcnow()
-    auto.deleted_at = deleted_at
-    if was_enabled:
-        disabled_detail = {"reason": "manual_delete", "source": "user"}
-        auto.disabled_reason = "manual_delete"
-        auto.disabled_detail = disabled_detail
-        auto.disabled_at = deleted_at
-        session.add(
-            AutomationDisableEvent(
-                automation_id=auto.id,
-                reason="manual_delete",
-                detail=disabled_detail,
-                source="manual_delete",
-            )
-        )
-    await skip_pending_runs_for_disabled_automation(
+    await _soft_delete_automation(
         session,
-        auto.id,
-        reason="Automation deleted by user",
-        disabled_detail=auto.disabled_detail,
-        completed_at=deleted_at,
-        include_manual=True,
+        auto,
+        reason="manual_delete",
+        detail_source="user",
+        skip_reason="Automation deleted by user",
     )
     await session.flush()
     await mark_git_sync_dirty(session, auto)

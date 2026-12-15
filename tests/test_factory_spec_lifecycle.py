@@ -2,9 +2,11 @@ import uuid
 from typing import Any
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+import openhands.automation.router as router_module
 from openhands.automation.factory.specs import (
     FactorySpecPreflightError,
     FactorySpecPreflightResponse,
@@ -257,6 +259,57 @@ def _install_fake_preflight(monkeypatch: pytest.MonkeyPatch, response):
     )
 
 
+def _install_fake_runtime(
+    monkeypatch: pytest.MonkeyPatch, calls: list[dict[str, Any]] | None = None
+):
+    async def fake_runtime(*, member, **kwargs):
+        if calls is not None:
+            calls.append({"member": member.id, **kwargs})
+        trigger = CronTrigger.model_validate(member.trigger.model_dump())
+        return (
+            {
+                "plugin_spec": {
+                    "plugin": {
+                        "source": member.plugin.source,
+                        "repo_path": member.plugin.repo_path,
+                        "ref": member.plugin.resolved_ref,
+                    },
+                    "config": member.config,
+                },
+                "manifest": member.manifest,
+                "model": None,
+                "agent_profile_id": None,
+                "tarball_path": "plugin-spec://runtime",
+                "setup_script_path": None,
+                "entrypoint": "python main.py",
+            },
+            trigger,
+            None,
+        )
+
+    monkeypatch.setattr(
+        "openhands.automation.router._prepare_factory_spec_member_runtime", fake_runtime
+    )
+
+
+async def _update(client, factory_id, **body):
+    return await client.post(
+        f"{FACTORY_SPEC}/{factory_id}/update",
+        json={"mode": "repull", **body},
+        headers=AUTH_HEADERS,
+    )
+
+
+async def _preview(client, factory_id, **body):
+    response = await client.post(
+        f"{FACTORY_SPEC}/{factory_id}/update/preflight",
+        json={"mode": "repull", **body},
+        headers=AUTH_HEADERS,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
 @pytest.mark.asyncio
 async def test_update_preflight_diff_is_read_only(
     async_client, async_session, monkeypatch
@@ -346,35 +399,7 @@ async def test_update_apply_requires_destructive_confirmation_and_then_applies(
     )
     _install_fake_preflight(monkeypatch, target)
 
-    async def fake_runtime(*, member, **kwargs):
-        trigger = CronTrigger.model_validate(member.trigger.model_dump())
-        return (
-            {
-                "plugin_spec": {
-                    "plugin": {
-                        "source": member.plugin.source,
-                        "repo_path": member.plugin.repo_path,
-                        "ref": member.plugin.resolved_ref,
-                    },
-                    "config": member.config,
-                },
-                "manifest": member.manifest,
-                "model": None,
-                "agent_profile_id": None,
-                "tarball_path": "plugin-spec://runtime",
-                "setup_script_path": None,
-                "entrypoint": "python main.py",
-                "outcome_stream_name": member.manifest.outcomes.stream_name
-                if member.manifest.outcomes is not None
-                else None,
-            },
-            trigger,
-            None,
-        )
-
-    monkeypatch.setattr(
-        "openhands.automation.router._prepare_factory_spec_member_runtime", fake_runtime
-    )
+    _install_fake_runtime(monkeypatch)
 
     rejected = await async_client.post(
         f"{FACTORY_SPEC}/{factory.id}/update",
@@ -621,3 +646,226 @@ async def test_lifecycle_routes_404_for_non_spec_factories(
     response = await client_method(url, **kwargs)
 
     assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_update_stores_member_ids_and_reports_no_change_afterwards(
+    async_client, async_session, monkeypatch
+):
+    factory, _automations = await _seed_factory(async_session, {"keep": {}})
+    member = _member_preview("keep", resolved_ref="sha-old")
+    member["runtime"]["plugin_source_secrets"] = ["TOKEN"]
+    member["runtime"]["required_plugins"] = [
+        {"source": "github:o/r", "ref": "main", "resolved_ref": "sha-plugin"}
+    ]
+    _install_fake_preflight(monkeypatch, _preflight_response([member]))
+    _install_fake_runtime(monkeypatch)
+
+    applied = await _update(async_client, factory.id)
+
+    assert applied.status_code == 200, applied.text
+    await async_session.refresh(factory)
+    assert factory.spec_metadata is not None
+    [entry] = factory.spec_metadata["automations"]
+    [row] = applied.json()["automations"]
+    assert entry["automation_id"] == row["id"]
+    again = await _preview(async_client, factory.id)
+    assert again["summary"]["unchanged"] == 1, again
+
+
+@pytest.mark.asyncio
+async def test_update_refuses_changes_the_user_did_not_confirm(
+    async_client, async_session, monkeypatch
+):
+    factory, automations = await _seed_factory(async_session, {"a": {}, "b": {}})
+    _install_fake_runtime(monkeypatch)
+    _install_fake_preflight(
+        monkeypatch, _preflight_response([_member_preview("b", resolved_ref="sha-old")])
+    )
+    shown = await _preview(async_client, factory.id)
+    # The author pushes again while the user reads the preview.
+    _install_fake_preflight(monkeypatch, _preflight_response([]))
+
+    stale = await _update(
+        async_client,
+        factory.id,
+        confirm_destructive=True,
+        fingerprint=shown["fingerprint"],
+    )
+
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["detail"]["preview"]["summary"]["removed"] == 2
+    for automation in automations.values():
+        await async_session.refresh(automation)
+        assert automation.deleted_at is None
+    current = stale.json()["detail"]["preview"]["fingerprint"]
+    applied = await _update(
+        async_client, factory.id, confirm_destructive=True, fingerprint=current
+    )
+    assert applied.status_code == 200, applied.text
+
+
+@pytest.mark.asyncio
+async def test_update_refuses_when_members_change_before_the_lock(
+    async_client, async_session, async_session_factory, monkeypatch
+):
+    factory, automations = await _seed_factory(async_session, {"keep": {}})
+    _install_fake_preflight(
+        monkeypatch,
+        _preflight_response([_member_preview("keep"), _member_preview("new")]),
+    )
+    _install_fake_runtime(monkeypatch)
+    fake_runtime = router_module._prepare_factory_spec_member_runtime
+
+    async def concurrent_update(**kwargs):
+        # Another update adds the member while this one is fetching.
+        if kwargs["member"].id == "new":
+            async with async_session_factory() as other:
+                other.add(_automation_row(factory.id, "new"))
+                await other.commit()
+        return await fake_runtime(**kwargs)
+
+    monkeypatch.setattr(
+        router_module, "_prepare_factory_spec_member_runtime", concurrent_update
+    )
+
+    response = await _update(async_client, factory.id)
+
+    assert response.status_code == 409, response.text
+    assert "changed since it was previewed" in response.json()["detail"]["message"]
+    rows = await async_session.scalars(
+        select(Automation).where(Automation.factory_spec_member_id == "new")
+    )
+    assert len(list(rows)) == 1
+
+
+def _install_profile_lists(
+    monkeypatch: pytest.MonkeyPatch, profiles: dict[uuid.UUID, uuid.UUID]
+) -> None:
+    """As the app server: each caller sees only its own (personal) profile."""
+
+    async def validate(agent_profile_id, agent_profile_name, _tools, _req, user, **_):
+        own = profiles[user.user_id]
+        if agent_profile_id is not None:
+            if agent_profile_id != own:
+                raise HTTPException(
+                    422, f"Agent profile `{agent_profile_id}` not found"
+                )
+            return agent_profile_id
+        return own if agent_profile_name else None
+
+    monkeypatch.setattr(
+        "openhands.automation.router.validate_agent_profile_allowlists", validate
+    )
+
+
+async def _seed_member_of_another_user(async_session, owner, profile):
+    factory, automations = await _seed_factory(
+        async_session, {"keep": {"secret": "TOKEN"}}
+    )
+    automations["keep"].user_id = owner
+    automations["keep"].agent_profile_id = profile
+    automations["keep"].model = "owner-model"
+    await async_session.commit()
+    return factory, automations["keep"]
+
+
+@pytest.mark.asyncio
+async def test_update_keeps_the_owners_personal_profile(
+    async_client, async_session, monkeypatch
+):
+    owner, owner_profile, my_profile = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    _install_profile_lists(monkeypatch, {owner: owner_profile, USER_ID: my_profile})
+    factory, kept = await _seed_member_of_another_user(
+        async_session, owner, owner_profile
+    )
+    _install_fake_preflight(
+        monkeypatch,
+        _preflight_response(
+            [
+                _member_preview("keep", secret="TOKEN"),
+                _member_preview("new", secret="TOKEN"),
+            ]
+        ),
+    )
+
+    response = await _update(async_client, factory.id)
+
+    assert response.status_code == 200, response.text
+    await async_session.refresh(kept)
+    assert (kept.user_id, kept.agent_profile_id, kept.model) == (
+        owner,
+        owner_profile,
+        "owner-model",
+    )
+    new = await async_session.scalar(
+        select(Automation).where(Automation.factory_spec_member_id == "new")
+    )
+    assert new is not None
+    assert (new.user_id, new.agent_profile_id) == (USER_ID, my_profile)
+
+
+@pytest.mark.asyncio
+async def test_update_refuses_new_profile_requirements_it_cannot_check(
+    async_client, async_session, monkeypatch
+):
+    owner, owner_profile = uuid.uuid4(), uuid.uuid4()
+    _install_profile_lists(monkeypatch, {owner: owner_profile, USER_ID: uuid.uuid4()})
+    factory, kept = await _seed_member_of_another_user(
+        async_session, owner, owner_profile
+    )
+    _install_fake_preflight(
+        monkeypatch,
+        _preflight_response([_member_preview("keep", secret="OTHER_TOKEN")]),
+    )
+
+    response = await _update(async_client, factory.id)
+
+    assert response.status_code == 422, response.text
+    assert "changes its profile requirements" in response.json()["detail"]
+    await async_session.refresh(kept)
+    await async_session.refresh(factory)
+    assert kept.factory_spec_metadata is not None
+    assert kept.factory_spec_metadata["plugin"]["resolved_ref"] == "sha-old"
+    assert (kept.agent_profile_id, kept.deleted_at) == (owner_profile, None)
+    assert factory.spec_metadata is not None
+    assert factory.spec_metadata["factory_plugin"]["resolved_ref"] == "factory-sha-old"
+
+
+@pytest.mark.asyncio
+async def test_update_uses_new_inputs_when_given(
+    async_client, async_session, monkeypatch
+):
+    factory, _automations = await _seed_factory(async_session, {"keep": {}})
+    requests: list[Any] = []
+    response = _preflight_response([_member_preview("keep")])
+
+    async def fake_preflight(request, **kwargs):
+        requests.append(request)
+        return response
+
+    monkeypatch.setattr(
+        "openhands.automation.router.preflight_factory_spec", fake_preflight
+    )
+
+    await _preview(async_client, factory.id)
+    await _preview(async_client, factory.id, inputs={"team": "platform"})
+
+    assert requests[0].inputs == {"repository": "OpenHands/automation"}
+    assert requests[1].inputs == {"team": "platform"}
+
+
+@pytest.mark.asyncio
+async def test_removed_member_stays_attached_for_its_running_runs(
+    async_client, async_session, monkeypatch
+):
+    factory, automations = await _seed_factory(async_session, {"keep": {}, "gone": {}})
+    _install_fake_preflight(monkeypatch, _preflight_response([_member_preview("keep")]))
+    _install_fake_runtime(monkeypatch)
+
+    response = await _update(async_client, factory.id, confirm_destructive=True)
+
+    assert response.status_code == 200, response.text
+    await async_session.refresh(automations["gone"])
+    assert automations["gone"].deleted_at is not None
+    assert automations["gone"].factory_id == factory.id
