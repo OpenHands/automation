@@ -682,14 +682,9 @@ async def _validate_and_resolve_fields(
         max_budget_per_run = existing.max_budget_per_run if existing else None
     # Refused like the API refuses it; the directory is skipped and the stored
     # automation, cap included, stays as it was.
-    preset_metadata = fields.get("preset_metadata")
     if budget_conflict := max_budget_per_run_conflict(
         max_budget_per_run,
         trigger=trigger,
-        preset_type=preset_metadata.get("preset_type")
-        if isinstance(preset_metadata, dict)
-        else None,
-        plugin_spec=plugin_spec,
     ):
         raise ValueError(budget_conflict)
 

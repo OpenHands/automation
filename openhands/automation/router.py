@@ -1179,16 +1179,14 @@ async def update_automation(
     if settled_keep_alive is not keep_alive:
         update_data["keep_alive"] = settled_keep_alive
 
-    # The cap needs a fresh conversation started through the app server: only
-    # a prompt preset has one, and a continued conversation does not. Checked
-    # on the merged view, since a trigger change alone can conflict with a
-    # stored cap. Null clears it and is always accepted.
+    # The cap needs a fresh conversation. A continued conversation cannot apply
+    # a new cap to later turns. Checked on the merged view, since a trigger
+    # change alone can conflict with a stored cap. Null clears it and is always
+    # accepted.
     if "max_budget_per_run" in update_data or body.trigger is not None:
         budget_conflict = max_budget_per_run_conflict(
             update_data.get("max_budget_per_run", auto.max_budget_per_run),
             trigger=trigger,
-            preset_type=(auto.preset_metadata or {}).get("preset_type"),
-            plugin_spec=auto.plugin_spec,
         )
         if budget_conflict:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, budget_conflict)
