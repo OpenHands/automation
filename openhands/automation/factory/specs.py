@@ -357,70 +357,65 @@ def _check_kind(
         )
 
 
-def _description_error(
-    code: str, message: str, *, hint: str | None = None
-) -> FactorySpecPreflightError:
-    return FactorySpecPreflightError(
-        code=code, location=FACTORY_DESCRIPTION_FILENAME, message=message, hint=hint
-    )
-
-
-def load_factory_description_markdown(
-    plugin_root: Path,
-) -> tuple[str | None, list[FactorySpecPreflightError]]:
+def load_factory_description_markdown(plugin_root: Path) -> str | None:
     """Read a factory plugin's optional root Factory.MD file."""
     path = plugin_root / FACTORY_DESCRIPTION_FILENAME
     try:
         file_stat = path.lstat()
     except FileNotFoundError:
-        return None, []
+        return None
     except OSError as exc:
-        return None, [
-            _description_error(
-                "factory_description_unreadable",
-                f"Factory.MD exists but cannot be read: {exc}",
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="factory_description_unreadable",
+                location=FACTORY_DESCRIPTION_FILENAME,
+                message="Factory.MD exists but cannot be inspected.",
                 hint="Make Factory.MD a readable UTF-8 markdown file.",
             )
-        ]
+        ) from exc
     if not stat.S_ISREG(file_stat.st_mode):
-        return None, [
-            _description_error(
-                "factory_description_unreadable",
-                "Factory.MD exists but is not a regular text file.",
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="factory_description_unreadable",
+                location=FACTORY_DESCRIPTION_FILENAME,
+                message="Factory.MD exists but is not a regular text file.",
                 hint="Make Factory.MD a readable UTF-8 markdown file.",
             )
-        ]
+        )
     try:
         data = path.read_bytes()
     except OSError as exc:
-        return None, [
-            _description_error(
-                "factory_description_unreadable",
-                f"Factory.MD exists but cannot be read: {exc}",
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="factory_description_unreadable",
+                location=FACTORY_DESCRIPTION_FILENAME,
+                message="Factory.MD exists but cannot be read.",
                 hint="Make Factory.MD a readable UTF-8 markdown file.",
             )
-        ]
+        ) from exc
     if len(data) > FACTORY_DESCRIPTION_MAX_BYTES:
-        return None, [
-            _description_error(
-                "factory_description_too_large",
-                (
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="factory_description_too_large",
+                location=FACTORY_DESCRIPTION_FILENAME,
+                message=(
                     "Factory.MD exceeds the 64 KiB limit "
                     f"({len(data)} bytes > {FACTORY_DESCRIPTION_MAX_BYTES} bytes)."
                 ),
                 hint="Shorten Factory.MD to 64 KiB or less.",
             )
-        ]
+        )
     try:
-        return data.decode("utf-8"), []
+        return data.decode("utf-8")
     except UnicodeDecodeError as exc:
-        return None, [
-            _description_error(
-                "factory_description_unreadable",
-                f"Factory.MD exists but cannot be read as UTF-8 text: {exc}",
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="factory_description_unreadable",
+                location=FACTORY_DESCRIPTION_FILENAME,
+                message="Factory.MD must be valid UTF-8 markdown text.",
                 hint="Save Factory.MD as UTF-8 markdown text.",
             )
-        ]
+        ) from exc
 
 
 def _fetch_factory(
@@ -818,9 +813,13 @@ async def _fill_response(
         secrets=await secrets(plugin_secret_names([plugin])),
     )
     with directory:
-        description, response.errors = await asyncio.to_thread(
-            load_factory_description_markdown, checked.path
-        )
+        try:
+            description = await asyncio.to_thread(
+                load_factory_description_markdown, checked.path
+            )
+        except FactorySpecError as exc:
+            description = None
+            response.errors += list(exc.errors)
         manifest = _factory_manifest(checked.manifest)
         response.factory = FactoryPluginPreview(
             source=plugin.source,
