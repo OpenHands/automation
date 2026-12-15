@@ -30,20 +30,20 @@ def upgrade() -> None:
     )
     with op.batch_alter_table("automations") as batch:
         batch.add_column(
-            sa.Column("factory_spec_member_id", sa.String(100), nullable=True)
+            sa.Column("factory_spec_automation_key", sa.String(100), nullable=True)
         )
         batch.add_column(sa.Column("factory_spec_metadata", sa.JSON(), nullable=True))
         batch.create_index(
-            "ix_automations_factory_member",
-            ["factory_id", "factory_spec_member_id"],
+            "ix_automations_factory_spec_automation_key",
+            ["factory_id", "factory_spec_automation_key"],
         )
 
 
 def downgrade() -> None:
     with op.batch_alter_table("automations") as batch:
-        batch.drop_index("ix_automations_factory_member")
+        batch.drop_index("ix_automations_factory_spec_automation_key")
         batch.drop_column("factory_spec_metadata")
-        batch.drop_column("factory_spec_member_id")
+        batch.drop_column("factory_spec_automation_key")
     op.drop_index("ix_factories_spec_identifier", table_name="factories")
     op.drop_column("factories", "spec_metadata")
     op.drop_column("factories", "spec_identifier")

@@ -195,9 +195,12 @@ async def test_preflight_factory_spec_returns_success_preview(tmp_path):
     assert response.factory is not None
     assert response.factory.source == str(repo)
     assert response.factory.repo_path == "factory"
-    assert [member.id for member in response.members] == ["review", "external"]
+    assert [automation.id for automation in response.automations] == [
+        "review",
+        "external",
+    ]
 
-    review = response.members[0]
+    review = response.automations[0]
     assert review.plugin.same_repository is True
     assert review.plugin.source == str(repo)
     assert review.plugin.repo_path == "review"
@@ -220,7 +223,7 @@ async def test_preflight_factory_spec_returns_success_preview(tmp_path):
     assert review.runtime.required_mcp_servers == ["github"]
     assert review.runtime.required_secrets == ["GITHUB_TOKEN"]
 
-    external_preview = response.members[1]
+    external_preview = response.automations[1]
     assert external_preview.plugin.same_repository is False
     assert external_preview.plugin.source == str(external)
     assert external_preview.trigger is not None
@@ -231,7 +234,7 @@ async def test_preflight_factory_spec_returns_success_preview(tmp_path):
     }
 
 
-def _one_member_factory_manifest() -> dict:
+def _one_factory_automation_manifest() -> dict:
     return {
         "schema_version": "openhands.factory.plugin.v1",
         "automations": [
@@ -245,7 +248,7 @@ def _one_member_factory_manifest() -> dict:
     }
 
 
-async def _preflight_one_member_factory(
+async def _preflight_one_factory_automation_factory(
     repo: Path, factory: Path, *, ref: str | None = None, source: str | None = None
 ):
     return await preflight_factory_spec(
@@ -268,11 +271,11 @@ async def test_preflight_factory_spec_reads_factory_description_markdown(tmp_pat
     markdown = '# Human title\n\nUse [docs](./docs.md).\n\n<img src="image.png">\n'
     factory = _write_factory_plugin(
         repo,
-        _one_member_factory_manifest(),
+        _one_factory_automation_manifest(),
         factory_md=markdown,
     )
 
-    response = await _preflight_one_member_factory(repo, factory)
+    response = await _preflight_one_factory_automation_factory(repo, factory)
 
     assert response.valid is True
     assert response.factory is not None
@@ -285,9 +288,9 @@ async def test_preflight_factory_spec_allows_missing_factory_description(tmp_pat
     repo = tmp_path / "repo"
     repo.mkdir()
     _write_automation_plugin(repo, "member")
-    factory = _write_factory_plugin(repo, _one_member_factory_manifest())
+    factory = _write_factory_plugin(repo, _one_factory_automation_manifest())
 
-    response = await _preflight_one_member_factory(repo, factory)
+    response = await _preflight_one_factory_automation_factory(repo, factory)
 
     assert response.valid is True
     assert response.factory is not None
@@ -301,11 +304,11 @@ async def test_preflight_factory_spec_rejects_factory_description_over_limit(tmp
     _write_automation_plugin(repo, "member")
     factory = _write_factory_plugin(
         repo,
-        _one_member_factory_manifest(),
+        _one_factory_automation_manifest(),
         factory_md=b"a" * (FACTORY_DESCRIPTION_MAX_BYTES + 1),
     )
 
-    response = await _preflight_one_member_factory(repo, factory)
+    response = await _preflight_one_factory_automation_factory(repo, factory)
 
     assert response.valid is False
     assert response.factory is not None
@@ -323,11 +326,11 @@ async def test_preflight_factory_spec_rejects_invalid_factory_description_text(
     _write_automation_plugin(repo, "member")
     factory = _write_factory_plugin(
         repo,
-        _one_member_factory_manifest(),
+        _one_factory_automation_manifest(),
         factory_md=b"# ok\n\xff\xfe",
     )
 
-    response = await _preflight_one_member_factory(repo, factory)
+    response = await _preflight_one_factory_automation_factory(repo, factory)
 
     assert response.valid is False
     assert response.factory is not None
@@ -344,11 +347,11 @@ async def test_preflight_factory_spec_rejects_nul_in_factory_description(tmp_pat
     _write_automation_plugin(repo, "member")
     factory = _write_factory_plugin(
         repo,
-        _one_member_factory_manifest(),
+        _one_factory_automation_manifest(),
         factory_md="# Title\n".encode("utf-16-le"),
     )
 
-    response = await _preflight_one_member_factory(repo, factory)
+    response = await _preflight_one_factory_automation_factory(repo, factory)
 
     assert response.valid is False
     assert response.errors[0].code == "factory_description_unreadable"
@@ -363,10 +366,10 @@ async def test_preflight_factory_spec_warns_about_other_description_spelling(
     repo = tmp_path / "repo"
     repo.mkdir()
     _write_automation_plugin(repo, "member")
-    factory = _write_factory_plugin(repo, _one_member_factory_manifest())
+    factory = _write_factory_plugin(repo, _one_factory_automation_manifest())
     (factory / "Factory.md").write_text("# Title\n")
 
-    response = await _preflight_one_member_factory(repo, factory)
+    response = await _preflight_one_factory_automation_factory(repo, factory)
 
     assert response.valid is True, response.errors
     assert response.factory is not None
@@ -400,7 +403,7 @@ async def test_preflight_factory_description_tracks_resolved_git_refs(tmp_path):
     _write_automation_plugin(repo, "member")
     factory = _write_factory_plugin(
         repo,
-        _one_member_factory_manifest(),
+        _one_factory_automation_manifest(),
         factory_md="# Version one\n",
     )
     _git("add", ".", cwd=repo)
@@ -418,13 +421,13 @@ async def test_preflight_factory_description_tracks_resolved_git_refs(tmp_path):
     removed_ref = _git("rev-parse", "HEAD", cwd=repo)
 
     source = f"file://{repo}"
-    first = await _preflight_one_member_factory(
+    first = await _preflight_one_factory_automation_factory(
         repo, factory, ref=first_ref, source=source
     )
-    second = await _preflight_one_member_factory(
+    second = await _preflight_one_factory_automation_factory(
         repo, factory, ref=second_ref, source=source
     )
-    removed = await _preflight_one_member_factory(
+    removed = await _preflight_one_factory_automation_factory(
         repo, factory, ref=removed_ref, source=source
     )
 
@@ -481,7 +484,7 @@ async def test_preflight_factory_spec_rejects_manifest_kinds(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_preflight_factory_spec_collects_member_errors(tmp_path):
+async def test_preflight_factory_spec_collects_factory_automation_errors(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
     _write_automation_plugin(repo, "bad-config")
@@ -523,8 +526,8 @@ async def test_preflight_factory_spec_collects_member_errors(tmp_path):
 
     assert response.valid is False
     assert {error.code for error in response.errors} == {
-        "member_config_invalid",
-        "member_config_template_invalid",
+        "factory_automation_config_invalid",
+        "factory_automation_config_template_invalid",
     }
     assert all(error.message for error in response.errors)
     assert all(
@@ -564,12 +567,12 @@ async def test_preflight_factory_spec_rejects_nested_duplicate_and_limit(tmp_pat
             }
         ),
         allow_local_sources=True,
-        max_members=3,
+        max_automations=3,
     )
 
     assert duplicate_only_response.valid is False
     assert {error.code for error in duplicate_only_response.errors} == {
-        "duplicate_member_id"
+        "duplicate_factory_automation_key"
     }
 
     factory = _write_factory_plugin(
@@ -591,12 +594,12 @@ async def test_preflight_factory_spec_rejects_nested_duplicate_and_limit(tmp_pat
             }
         ),
         allow_local_sources=True,
-        max_members=1,
+        max_automations=1,
     )
 
     assert duplicate_response.valid is False
     assert {error.code for error in duplicate_response.errors} == {
-        "factory_member_limit_exceeded"
+        "factory_automation_limit_exceeded"
     }
 
     nested_response = await preflight_factory_spec(
@@ -607,11 +610,13 @@ async def test_preflight_factory_spec_rejects_nested_duplicate_and_limit(tmp_pat
             }
         ),
         allow_local_sources=True,
-        max_members=2,
+        max_automations=2,
     )
 
     assert nested_response.valid is False
-    assert {error.code for error in nested_response.errors} == {"nested_factory_member"}
+    assert {error.code for error in nested_response.errors} == {
+        "nested_factory_automation"
+    }
 
 
 @pytest.mark.asyncio
@@ -757,12 +762,12 @@ def _install_runtime() -> dict:
 
 
 def _single_repo_factory(
-    tmp_path: Path, *, members: int = 2, factory_md: str | None = None
+    tmp_path: Path, *, automations: int = 2, factory_md: str | None = None
 ) -> tuple[Path, Path, dict]:
     repo = tmp_path / "install-repo"
     repo.mkdir()
-    automations = []
-    for index in range(members):
+    automation_entries = []
+    for index in range(automations):
         name = f"member-{index}"
         _write_automation_plugin(
             repo,
@@ -776,7 +781,7 @@ def _single_repo_factory(
             runtime=_install_runtime(),
             outcomes={"stream_name": "code-review"} if index == 0 else None,
         )
-        automations.append(
+        automation_entries.append(
             {
                 "id": name,
                 "plugin": {"repo_path": name},
@@ -793,7 +798,7 @@ def _single_repo_factory(
                 "required": ["repository"],
                 "properties": {"repository": {"type": "string"}},
             },
-            "automations": automations,
+            "automations": automation_entries,
         },
         factory_md=factory_md,
     )
@@ -810,12 +815,12 @@ def _single_repo_factory(
 
 
 async def _install_single_repo_factory(
-    async_client, tmp_path, monkeypatch, *, members=2
+    async_client, tmp_path, monkeypatch, *, automations=2
 ):
     monkeypatch.setattr(
         "openhands.automation.router._allow_local_plugin_sources", lambda: True
     )
-    _repo, _factory, body = _single_repo_factory(tmp_path, members=members)
+    _repo, _factory, body = _single_repo_factory(tmp_path, automations=automations)
     response = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
     assert response.status_code == 201, response.text
     return response.json(), body
@@ -838,7 +843,7 @@ def _factory_spec_factory_conflict_detail() -> str:
 CRON_TRIGGER = {"type": "cron", "schedule": "0 9 * * *"}
 
 
-def _member_plugin_json(runtime: dict | None = None) -> str:
+def _factory_automation_plugin_json(runtime: dict | None = None) -> str:
     automation = {
         "schema_version": "openhands.automation.plugin.v1",
         "entrypoint": {"command": "python3 main.py"},
@@ -852,7 +857,7 @@ async def _count(session, model) -> int:
 
 
 @pytest.mark.asyncio
-async def test_install_factory_spec_creates_factory_members_and_attribution(
+async def test_install_factory_spec_creates_factory_automations_and_attribution(
     async_client, async_session, tmp_path, monkeypatch
 ):
     monkeypatch.setattr(
@@ -881,7 +886,10 @@ async def test_install_factory_spec_creates_factory_members_and_attribution(
         "requested_ref": None,
         "resolved_ref": None,
     }
-    assert [item["id"] for item in factory["spec_metadata"]["automations"]] == [
+    assert [
+        item["factory_automation_key"]
+        for item in factory["spec_metadata"]["automations"]
+    ] == [
         "member-0",
         "member-1",
     ]
@@ -889,7 +897,9 @@ async def test_install_factory_spec_creates_factory_members_and_attribution(
 
     automations = payload["automations"]
     assert {automation["factory_id"] for automation in automations} == {factory["id"]}
-    assert {automation["factory_spec_member_id"] for automation in automations} == {
+    assert {
+        automation["factory_spec_automation_key"] for automation in automations
+    } == {
         "member-0",
         "member-1",
     }
@@ -899,7 +909,8 @@ async def test_install_factory_spec_creates_factory_members_and_attribution(
     assert second["outcome_stream_name"] is None
     assert first["plugin_spec"]["config"] == {"repository": "OpenHands/automation"}
     assert (
-        first["factory_spec_metadata"]["member_id"] == first["factory_spec_member_id"]
+        first["factory_spec_metadata"]["factory_automation_key"]
+        == first["factory_spec_automation_key"]
     )
     assert first["factory_spec_metadata"]["config_template"] == {
         "repository": "{{ inputs.repository }}"
@@ -921,7 +932,7 @@ async def test_install_factory_spec_stores_factory_description_markdown(
     )
     markdown = "# PR Review Factory\n\nKeep **links** like [docs](./docs.md).\n"
     _repo, _factory, body = _single_repo_factory(
-        tmp_path, members=1, factory_md=markdown
+        tmp_path, automations=1, factory_md=markdown
     )
 
     response = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
@@ -944,11 +955,11 @@ async def test_install_factory_spec_stores_factory_description_markdown(
 
 
 @pytest.mark.asyncio
-async def test_generic_delete_rejects_factory_spec_member(
+async def test_generic_delete_rejects_factory_spec_automation(
     async_client, async_session, tmp_path, monkeypatch
 ):
     payload, _body = await _install_single_repo_factory(
-        async_client, tmp_path, monkeypatch, members=1
+        async_client, tmp_path, monkeypatch, automations=1
     )
     automation = payload["automations"][0]
 
@@ -981,11 +992,11 @@ async def test_generic_delete_rejects_factory_spec_member(
         {"prompt": "changed prompt"},
     ],
 )
-async def test_generic_patch_rejects_any_factory_spec_member_field(
+async def test_generic_patch_rejects_any_factory_spec_automation_field(
     async_client, tmp_path, monkeypatch, patch_body
 ):
     payload, _body = await _install_single_repo_factory(
-        async_client, tmp_path, monkeypatch, members=1
+        async_client, tmp_path, monkeypatch, automations=1
     )
     automation = payload["automations"][0]
 
@@ -996,11 +1007,11 @@ async def test_generic_patch_rejects_any_factory_spec_member_field(
 
 
 @pytest.mark.asyncio
-async def test_generic_patch_rejects_factory_spec_member_move(
+async def test_generic_patch_rejects_factory_spec_automation_move(
     async_client, tmp_path, monkeypatch
 ):
     payload, _body = await _install_single_repo_factory(
-        async_client, tmp_path, monkeypatch, members=1
+        async_client, tmp_path, monkeypatch, automations=1
     )
     other_factory = await async_client.post(
         f"{BASE}/factories", json={"name": "Other factory"}
@@ -1018,7 +1029,7 @@ async def test_generic_patch_rejects_factory_spec_member_move(
 
 
 @pytest.mark.asyncio
-async def test_spec_member_creator_without_manage_gets_conflict_for_protected_edit(
+async def test_spec_automation_creator_without_manage_gets_conflict_for_protected_edit(
     readonly_client, async_session
 ):
     identifier = "openhands-pr-review-factory"
@@ -1039,7 +1050,7 @@ async def test_spec_member_creator_without_manage_gets_conflict_for_protected_ed
         tarball_path="plugin-spec://runtime",
         entrypoint="python main.py",
         factory_id=factory.id,
-        factory_spec_member_id="member-0",
+        factory_spec_automation_key="member-0",
         factory_spec_metadata={"identifier": identifier, "trigger": {}},
     )
     async_session.add(automation)
@@ -1054,11 +1065,11 @@ async def test_spec_member_creator_without_manage_gets_conflict_for_protected_ed
 
 
 @pytest.mark.asyncio
-async def test_generic_patch_rejects_noop_factory_spec_member_edits(
+async def test_generic_patch_rejects_noop_factory_spec_automation_edits(
     async_client, tmp_path, monkeypatch
 ):
     payload, _body = await _install_single_repo_factory(
-        async_client, tmp_path, monkeypatch, members=1
+        async_client, tmp_path, monkeypatch, automations=1
     )
     automation = payload["automations"][0]
 
@@ -1107,7 +1118,7 @@ async def test_generic_factory_delete_rejects_spec_managed_factory(
     async_client, async_session, tmp_path, monkeypatch
 ):
     payload, _body = await _install_single_repo_factory(
-        async_client, tmp_path, monkeypatch, members=1
+        async_client, tmp_path, monkeypatch, automations=1
     )
     automation_id = uuid.UUID(payload["automations"][0]["id"])
     automation = await async_session.get(Automation, automation_id)
@@ -1128,7 +1139,7 @@ async def test_generic_factory_operations_reject_spec_managed_factory(
     async_client, tmp_path, monkeypatch
 ):
     payload, _body = await _install_single_repo_factory(
-        async_client, tmp_path, monkeypatch, members=1
+        async_client, tmp_path, monkeypatch, automations=1
     )
     factory_id = payload["factory"]["id"]
 
@@ -1241,7 +1252,7 @@ async def test_install_factory_spec_same_identifier_other_factory_conflicts(
             "triage/.plugin/plugin.json": json.dumps(
                 {"name": "triage", "version": "0.1.0", "factory": manifest}
             ),
-            "m/.plugin/plugin.json": _member_plugin_json(),
+            "m/.plugin/plugin.json": _factory_automation_plugin_json(),
             "m/main.py": "",
         },
     )
@@ -1307,7 +1318,7 @@ async def test_install_factory_spec_retry_returns_outcome_keys(
     monkeypatch.setattr(
         "openhands.automation.router._allow_local_plugin_sources", lambda: True
     )
-    _repo, _factory, body = _single_repo_factory(tmp_path, members=1)
+    _repo, _factory, body = _single_repo_factory(tmp_path, automations=1)
     first = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
     url = f"{BASE}/factories/{first.json()['factory']['id']}"
     factory = await async_session.get(Factory, uuid.UUID(first.json()["factory"]["id"]))
@@ -1404,7 +1415,9 @@ async def test_install_factory_spec_stores_the_commits_preflight_resolved(
             "factory/.plugin/plugin.json": json.dumps(
                 {"name": "factory", "version": "0.1.0", "factory": manifest}
             ),
-            "m/.plugin/plugin.json": _member_plugin_json({"plugins": [tool]}),
+            "m/.plugin/plugin.json": _factory_automation_plugin_json(
+                {"plugins": [tool]}
+            ),
             "m/main.py": "",
         },
     )
@@ -1446,7 +1459,7 @@ async def test_install_factory_spec_different_identifier_creates_separate_factor
     monkeypatch.setattr(
         "openhands.automation.router._allow_local_plugin_sources", lambda: True
     )
-    _repo, _factory, body = _single_repo_factory(tmp_path, members=1)
+    _repo, _factory, body = _single_repo_factory(tmp_path, automations=1)
     other = {**body, "identifier": "openhands-pr-review-factory-copy"}
 
     first = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
@@ -1466,7 +1479,7 @@ async def test_concurrent_factory_spec_installs_create_one_factory(
     monkeypatch.setattr(
         "openhands.automation.router._allow_local_plugin_sources", lambda: True
     )
-    _repo, _factory, body = _single_repo_factory(tmp_path, members=1)
+    _repo, _factory, body = _single_repo_factory(tmp_path, automations=1)
     previous_sqlite_mode = using_sqlite()
     set_sqlite_mode(True)
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/race.db")

@@ -154,7 +154,11 @@ class Automation(Base):
 
     __tablename__ = "automations"
     __table_args__ = (
-        Index("ix_automations_factory_member", "factory_id", "factory_spec_member_id"),
+        Index(
+            "ix_automations_factory_spec_automation_key",
+            "factory_id",
+            "factory_spec_automation_key",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
@@ -242,7 +246,7 @@ class Automation(Base):
         nullable=True,
         index=True,
     )
-    factory_spec_member_id: Mapped[str | None] = mapped_column(
+    factory_spec_automation_key: Mapped[str | None] = mapped_column(
         String(100), nullable=True
     )
     factory_spec_metadata: Mapped[dict[str, Any] | None] = mapped_column(

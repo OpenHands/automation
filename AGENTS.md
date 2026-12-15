@@ -343,7 +343,7 @@ holders of `manage_automations`, and the person it runs as.
   refuse `private` together with `run_as_user_id` (422), `PATCH` refuses it on
   an automation that runs as a service account, and `POST /v1/{id}/run-as` to a
   service account resets it to `organization`.
-- A draft is seen only by the member who saved it (`_draft_visible_to`),
+- A draft is seen only by the factory automation who saved it (`_draft_visible_to`),
   whatever its `visibility` and the caller's permissions; for anyone else it
   is a 404. Its hidden test-run automation is kept as private as the draft
   says.
@@ -412,13 +412,13 @@ scoped to a factory), which the OpenHands server stores and serves
   token is never stored, logged or put in `AUTOMATION_EVENT_PAYLOAD`. A run
   keeps the factory named in its token until it expires, even if its automation
   is moved to another factory mid-run, and even if the factory is deleted:
-  deleting a factory only needs no live members, so a RUNNING run of a
+  deleting a factory only needs no live factory automations, so a RUNNING run of a
   soft-deleted or moved automation can still write under the old id after the
   `deleted` notification, until the receiver's orphan purge runs. A run
   sends it as a Bearer token to a route of a service that accepts it, which
   decides what the factory may do (Enterprise's worklog routes are the first).
   The token carries the authority of the automation's code: whoever controls
-  what a factory member runs can use it. `PATCH` of a member needs
+  what a factory automation runs can use it. `PATCH` of a factory automation needs
   `manage_automations` (see Factories), but git sync, plugin refs and external
   tarball URLs are trusted as the source of that code. A draft's hidden
   test-run automation cannot be in a factory, so it never gets a token.
@@ -526,11 +526,11 @@ path gained is the catalog contract the presets already had:
 - **`template` provenance** (`TemplateProvenance` in `schemas.py`), accepted by
   all three creation endpoints and stored under `preset_metadata["template"]`.
   `find_existing_template_automation` (`utils/templates.py`) is consulted first,
-  so a member enabling an entry twice gets their existing non-draft automation
+  so a factory automation enabling an entry twice gets their existing non-draft automation
   back with a 200 (a draft test's hidden DRAFT artifact is not an install).
-  The lookup is per member (`created_by_user_id`), not per org: another
-  member enabling the same entry gets their own automation, running as them.
-  It also skips an install the member can no longer see (`visible_to`) or that
+  The lookup is per factory automation (`created_by_user_id`), not per org: another
+  factory automation enabling the same entry gets their own automation, running as them.
+  It also skips an install the factory automation can no longer see (`visible_to`) or that
   no longer runs for them (a manager moved it to run as themselves; a service
   account counts only for a `manage_automations` caller), so they get a new
   install. A re-enable that names a `visibility` or `run_as_user_id` the
@@ -584,7 +584,7 @@ exactly one org, the deterministic local org from `auth.py`'s
   (metadata) plus its tarball contents extracted under `tarball/**`. Those are
   the only paths the exporter owns (`is_generated_path`): other files committed
   in the same directory are left alone. `automation.yaml` carries a
-  `tarball_executables` list when any tarball member is executable, since the
+  `tarball_executables` list when any tarball factory automation is executable, since the
   extracted files are committed as plain content and the mode would otherwise
   be lost on the way back in. Slugs are unique per org
   (`AutomationGitSyncState`, `(org_id, slug)`), not globally.
@@ -648,7 +648,7 @@ exactly one org, the deterministic local org from `auth.py`'s
   and stamped with the user who last saved the org's Git Sync config
   (`configured_by_user_id`), who is also their `created_by_user_id`. They run
   as that user — in cloud mode that means minting their API key, so they must
-  stay a member of the org; re-saving the config re-stamps the owner. Local mode falls back to `_get_local_user()`.
+  stay a factory automation of the org; re-saving the config re-stamps the owner. Local mode falls back to `_get_local_user()`.
   Outside local mode an org row that was never saved from the UI has no such
   user, so new directories are skipped (logged) while already-synced
   automations keep updating. Anything pushed to the configured repo becomes an

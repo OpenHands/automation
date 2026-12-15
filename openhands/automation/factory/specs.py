@@ -82,8 +82,8 @@ class FactorySpecPreflightError(_StrictModel):
     hint: str | None = None
 
 
-class FactoryMemberPluginReference(_StrictModel):
-    """A factory member plugin reference.
+class FactoryAutomationPluginReference(_StrictModel):
+    """A factory automation plugin reference.
 
     A reference with no source is relative to the factory plugin repository and
     must only name a repo_path. A reference with a source follows the normal
@@ -95,12 +95,16 @@ class FactoryMemberPluginReference(_StrictModel):
     repo_path: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
-    def validate_reference(self) -> FactoryMemberPluginReference:
+    def validate_reference(self) -> FactoryAutomationPluginReference:
         if self.source is None:
             if self.ref is not None:
-                raise ValueError("same-repository member references cannot set ref")
+                raise ValueError(
+                    "same-repository factory automation references cannot set ref"
+                )
             if self.repo_path is None:
-                raise ValueError("same-repository member references must set repo_path")
+                raise ValueError(
+                    "same-repository factory automation references must set repo_path"
+                )
         # Building the source runs its checks (repo_path, credentials). The real
         # factory repository is not known yet, so any valid one stands in for it.
         self.resolve("github:OpenHands/extensions", None)
@@ -109,7 +113,7 @@ class FactoryMemberPluginReference(_StrictModel):
     def resolve(
         self, factory_source: str, factory_ref: str | None
     ) -> AutomationPluginSource:
-        """The member's plugin source; without one, the factory's repository."""
+        """Resolve the factory automation plugin source."""
         return AutomationPluginSource(
             source=factory_source if self.source is None else self.source,
             ref=factory_ref if self.source is None else self.ref,
@@ -117,17 +121,17 @@ class FactoryMemberPluginReference(_StrictModel):
         )
 
 
-class FactoryMemberSpec(_StrictModel):
-    """Member automation declared by a factory manifest."""
+class FactoryAutomationSpec(_StrictModel):
+    """Automation declared by a factory manifest."""
 
     id: str = Field(..., min_length=1, max_length=64)
-    plugin: FactoryMemberPluginReference
+    plugin: FactoryAutomationPluginReference
     config_template: dict[str, Any] = Field(default_factory=dict)
     trigger: Trigger | None = None
     trigger_template: dict[str, Any] | None = None
 
     @model_validator(mode="after")
-    def validate_trigger_source(self) -> FactoryMemberSpec:
+    def validate_trigger_source(self) -> FactoryAutomationSpec:
         if self.trigger is not None and self.trigger_template is not None:
             raise ValueError("Only one of trigger or trigger_template may be set")
         return self
@@ -139,7 +143,7 @@ class FactoryPluginDefinition(_StrictModel):
     # The version of this manifest format, not of the factory itself.
     schema_version: Literal["openhands.factory.plugin.v1"]
     inputs_schema: dict[str, Any] = Field(default_factory=lambda: {"type": "object"})
-    automations: list[FactoryMemberSpec] = Field(min_length=1)
+    automations: list[FactoryAutomationSpec] = Field(min_length=1)
 
     @model_validator(mode="after")
     def validate_inputs_schema(self) -> FactoryPluginDefinition:
@@ -231,13 +235,13 @@ class FactoryPluginPreview(_ResolvedPlugin):
     description: str | None = None
 
 
-class FactoryMemberPluginPreview(_ResolvedPlugin):
-    """Resolved member automation plugin identity."""
+class FactoryAutomationPluginPreview(_ResolvedPlugin):
+    """Resolved factory automation plugin identity."""
 
     same_repository: bool = False
 
 
-class FactoryMemberRuntimeSummary(_StrictModel):
+class FactoryAutomationRuntimeSummary(_StrictModel):
     """Runtime requirements surfaced to setup UIs."""
 
     agent_profile: dict[str, Any] | None = None
@@ -249,19 +253,19 @@ class FactoryMemberRuntimeSummary(_StrictModel):
     required_plugins: list[dict[str, Any]] = Field(default_factory=list)
 
 
-class FactoryMemberPreview(_StrictModel):
-    """Resolved member automation preview."""
+class FactoryAutomationPreview(_StrictModel):
+    """Resolved factory automation preview."""
 
     id: str
-    plugin: FactoryMemberPluginPreview
+    plugin: FactoryAutomationPluginPreview
     manifest: AutomationPluginManifest
     config: dict[str, Any]
     trigger: Trigger | None = None
-    runtime: FactoryMemberRuntimeSummary
+    runtime: FactoryAutomationRuntimeSummary
 
 
 class FactorySpecInstallResponse(_StrictModel):
-    """Installed spec-managed factory and materialized member automations."""
+    """Installed spec-managed factory and materialized factory automations."""
 
     factory: FactoryResponse
     automations: list[AutomationResponse]
@@ -289,7 +293,7 @@ class FactorySpecChangeEntry(_StrictModel):
     """Per-automation update preview entry."""
 
     type: FactorySpecChangeType
-    member_id: str
+    factory_automation_key: str
     destructive: bool
     message: str
     before: FactorySpecChangeSource | None = None
@@ -340,7 +344,7 @@ class FactorySpecPreflightResponse(_StrictModel):
     valid: bool
     factory: FactoryPluginPreview | None = None
     inputs: dict[str, Any] = Field(default_factory=dict)
-    members: list[FactoryMemberPreview] = Field(default_factory=list)
+    automations: list[FactoryAutomationPreview] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     errors: list[FactorySpecPreflightError] = Field(default_factory=list)
 
@@ -353,7 +357,7 @@ _FACTORY_KIND_ERRORS: Final[_KindErrors] = {
         "manifest_declares_factory_and_automation",
         "",
         "Plugin manifest declares both `factory` and `automation` blocks.",
-        "Publish this plugin as either a factory or a member automation, not both.",
+        "Publish this plugin as either a factory or a factory automation, not both.",
     ),
     (False, False): (
         "manifest_declares_neither_factory_nor_automation",
@@ -365,23 +369,26 @@ _FACTORY_KIND_ERRORS: Final[_KindErrors] = {
         "factory_manifest_missing",
         ".factory",
         "Plugin manifest does not declare a factory block.",
-        "Use an automation plugin as a factory member, not as the factory plugin.",
+        "Use an automation plugin as a factory automation, not as the factory plugin.",
     ),
 }
-# A member with neither block is left to preflight_manifest, which also accepts
-# the older automation-plugin.json and catalog manifests.
-_MEMBER_KIND_ERRORS: Final[_KindErrors] = {
+# A factory automation with neither block is left to preflight_manifest.
+# It also accepts the older automation-plugin.json and catalog manifests.
+_FACTORY_AUTOMATION_KIND_ERRORS: Final[_KindErrors] = {
     (True, True): (
-        "member_declares_factory_and_automation",
+        "factory_automation_declares_factory_and_automation",
         "",
-        "Member plugin manifest declares both `factory` and `automation` blocks.",
-        "Factory members must be automation plugins only.",
+        (
+            "Factory automation plugin manifest declares both `factory` and "
+            "`automation` blocks."
+        ),
+        "Factory automations must be automation plugins only.",
     ),
     (True, False): (
-        "nested_factory_member",
+        "nested_factory_automation",
         ".factory",
-        "Factory plugins cannot be installed as member automations.",
-        "Reference an automation plugin from the factory member list.",
+        "Factory plugins cannot be installed as factory automations.",
+        "Reference an automation plugin from the factory automation list.",
     ),
 }
 _FETCH_CODE_SUFFIXES: Final = {
@@ -685,7 +692,7 @@ def _render_input_templates(value: Any, inputs: dict[str, Any]) -> Any:
     # Checked on the template: a rendered input value may contain `{{` too.
     _reject_templates(_INPUT_TEMPLATE_RE.sub(" ", value))
     if full := _INPUT_TEMPLATE_RE.fullmatch(value):
-        # Copied: applying a member's config defaults must not change the inputs.
+        # Copied: applying config defaults must not change the inputs.
         return deepcopy(_input_value(inputs, full["path"]))
 
     def replace(match: re.Match[str]) -> str:
@@ -695,8 +702,8 @@ def _render_input_templates(value: Any, inputs: dict[str, Any]) -> Any:
     return _INPUT_TEMPLATE_RE.sub(replace, value)
 
 
-def _member_config(
-    member: FactoryMemberSpec,
+def _factory_automation_config(
+    member: FactoryAutomationSpec,
     manifest: AutomationPluginManifest,
     inputs: dict[str, Any],
     location: str,
@@ -706,39 +713,38 @@ def _member_config(
     except SchemaError as exc:
         raise FactorySpecError(
             FactorySpecPreflightError(
-                code="member_config_schema_invalid",
+                code="factory_automation_config_schema_invalid",
                 location=f"{location}.plugin",
-                message=f"Member config_schema is invalid: {exc.message}",
-                hint="Fix the config_schema in the member's plugin manifest.",
+                message=f"Factory automation config_schema is invalid: {exc.message}",
+                hint="Fix the factory automation plugin config_schema.",
             )
         ) from exc
     with _reported_as(
-        "member_config_template_invalid",
+        "factory_automation_config_template_invalid",
         f"{location}.config_template",
         "Use only {{ inputs.<name> }} templates for values declared by the factory "
         "inputs_schema.",
     ):
         config = _render_input_templates(member.config_template, inputs)
     with _reported_as(
-        "member_config_invalid",
+        "factory_automation_config_invalid",
         f"{location}.config",
-        "Update the factory member config_template to satisfy the member "
-        "config_schema.",
+        "Update config_template to satisfy the factory automation config_schema.",
     ):
         return validate_plugin_config(manifest, config)
 
 
-def _member_trigger(
-    member: FactoryMemberSpec,
+def _factory_automation_trigger(
+    member: FactoryAutomationSpec,
     manifest: AutomationPluginManifest,
     config: dict[str, Any],
     inputs: dict[str, Any],
     location: str,
 ) -> Trigger:
     with _reported_as(
-        "member_trigger_invalid",
+        "factory_automation_trigger_invalid",
         f"{location}.trigger",
-        "Update the member trigger template or member config values.",
+        "Update the trigger template or factory automation config values.",
     ):
         if member.trigger is not None:
             # A static trigger is not rendered.
@@ -750,16 +756,16 @@ def _member_trigger(
                 return _TRIGGER_ADAPTER.validate_python(rendered)
             except ValidationError as exc:
                 raise PluginSpecError(
-                    f"Rendered member trigger is invalid: {exc}"
+                    f"Rendered factory automation trigger is invalid: {exc}"
                 ) from exc
         suggested = resolve_suggested_trigger(manifest, config)
     if suggested is None:
         raise FactorySpecError(
             FactorySpecPreflightError(
-                code="member_trigger_missing",
+                code="factory_automation_trigger_missing",
                 location=f"{location}.trigger",
-                message="The member has no trigger and its plugin suggests none.",
-                hint="Set `trigger` or `trigger_template` on the factory member.",
+                message="The factory automation has no trigger or suggested trigger.",
+                hint="Set `trigger` or `trigger_template` on the factory automation.",
             )
         )
     return suggested
@@ -776,10 +782,10 @@ def _check_profile_defaults(manifest: AutomationPluginManifest, location: str) -
         if profile is not None and profile.required and not profile.default_name:
             raise FactorySpecError(
                 FactorySpecPreflightError(
-                    code="member_profile_missing",
+                    code="factory_automation_profile_missing",
                     location=f"{location}.plugin",
-                    message=f"The member requires an {kind} but names no default.",
-                    hint=f"Set runtime.{kind}.default_name in the member's manifest.",
+                    message=f"Factory automation requires an {kind} with no default.",
+                    hint=f"Set runtime.{kind}.default_name in the manifest.",
                 )
             )
 
@@ -788,11 +794,11 @@ def _runtime_summary(
     source: AutomationPluginSource,
     manifest: AutomationPluginManifest,
     required_plugins: list[dict[str, Any]],
-) -> FactoryMemberRuntimeSummary:
+) -> FactoryAutomationRuntimeSummary:
     agent = manifest.runtime.agent_profile
     llm = manifest.runtime.llm_profile
     allowed = agent or AutomationPluginProfileRequirement()
-    return FactoryMemberRuntimeSummary(
+    return FactoryAutomationRuntimeSummary(
         agent_profile=agent and agent.model_dump(exclude_none=True),
         llm_profile=llm and llm.model_dump(exclude_none=True),
         required_tools=sorted(allowed.allowed_tools or []),
@@ -803,35 +809,38 @@ def _runtime_summary(
     )
 
 
-def _member_list_errors(
-    members: list[FactoryMemberSpec], max_members: int
+def _factory_automation_list_errors(
+    automations: list[FactoryAutomationSpec], max_automations: int
 ) -> list[FactorySpecPreflightError]:
     errors = []
-    if len(members) > max_members:
+    if len(automations) > max_automations:
         errors.append(
             FactorySpecPreflightError(
-                code="factory_member_limit_exceeded",
+                code="factory_automation_limit_exceeded",
                 location="factory.automations",
                 message=(
-                    f"Factory declares {len(members)} member automations; "
-                    f"the limit is {max_members}."
+                    f"Factory declares {len(automations)} factory automations; "
+                    f"the limit is {max_automations}."
                 ),
                 hint=(
-                    "Remove member automations or raise "
-                    f"AUTOMATION_FACTORY_SPEC_MAX_MEMBERS above {max_members}."
+                    "Remove factory automations or raise "
+                    f"AUTOMATION_FACTORY_SPEC_MAX_AUTOMATIONS above {max_automations}."
                 ),
             )
         )
-    counts = Counter(member.id for member in members)
+    counts = Counter(automation.id for automation in automations)
     errors.extend(
         FactorySpecPreflightError(
-            code="duplicate_member_id",
+            code="duplicate_factory_automation_key",
             location="factory.automations",
-            message=f"Factory declares duplicate member id `{member_id}`.",
-            hint="Give every factory member a unique id.",
+            message=(
+                "Factory declares duplicate factory automation key "
+                f"`{factory_automation_key}`."
+            ),
+            hint="Give every factory automation a unique key.",
         )
-        for member_id in sorted(counts)
-        if counts[member_id] > 1
+        for factory_automation_key in sorted(counts)
+        if counts[factory_automation_key] > 1
     )
     return errors
 
@@ -849,7 +858,7 @@ async def _approved_secrets(
     """
     errors = [
         FactorySpecPreflightError(
-            code="member_secret_approval_required",
+            code="factory_automation_secret_approval_required",
             location=location,
             message=(
                 f"Plugin source {source.source} would send your secret "
@@ -868,8 +877,8 @@ async def _approved_secrets(
     return await secrets(plugin_secret_names(sources))
 
 
-async def _preflight_member(
-    member: FactoryMemberSpec,
+async def _preflight_factory_automation(
+    member: FactoryAutomationSpec,
     *,
     request: FactorySpecPreflightRequest,
     factory_ref: str | None,
@@ -877,7 +886,7 @@ async def _preflight_member(
     inputs: dict[str, Any],
     allow_local_sources: bool,
     secrets: PluginSecretLookup,
-) -> FactoryMemberPreview:
+) -> FactoryAutomationPreview:
     factory = request.plugin
     location = f"factory.automations.{member.id}"
     same_repository = member.plugin.source is None
@@ -893,7 +902,7 @@ async def _preflight_member(
         ),
         checkout=checkout if same_repository else None,
         check_metadata=lambda metadata: _check_kind(
-            metadata, _MEMBER_KIND_ERRORS, f"{location}.plugin"
+            metadata, _FACTORY_AUTOMATION_KIND_ERRORS, f"{location}.plugin"
         ),
     )
     runtime_plugins = manifest.runtime.plugins
@@ -905,12 +914,12 @@ async def _preflight_member(
             runtime_plugins, approved, secrets, f"{location}.plugin"
         ),
     )
-    config = _member_config(member, manifest, inputs, location)
-    trigger = _member_trigger(member, manifest, config, inputs, location)
+    config = _factory_automation_config(member, manifest, inputs, location)
+    trigger = _factory_automation_trigger(member, manifest, config, inputs, location)
     _check_profile_defaults(manifest, location)
-    return FactoryMemberPreview(
+    return FactoryAutomationPreview(
         id=member.id,
-        plugin=FactoryMemberPluginPreview(
+        plugin=FactoryAutomationPluginPreview(
             source=source.source,
             repo_path=source.repo_path,
             requested_ref=factory.ref if same_repository else source.ref,
@@ -929,7 +938,7 @@ async def _fill_response(
     request: FactorySpecPreflightRequest,
     *,
     allow_local_sources: bool,
-    max_members: int,
+    max_automations: int,
     secrets: PluginSecretLookup,
 ) -> None:
     plugin = request.plugin
@@ -961,17 +970,19 @@ async def _fill_response(
             manifest=manifest,
             description=description,
         )
-        response.errors += _member_list_errors(manifest.automations, max_members)
+        response.errors += _factory_automation_list_errors(
+            manifest.automations, max_automations
+        )
         response.inputs, input_errors = _validate_inputs(
             manifest.inputs_schema, request.inputs
         )
         response.errors += input_errors
         if response.errors:
             return
-        for member in manifest.automations:
+        for automation in manifest.automations:
             try:
-                preview = await _preflight_member(
-                    member,
+                preview = await _preflight_factory_automation(
+                    automation,
                     request=request,
                     factory_ref=checked.resolved_ref,
                     checkout=_repository_root(checked),
@@ -981,17 +992,19 @@ async def _fill_response(
                 )
             except PluginSpecError as exc:
                 response.errors += _public_errors(
-                    exc, "member_plugin", f"factory.automations.{member.id}.plugin"
+                    exc,
+                    "factory_automation_plugin",
+                    f"factory.automations.{automation.id}.plugin",
                 )
             else:
-                response.members.append(preview)
+                response.automations.append(preview)
 
 
 async def preflight_factory_spec(
     request: FactorySpecPreflightRequest,
     *,
     allow_local_sources: bool = True,
-    max_members: int = 20,
+    max_automations: int = 20,
     secrets: PluginSecretLookup = no_plugin_secrets,
     timeout_seconds: float = FACTORY_PREFLIGHT_TIMEOUT_SECONDS,
 ) -> FactorySpecPreflightResponse:
@@ -1003,7 +1016,7 @@ async def preflight_factory_spec(
                 response,
                 request,
                 allow_local_sources=allow_local_sources,
-                max_members=max_members,
+                max_automations=max_automations,
                 secrets=secrets,
             )
     except PluginSpecError as exc:
@@ -1019,5 +1032,5 @@ async def preflight_factory_spec(
         )
     response.valid = not response.errors
     if not response.valid:
-        response.members = []
+        response.automations = []
     return response

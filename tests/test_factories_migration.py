@@ -55,7 +55,7 @@ def test_existing_rows_survive_the_upgrade_with_no_factory(tmp_path):
 
     with sqlite3.connect(db_path) as con:
         automation = con.execute(
-            "SELECT factory_id, factory_spec_member_id, factory_spec_metadata "
+            "SELECT factory_id, factory_spec_automation_key, factory_spec_metadata "
             "FROM automations"
         ).fetchone()
         run_count = con.execute("SELECT count(*) FROM automation_runs").fetchone()[0]
@@ -81,9 +81,9 @@ def test_existing_rows_survive_the_upgrade_with_no_factory(tmp_path):
     assert automation == (None, None, None)
     assert run_count == 1
     assert "ix_automations_factory_id" in indexes
-    assert "ix_automations_factory_member" in indexes
+    assert "ix_automations_factory_spec_automation_key" in indexes
     assert "outcome_parsers" in automation_columns
-    assert "factory_spec_member_id" in automation_columns
+    assert "factory_spec_automation_key" in automation_columns
     assert "factory_spec_metadata" in automation_columns
     assert [
         (fk["referred_table"], fk.get("options", {}).get("ondelete"))
