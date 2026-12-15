@@ -413,3 +413,44 @@ def test_schema_defaults_are_copied():
     assert plugin_specs.apply_defaults_and_validate(schema, config) == []
     assert config == {"a": {"b": 1}}
     assert schema["properties"]["a"]["default"] == {}
+
+
+async def test_install_needs_the_same_secret_approval(
+    async_client, tmp_path, monkeypatch
+):
+    secrets = _Secrets()
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    monkeypatch.setattr(
+        "openhands.automation.router._plugin_secrets_for", lambda *_: secrets
+    )
+    make_bare_repo(
+        tmp_path / "git", "other", {".plugin/plugin.json": _plugin(), "main.py": ""}
+    )
+    with PrivateGitServer(tmp_path / "git", TOKEN) as server:
+        private = _private(server, "other")
+        member = {"id": "m", "plugin": {"source": private}, "trigger": CRON}
+        make_bare_repo(
+            tmp_path, "factory", {"factory/.plugin/plugin.json": _factory([member])}
+        )
+        body = {
+            "name": "Factory",
+            "identifier": "factory",
+            "plugin": {
+                "source": (tmp_path / "factory.git").as_uri(),
+                "repo_path": "factory",
+            },
+        }
+        url = "/api/automation/v1/factory-spec"
+        headers = {"Authorization": "Bearer test-api-key"}
+        refused = await async_client.post(url, json=body, headers=headers)
+        assert refused.status_code == 422, refused.text
+        assert server.requests == []
+
+        installed = await async_client.post(
+            url,
+            json={**body, "approved_secret_sources": [private]},
+            headers=headers,
+        )
+        assert installed.status_code == 201, installed.text

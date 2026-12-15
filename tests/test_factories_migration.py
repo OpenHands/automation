@@ -78,9 +78,14 @@ def test_existing_rows_survive_the_upgrade_with_no_factory(tmp_path):
     assert {"ix_outcomes_run_id", "ix_outcomes_factory_key_created"} <= outcome_indexes
     assert {"outcome_key", "outcome_source", "outcome_typed_value"} <= outcome_checks
     assert automation.factory_id is None
+    assert automation.factory_spec_member_id is None
+    assert automation.factory_spec_metadata is None
     assert len(runs) == 1
     assert "ix_automations_factory_id" in indexes
+    assert "ix_automations_factory_member" in indexes
     assert "outcome_parsers" in automation_columns
+    assert "factory_spec_member_id" in automation_columns
+    assert "factory_spec_metadata" in automation_columns
     assert [
         (fk["referred_table"], fk.get("options", {}).get("ondelete"))
         for fk in foreign_keys
@@ -89,6 +94,8 @@ def test_existing_rows_survive_the_upgrade_with_no_factory(tmp_path):
         "id",
         "org_id",
         "name",
+        "spec_identifier",
+        "spec_metadata",
         "outcome_keys",
         "created_at",
         "updated_at",

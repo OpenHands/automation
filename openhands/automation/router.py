@@ -24,6 +24,7 @@ from fastapi import (
 from fastapi.responses import RedirectResponse
 from sqlalchemy import case, func, select, update
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -38,10 +39,14 @@ from openhands.automation.db import get_session
 from openhands.automation.factory.router import (
     authorize_factory_change,
     authorize_factory_for_create,
+    factory_response,
     lock_factory_for_assignment,
     reject_factory_conflict,
 )
 from openhands.automation.factory.specs import (
+    FactoryPluginPreview,
+    FactorySpecInstallRequest,
+    FactorySpecInstallResponse,
     FactorySpecPreflightRequest,
     FactorySpecPreflightResponse,
     preflight_factory_spec,
@@ -57,6 +62,7 @@ from openhands.automation.models import (
     AutomationRunStatus,
     AutomationState as ModelAutomationState,
     AutomationVisibility,
+    Factory,
 )
 from openhands.automation.observability import (
     add_event,
@@ -414,22 +420,9 @@ async def create_automation_from_plugin_spec(
         pin_ref=run_as.kind == AutomationRunAsKind.SERVICE,
         agent_profile_id=body.agent_profile_id,
     )
-    trigger = await _resolve_plugin_spec_trigger(
-        requested_trigger=body.trigger,
-        manifest=runtime_fields["manifest"],
-        plugin_config=runtime_fields["plugin_spec"]["config"],
-        user=user,
-        session=session,
+    trigger, keep_alive = await _plugin_spec_trigger_and_keep_alive(
+        body.trigger, body.keep_alive, runtime_fields, user, session
     )
-
-    await require_compatible_trigger(user.org_id, trigger.model_dump(), session)
-
-    # The trigger may come from the manifest, so the rule is applied here
-    # rather than on the request model.
-    try:
-        keep_alive = continue_conversation_keep_alive(trigger, body.keep_alive)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if budget_conflict := max_budget_per_run_conflict(
         body.max_budget_per_run, trigger=trigger
     ):
@@ -440,32 +433,22 @@ async def create_automation_from_plugin_spec(
     if body.template is not None:
         preset_metadata["template"] = body.template.model_dump(exclude_none=True)
 
-    automation = Automation(
+    automation = _plugin_spec_automation(
+        request,
+        user,
+        runtime_fields,
+        trigger,
+        state=state,
         user_id=run_as.user_id,
         run_as_kind=run_as.kind,
-        created_by_user_id=user.user_id,
         visibility=body.visibility,
-        org_id=user.org_id,
         name=body.name,
-        prompt=None,
         preset_metadata=preset_metadata,
-        plugin_spec=runtime_fields["plugin_spec"],
         factory_id=body.factory_id,
-        model=runtime_fields["model"],
-        agent_profile_id=runtime_fields["agent_profile_id"],
         max_budget_per_run=body.max_budget_per_run,
-        trigger=trigger.model_dump(),
         observability_associations=body.observability_associations,
-        tarball_path=runtime_fields["tarball_path"],
-        setup_script_path=runtime_fields["setup_script_path"],
-        entrypoint=runtime_fields["entrypoint"],
         timeout=default_automation_timeout(body.timeout),
         keep_alive=keep_alive,
-        enabled=automation_state_enabled(state),
-        state=state,
-        telemetry_distinct_id=get_request_telemetry_context(
-            request
-        ).frontend_distinct_id,
     )
     await lock_factory_for_assignment(session, user.org_id, body.factory_id)
     session.add(automation)
@@ -544,6 +527,279 @@ async def preflight_factory_spec_endpoint(
         max_members=get_config().service.factory_spec_max_members,
         secrets=_plugin_secrets_for(request, user.user_id, user.org_id),
     )
+
+
+async def _plugin_spec_trigger_and_keep_alive(
+    requested_trigger: Any,
+    requested_keep_alive: bool | None,
+    runtime_fields: dict[str, Any],
+    user: AuthenticatedUser,
+    session: AsyncSession,
+) -> tuple[Any, bool | None]:
+    trigger = await _resolve_plugin_spec_trigger(
+        requested_trigger=requested_trigger,
+        manifest=runtime_fields["manifest"],
+        plugin_config=runtime_fields["plugin_spec"]["config"],
+        user=user,
+        session=session,
+    )
+    await require_compatible_trigger(user.org_id, trigger.model_dump(), session)
+    # The trigger may come from the manifest, so the rule is applied here
+    # rather than on the request model.
+    try:
+        keep_alive = continue_conversation_keep_alive(trigger, requested_keep_alive)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return trigger, keep_alive
+
+
+def _plugin_spec_automation(
+    request: Request,
+    user: AuthenticatedUser,
+    runtime_fields: dict[str, Any],
+    trigger: Any,
+    *,
+    state: ModelAutomationState,
+    **fields: Any,
+) -> Automation:
+    return Automation(
+        created_by_user_id=user.user_id,
+        org_id=user.org_id,
+        prompt=None,
+        trigger=trigger.model_dump(),
+        enabled=automation_state_enabled(state),
+        state=state,
+        telemetry_distinct_id=get_request_telemetry_context(
+            request
+        ).frontend_distinct_id,
+        **{k: v for k, v in runtime_fields.items() if k != "manifest"},
+        **fields,
+    )
+
+
+async def _installed_factory_spec(
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    identifier: str,
+    plugin: FactoryPluginPreview,
+) -> Factory | None:
+    """The factory already installed as ``identifier``, if any; 409 if it came
+    from another plugin or commit."""
+    existing = await session.scalar(
+        select(Factory).where(
+            Factory.org_id == user.org_id, Factory.spec_identifier == identifier
+        )
+    )
+    if existing is None:
+        return None
+    metadata = existing.spec_metadata or {}
+    stored = metadata.get("factory_plugin") or {}
+    same = (stored.get("repo_path"), stored.get("resolved_ref")) == (
+        plugin.repo_path,
+        plugin.resolved_ref,
+    )
+    if same and plugin.resolved_ref is None:
+        # A local folder has no commit to compare.
+        same = stored.get("source") == plugin.source and metadata.get(
+            "manifest"
+        ) == plugin.manifest.model_dump(mode="json")
+    if same:
+        return existing
+    raise HTTPException(
+        status.HTTP_409_CONFLICT,
+        detail=(
+            "Factory spec identifier is already installed from a different plugin "
+            "or resolved commit; use the factory spec update flow instead"
+        ),
+    )
+
+
+async def _factory_spec_install_response(
+    session: AsyncSession, factory: Factory
+) -> FactorySpecInstallResponse:
+    automations = (
+        await session.scalars(
+            select(Automation)
+            .where(Automation.factory_id == factory.id, Automation.deleted_at.is_(None))
+            .order_by(Automation.factory_spec_member_id, Automation.id)
+        )
+    ).all()
+    return FactorySpecInstallResponse(
+        factory=factory_response(factory, len(automations)),
+        automations=[AutomationResponse.model_validate(auto) for auto in automations],
+    )
+
+
+@router.post(
+    "/factory-spec",
+    status_code=status.HTTP_201_CREATED,
+    response_model=FactorySpecInstallResponse,
+)
+async def install_factory_spec(
+    body: FactorySpecInstallRequest,
+    request: Request,
+    response: Response,
+    user: AuthenticatedUser = Depends(require_automation_creator),
+    session: AsyncSession = Depends(get_session, scope="function"),
+) -> FactorySpecInstallResponse:
+    """Install a spec-managed factory and all member automations."""
+    require_run_as_permission(
+        user, "Only admins and owners can install spec-managed factories"
+    )
+    preflight = await preflight_factory_spec(
+        body,
+        allow_local_sources=_allow_local_plugin_sources(),
+        max_members=get_config().service.factory_spec_max_members,
+        secrets=_plugin_secrets_for(request, user.user_id, user.org_id),
+    )
+    if not preflight.valid or preflight.factory is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "message": "Factory spec preflight failed",
+                "errors": [error.model_dump() for error in preflight.errors],
+            },
+        )
+
+    plugin = preflight.factory
+    existing = await _installed_factory_spec(session, user, body.identifier, plugin)
+    if existing is not None:
+        response.status_code = status.HTTP_200_OK
+        return await _factory_spec_install_response(session, existing)
+
+    factory_plugin = plugin.model_dump(exclude={"manifest"})
+    templates = {
+        member.id: member.config_template for member in plugin.manifest.automations
+    }
+    factory_id = uuid.uuid4()
+    automations: list[Automation] = []
+    members: list[dict[str, Any]] = []
+    for member in preflight.members:
+        runtime_fields = await _resolve_plugin_spec_runtime_fields(
+            plugin=AutomationPluginSource(
+                source=member.plugin.source,
+                repo_path=member.plugin.repo_path,
+                ref=member.plugin.requested_ref,
+            ),
+            plugin_config=member.config,
+            request=request,
+            user=user,
+            run_as_user_id=user.user_id,
+            pin_ref=True,
+            checked=(
+                member.config,
+                member.manifest,
+                member.plugin.resolved_ref,
+                member.runtime.required_plugins,
+            ),
+        )
+        trigger, keep_alive = await _plugin_spec_trigger_and_keep_alive(
+            member.trigger, None, runtime_fields, user, session
+        )
+        provenance = {
+            "plugin": member.plugin.model_dump(),
+            "config_template": templates[member.id],
+            "config": member.config,
+        }
+        automation = _plugin_spec_automation(
+            request,
+            user,
+            runtime_fields,
+            trigger,
+            id=uuid.uuid4(),
+            state=model_automation_state(None, True),
+            user_id=user.user_id,
+            run_as_kind=AutomationRunAsKind.USER,
+            visibility=AutomationVisibility.ORGANIZATION,
+            name=member.manifest.name,
+            description=member.manifest.description,
+            preset_metadata={"preset_type": "plugin_spec", "factory_spec": True},
+            factory_id=factory_id,
+            factory_spec_member_id=member.id,
+            factory_spec_metadata={
+                "kind": "factory_spec_member",
+                "identifier": body.identifier,
+                "member_id": member.id,
+                "factory_id": str(factory_id),
+                "factory_plugin": factory_plugin,
+                **provenance,
+                "trigger": trigger.model_dump(),
+                "manifest": member.manifest.model_dump(mode="json"),
+            },
+            timeout=default_automation_timeout(None),
+            keep_alive=keep_alive,
+        )
+        automations.append(automation)
+        members.append(
+            {"id": member.id, "automation_id": str(automation.id), **provenance}
+        )
+
+    factory = Factory(
+        id=factory_id,
+        org_id=user.org_id,
+        name=body.name,
+        spec_identifier=body.identifier,
+        spec_metadata={
+            "kind": "factory_spec",
+            "identifier": body.identifier,
+            "factory_plugin": factory_plugin,
+            "inputs": preflight.inputs,
+            "manifest": plugin.manifest.model_dump(mode="json"),
+            "automations": members,
+        },
+    )
+    session.add(factory)
+    try:
+        await session.flush()
+    except IntegrityError:
+        # Another request installed the same identifier first.
+        await session.rollback()
+        existing = await _installed_factory_spec(session, user, body.identifier, plugin)
+        if existing is None:
+            raise
+        response.status_code = status.HTTP_200_OK
+        return await _factory_spec_install_response(session, existing)
+
+    existing_automation_count = await session.scalar(
+        select(func.count())
+        .select_from(Automation)
+        .where(Automation.org_id == user.org_id)
+    )
+    session.add_all(automations)
+    await session.flush()
+    await session.refresh(factory)
+
+    telemetry_events: list[tuple[Automation, dict[str, Any]]] = []
+    for index, automation in enumerate(automations):
+        await session.refresh(automation)
+        await mark_git_sync_dirty(session, automation)
+        telemetry_events.append(
+            (
+                automation,
+                {
+                    "creation_path": "factory_spec",
+                    "factory_spec_identifier": body.identifier,
+                    "factory_spec_member_id": automation.factory_spec_member_id,
+                    "automation_name": automation.name,
+                    "is_first_automation_in_org": (
+                        (existing_automation_count or 0) == 0 and index == 0
+                    ),
+                },
+            )
+        )
+
+    install_response = await _factory_spec_install_response(session, factory)
+    await session.commit()
+
+    for automation, properties in telemetry_events:
+        await capture_automation_event(
+            automation_created_event(),
+            request=request,
+            user=user,
+            automation=automation,
+            properties=properties,
+        )
+    return install_response
 
 
 def _allow_local_plugin_sources() -> bool:
@@ -687,8 +943,12 @@ async def _resolve_plugin_spec_runtime_fields(
     pin_ref: bool = False,
     agent_profile_id: uuid.UUID | None = None,
     current_agent_profile_id: uuid.UUID | None = None,
+    checked: tuple[dict[str, Any], Any, str | None, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Validate a plugin spec and return automation fields derived from it.
+
+    ``checked`` is the result of an earlier ``_fetch_validated_plugin_manifest``,
+    so the plugin is not fetched again.
 
     ``pin_ref`` stores the resolved commit SHA as the plugin ref, for an
     automation that runs as a service account: a moving branch or tag would
@@ -704,7 +964,7 @@ async def _resolve_plugin_spec_runtime_fields(
         manifest,
         resolved_ref,
         required_plugins,
-    ) = await _fetch_validated_plugin_manifest(
+    ) = checked or await _fetch_validated_plugin_manifest(
         plugin,
         plugin_config,
         _plugin_secrets_for(request, run_as_user_id, user.org_id),

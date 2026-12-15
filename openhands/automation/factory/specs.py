@@ -15,7 +15,15 @@ from typing import Any, Final, Literal
 from urllib.parse import urlparse
 
 from jsonschema import Draft202012Validator, SchemaError
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from openhands.automation.plugin_specs import (
     _TRIGGER_ADAPTER,
@@ -38,7 +46,7 @@ from openhands.automation.plugin_specs import (
     validate_plugin_source_allowed,
     validate_required_plugins,
 )
-from openhands.automation.schemas import Trigger
+from openhands.automation.schemas import AutomationResponse, FactoryResponse, Trigger
 from openhands.sdk.plugin import CheckedPlugin
 from openhands.sdk.plugin.strict_fetch import fetch_plugin_strict
 from openhands.sdk.secret import SecretValue
@@ -158,6 +166,21 @@ class FactorySpecPreflightRequest(_StrictModel):
     )
 
 
+class FactorySpecInstallRequest(FactorySpecPreflightRequest):
+    """Install a spec-managed factory from a factory plugin."""
+
+    name: str = Field(..., min_length=1, max_length=255)
+    identifier: str = Field(..., min_length=1, max_length=255)
+
+    @field_validator("name", "identifier")
+    @classmethod
+    def strip_non_blank(cls, value: str, info: ValidationInfo) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError(f"{info.field_name} must not be blank")
+        return stripped
+
+
 class _ResolvedPlugin(_StrictModel):
     source: str
     repo_path: str | None = None
@@ -198,6 +221,13 @@ class FactoryMemberPreview(_StrictModel):
     config: dict[str, Any]
     trigger: Trigger | None = None
     runtime: FactoryMemberRuntimeSummary
+
+
+class FactorySpecInstallResponse(_StrictModel):
+    """Installed spec-managed factory and materialized member automations."""
+
+    factory: FactoryResponse
+    automations: list[AutomationResponse]
 
 
 class FactorySpecPreflightResponse(_StrictModel):
