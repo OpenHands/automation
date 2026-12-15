@@ -47,6 +47,9 @@ Common env vars:
   AUTOMATION_CONVERSATION_STARTED - "app_server" when the service already started
                                 AUTOMATION_CONVERSATION_ID from the profile through
                                 the app server, plugins included; the script attaches
+  AUTOMATION_WORKSPACE_DIR    - the folder of this run's conversation in a sandbox
+                                shared with other conversations (optional;
+                                otherwise /workspace/project)
 
 Runtime-injected secrets (via conversation.update_secrets after creation):
   AUTOMATION_SESSION_URL      - direct URL to this conversation in Agent Canvas
@@ -221,11 +224,15 @@ if IS_LOCAL_MODE:
 else:
     # Cloud mode: use OpenHandsCloudWorkspace connected to sandbox's agent server
     print(f"  using OpenHandsCloudWorkspace at {api_url}")
+    # In a sandbox shared with other conversations the service names the
+    # folder of this run's conversation. Repositories are cloned there.
+    workspace_dir = os.environ.get("AUTOMATION_WORKSPACE_DIR")
     workspace_ctx = OpenHandsCloudWorkspace(
         local_agent_server_mode=True,
         cloud_api_url=api_url,
         cloud_api_key=api_key,
         keep_alive=True,
+        **({"working_dir": workspace_dir} if workspace_dir else {}),
     )
 
 # Enter workspace context EARLY - any exception from here on triggers callback

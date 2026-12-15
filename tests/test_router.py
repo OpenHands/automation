@@ -4561,6 +4561,54 @@ class TestCompleteRun:
         assert response.status_code == 200
         mock_cleanup.assert_not_called()
 
+    async def test_complete_run_leaves_a_shared_sandbox_alone(
+        self, async_client, async_session
+    ):
+        """A sandbox other conversations use is not paused, deleted or booked."""
+        import asyncio
+
+        from openhands.automation.models import AutomationRun, AutomationRunStatus
+
+        automation = Automation(
+            user_id=TEST_USER_ID,
+            org_id=TEST_ORG_ID,
+            name="Shared Sandbox",
+            trigger={"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+            tarball_path="s3://bucket/code.tar.gz",
+            entrypoint="uv run script.py",
+        )
+        async_session.add(automation)
+        await async_session.commit()
+
+        run = AutomationRun(
+            automation_id=automation.id,
+            status=AutomationRunStatus.RUNNING,
+            sandbox_id="sandbox-shared",
+            sandbox_shared=True,
+        )
+        async_session.add(run)
+        await async_session.commit()
+
+        with (
+            patch(
+                "openhands.automation.router.cleanup_sandbox", new_callable=AsyncMock
+            ) as mock_cleanup,
+            patch(
+                "openhands.automation.router.pause_sandbox", new_callable=AsyncMock
+            ) as mock_pause,
+        ):
+            response = await async_client.post(
+                f"/api/automation/v1/runs/{run.id}/complete",
+                json={"status": "COMPLETED"},
+            )
+            await asyncio.sleep(0)
+
+        assert response.status_code == 200
+        mock_cleanup.assert_not_called()
+        mock_pause.assert_not_called()
+        await async_session.refresh(run)
+        assert run.sandbox_cleanup_due_at is None
+
     async def test_complete_run_without_flush_grace_deletes_at_once(
         self, async_client, async_session, monkeypatch
     ):

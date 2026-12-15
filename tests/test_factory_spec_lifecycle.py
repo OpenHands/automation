@@ -5,7 +5,7 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from openhands.automation.factory_specs import (
+from openhands.automation.factory.specs import (
     FactorySpecPreflightError,
     FactorySpecPreflightResponse,
 )
