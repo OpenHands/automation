@@ -28,7 +28,7 @@ from openhands.automation.event_schemas.catalog import (
     pattern_can_match,
     supported_event_patterns,
 )
-from openhands.automation.factory_router import authorize_factory_change
+from openhands.automation.factory.router import authorize_factory_change
 from openhands.automation.filter_eval import FilterFunctions
 from openhands.automation.providers import builtin_sources
 from openhands.automation.scheduler import POLL_INTERVAL_SECONDS
