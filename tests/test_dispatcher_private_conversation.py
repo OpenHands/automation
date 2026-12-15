@@ -117,6 +117,7 @@ async def _dispatch(run, settings, session_factory, agent, secrets):
         session_key=SESSION_KEY,
         api_key="fake-run-api-key",
         api_url="https://app.test",
+        shared=False,
     )
     backend.get_execution_context = AsyncMock(return_value=ctx)
     backend.release_context = AsyncMock()

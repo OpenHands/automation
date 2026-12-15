@@ -26,7 +26,7 @@ from openhands.automation.auth import (
     create_http_client,
 )
 from openhands.automation.db import using_sqlite
-from openhands.automation.factory_router import lock_factory_for_assignment
+from openhands.automation.factory.router import lock_factory_for_assignment
 from openhands.automation.git_sync.loop import (
     _create_automation_from_git,
     _Owner,
