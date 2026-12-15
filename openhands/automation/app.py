@@ -22,7 +22,7 @@ from openhands.automation.db import (
 from openhands.automation.dispatcher import dispatcher_loop
 from openhands.automation.draft_router import router as draft_router
 from openhands.automation.event_router import router as event_router
-from openhands.automation.factory_router import router as factory_router
+from openhands.automation.factory.router import router as factory_router
 from openhands.automation.git_sync import git_sync_loop
 from openhands.automation.git_sync.router import router as git_sync_router
 from openhands.automation.kv_router import router as kv_router
@@ -279,7 +279,7 @@ def _create_app() -> FastAPI:
         description=(
             "Scheduled and event-driven automation execution for OpenHands Cloud"
         ),
-        version="1.39.3",  # x-release-please-version
+        version="1.41.0",  # x-release-please-version
         lifespan=lifespan,
         docs_url=f"{base_path}/docs",
         openapi_url=f"{base_path}/openapi.json",
