@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import stat
 import tempfile
@@ -53,15 +54,17 @@ from openhands.sdk.plugin.strict_fetch import fetch_plugin_strict
 from openhands.sdk.secret import SecretValue
 
 
-FACTORY_PLUGIN_KEY: Final = "factory"
+logger = logging.getLogger(__name__)
+
+FACTORY_PLUGIN_KEY: Final[str] = "factory"
 # One preflight can fetch many repositories, each with its own 60 s git timeout.
-FACTORY_PREFLIGHT_TIMEOUT_SECONDS: Final = 120.0
-FACTORY_DESCRIPTION_FILENAME: Final = "Factory.MD"
-FACTORY_DESCRIPTION_MAX_BYTES: Final = 64 * 1024
-_INPUT_TEMPLATE_RE: Final = re.compile(
+FACTORY_PREFLIGHT_TIMEOUT_SECONDS: Final[float] = 120.0
+FACTORY_DESCRIPTION_FILENAME: Final[str] = "Factory.MD"
+FACTORY_DESCRIPTION_MAX_BYTES: Final[int] = 64 * 1024
+_INPUT_TEMPLATE_RE: Final[re.Pattern[str]] = re.compile(
     r"{{\s*(?P<json>json\s+)?inputs\.(?P<path>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*}}"
 )
-_ANY_TEMPLATE_RE: Final = re.compile(r"{{.*?}}", re.DOTALL)
+_ANY_TEMPLATE_RE: Final[re.Pattern[str]] = re.compile(r"{{.*?}}", re.DOTALL)
 
 
 class _StrictModel(BaseModel):
@@ -359,10 +362,14 @@ def _check_kind(
 
 def load_factory_description_markdown(plugin_root: Path) -> str | None:
     """Read a factory plugin's optional root Factory.MD file."""
-    path = plugin_root / FACTORY_DESCRIPTION_FILENAME
+    factory_description_path = plugin_root / FACTORY_DESCRIPTION_FILENAME
     try:
-        file_stat = path.lstat()
+        file_stat = factory_description_path.lstat()
     except FileNotFoundError:
+        logger.info(
+            "No %s in the factory plugin; the factory has no description",
+            FACTORY_DESCRIPTION_FILENAME,
+        )
         return None
     except OSError as exc:
         raise FactorySpecError(
@@ -396,7 +403,7 @@ def load_factory_description_markdown(plugin_root: Path) -> str | None:
             )
         )
     try:
-        data = path.read_bytes()
+        data = factory_description_path.read_bytes()
     except OSError as exc:
         raise FactorySpecError(
             FactorySpecPreflightError(
