@@ -49,6 +49,11 @@ from openhands.automation.providers import (
     verifier_schemes,
 )
 from openhands.automation.tags import normalize_tags
+from openhands.automation.utils.conversation_budget import (
+    MAX_BUDGET_PER_RUN_DESCRIPTION,
+    max_budget_per_run_conflict,
+    max_budget_per_run_field,
+)
 from openhands.automation.utils.cron import (
     validate_cron_schedule as validate_cron_schedule_value,
     validate_timezone_name,
@@ -610,6 +615,7 @@ class CreateAutomationRequest(BaseModel):
         default=None,
         description="Agent profile selected for this automation.",
     )
+    max_budget_per_run: float | None = max_budget_per_run_field()
 
     name: str = Field(..., min_length=1, max_length=500)
     description: str | None = Field(default=None, max_length=2000)
@@ -764,6 +770,10 @@ class CreateAutomationRequest(BaseModel):
         self.keep_alive = continue_conversation_keep_alive(
             self.trigger, self.keep_alive
         )
+        if conflict := max_budget_per_run_conflict(
+            self.max_budget_per_run, trigger=self.trigger
+        ):
+            raise ValueError(conflict)
         return self
 
 
@@ -813,6 +823,15 @@ class UpdateAutomationRequest(BaseModel):
     agent_profile_id: uuid.UUID | None = Field(
         default=None,
         description="Agent profile selected for this automation.",
+    )
+    max_budget_per_run: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            f"{MAX_BUDGET_PER_RUN_DESCRIPTION} Omit to leave it unchanged; null "
+            "removes it. Runs already created keep the cap they were created with."
+        ),
     )
     visibility: AutomationVisibility | None = Field(
         default=None, description=VISIBILITY_DESCRIPTION
@@ -1354,6 +1373,7 @@ class TelemetryConsentResponse(BaseModel):
 
 class AutomationResponse(BaseModel):
     agent_profile_id: uuid.UUID | None = None
+    max_budget_per_run: float | None = None
     id: uuid.UUID
     user_id: uuid.UUID
     run_as_kind: AutomationRunAsKind = AutomationRunAsKind.USER
@@ -1670,6 +1690,8 @@ class AutomationRunResponse(BaseModel):
     deferred_until: UtcDatetime | None = None
     conversation_id: str | None
     cost: float | None = None
+    # The cap the run was created with; null for an uncapped run.
+    max_budget_per_run: float | None = None
     timeout_at: UtcDatetime | None
     sandbox_id: str | None
     bash_command_id: str | None = None

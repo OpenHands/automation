@@ -53,6 +53,9 @@ from openhands.automation.schemas import (
     reject_public_draft_state,
     validate_command_string,
 )
+from openhands.automation.utils.conversation_budget import (
+    max_budget_per_run_field,
+)
 from openhands.automation.utils.timeout import validate_automation_timeout
 from openhands.sdk.extensions.fetch import SourceType, parse_extension_source
 from openhands.sdk.plugin import PluginSource, PluginSourceError, preflight_plugin
@@ -463,6 +466,7 @@ class CreatePluginSpecAutomationRequest(BaseModel):
             "its default_name."
         ),
     )
+    max_budget_per_run: float | None = max_budget_per_run_field()
     observability_associations: dict[str, str] | None = None
     timeout: int | None = None
     keep_alive: bool | None = None
