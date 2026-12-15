@@ -1450,6 +1450,7 @@ class TestExecuteRunStartsTheConversation:
         assert reloaded.status == AutomationRunStatus.FAILED
         detail = cast(dict, reloaded.status_detail)
         assert detail["code"] == "budget_unsupported_mode"
+        assert detail["kind"] == "blocked"
         assert detail["transient"] is False
 
     @pytest.mark.parametrize(

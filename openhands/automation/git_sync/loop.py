@@ -85,14 +85,16 @@ from openhands.automation.outcome_parsers import (
 from openhands.automation.schemas import (
     Trigger,
     continue_conversation_keep_alive,
-    max_budget_per_run_conflict,
     validate_command_string,
-    validate_max_budget_per_run,
 )
 from openhands.automation.storage import ObjectNotFoundError, get_file_store
 from openhands.automation.tags import normalize_tags
 from openhands.automation.utils import utcnow
 from openhands.automation.utils.change_events import GIT_SYNC_ACTOR, set_audit_actor
+from openhands.automation.utils.conversation_budget import (
+    max_budget_per_run_conflict,
+    validate_max_budget_per_run,
+)
 from openhands.automation.utils.model_profiles import validate_agent_profile_selection
 from openhands.automation.utils.periodic_loop import run_periodic_loop
 from openhands.automation.utils.state import (

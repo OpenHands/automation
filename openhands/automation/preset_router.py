@@ -82,8 +82,6 @@ from openhands.automation.schemas import (
     TemplateProvenance,
     Trigger,
     continue_conversation_keep_alive,
-    max_budget_per_run_conflict,
-    max_budget_per_run_field,
     normalize_automation_state_enabled,
     reject_private_service_account,
     reject_public_draft_state,
@@ -96,6 +94,10 @@ from openhands.automation.telemetry import (
     get_request_telemetry_context,
 )
 from openhands.automation.utils import utcnow
+from openhands.automation.utils.conversation_budget import (
+    max_budget_per_run_conflict,
+    max_budget_per_run_field,
+)
 from openhands.automation.utils.model_profiles import (
     ensure_agent_profile_exists,
     resolve_model_profile_for_user,

@@ -104,7 +104,6 @@ from openhands.automation.schemas import (
     RunPhaseRequest,
     UpdateAutomationRequest,
     continue_conversation_keep_alive,
-    max_budget_per_run_conflict,
 )
 from openhands.automation.storage import FileStore, get_file_store
 from openhands.automation.tags import normalize_tag
@@ -121,6 +120,9 @@ from openhands.automation.utils.api_key import (
 )
 from openhands.automation.utils.callback_error import format_callback_error
 from openhands.automation.utils.change_events import AuditActor, set_audit_actor
+from openhands.automation.utils.conversation_budget import (
+    max_budget_per_run_conflict,
+)
 from openhands.automation.utils.conversation_outcome import (
     fetch_latest_finish_tool_response_for_run,
 )

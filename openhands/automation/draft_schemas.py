@@ -30,11 +30,13 @@ from openhands.automation.schemas import (
     CreateAutomationRequest,
     DraftEndpoint,
     TemplateProvenance,
-    max_budget_per_run_field,
     normalize_automation_state_enabled,
     validate_command_string,
 )
 from openhands.automation.tags import normalize_tags
+from openhands.automation.utils.conversation_budget import (
+    max_budget_per_run_field,
+)
 from openhands.automation.utils.timeout import validate_automation_timeout
 from openhands.sdk.plugin import PluginSource
 from openhands.workspace import RepoSource

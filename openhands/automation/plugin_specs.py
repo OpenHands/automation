@@ -47,11 +47,13 @@ from openhands.automation.schemas import (
     PublicAutomationState,
     TemplateProvenance,
     Trigger,
-    max_budget_per_run_field,
     normalize_automation_state_enabled,
     reject_private_service_account,
     reject_public_draft_state,
     validate_command_string,
+)
+from openhands.automation.utils.conversation_budget import (
+    max_budget_per_run_field,
 )
 from openhands.automation.utils.timeout import validate_automation_timeout
 from openhands.sdk.extensions.fetch import SourceType, parse_extension_source

@@ -13,8 +13,6 @@ from pydantic import (
     Discriminator,
     Field,
     Tag,
-    TypeAdapter,
-    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -51,6 +49,11 @@ from openhands.automation.providers import (
     verifier_schemes,
 )
 from openhands.automation.tags import normalize_tags
+from openhands.automation.utils.conversation_budget import (
+    MAX_BUDGET_PER_RUN_DESCRIPTION,
+    max_budget_per_run_conflict,
+    max_budget_per_run_field,
+)
 from openhands.automation.utils.cron import (
     validate_cron_schedule as validate_cron_schedule_value,
     validate_timezone_name,
@@ -596,75 +599,6 @@ def continue_conversation_keep_alive(
     if keep_alive is False:
         raise ValueError(CONTINUE_CONVERSATION_KEEP_ALIVE_ERROR)
     return True
-
-
-MAX_BUDGET_PER_RUN_DESCRIPTION = (
-    "Hard ceiling in USD on the accumulated LLM cost that SDK code applies to "
-    "the run's conversation. Not with an event trigger whose destination is "
-    "continue_conversation. The agent server checks conversation caps after "
-    "every agent step, so the final step can overshoot it; a run that reaches "
-    "it fails with MaxBudgetReached. A run is dispatched only after the agent "
-    "server confirms the cap, so a deployment that cannot apply it fails the "
-    "run instead of running it uncapped. Null means no cap."
-)
-MAX_BUDGET_PER_RUN_CONTINUE_CONVERSATION_ERROR = (
-    "max_budget_per_run cannot be combined with an event trigger whose "
-    "destination is continue_conversation: later events are delivered as turns "
-    "of an existing conversation, which the cap cannot be applied to or verified on"
-)
-
-
-def max_budget_per_run_field() -> Any:
-    """The cap's field, with the agent server's own constraints."""
-    return Field(
-        default=None,
-        gt=0,
-        allow_inf_nan=False,
-        description=MAX_BUDGET_PER_RUN_DESCRIPTION,
-    )
-
-
-_MAX_BUDGET_PER_RUN_ADAPTER: TypeAdapter[float | None] = TypeAdapter(
-    Annotated[float | None, Field(gt=0, allow_inf_nan=False)]
-)
-
-
-def validate_max_budget_per_run(value: Any) -> float | None:
-    """A cap from outside the API (git sync), with the API's constraints.
-
-    Raises ValueError, so git sync skips the directory like any invalid field.
-    """
-    try:
-        return _MAX_BUDGET_PER_RUN_ADAPTER.validate_python(value)
-    except ValidationError as exc:
-        raise ValueError(
-            "max_budget_per_run must be a positive finite number or null"
-        ) from exc
-
-
-def max_budget_per_run_conflict(
-    max_budget_per_run: float | None,
-    *,
-    trigger: Trigger | dict[str, Any] | None,
-) -> str | None:
-    """Why an automation cannot carry ``max_budget_per_run``, or None.
-
-    A continued conversation receives later events as turns, without a fresh
-    conversation start where the cap can be applied. Custom SDK code receives
-    the cap in ``AUTOMATION_MAX_BUDGET_PER_RUN`` and must pass it to the
-    conversations it starts.
-    """
-    if max_budget_per_run is None:
-        return None
-    if isinstance(trigger, EventTrigger):
-        destination: Any = trigger.destination
-    elif isinstance(trigger, dict):
-        destination = trigger.get("destination")
-    else:
-        destination = None
-    if destination == "continue_conversation":
-        return MAX_BUDGET_PER_RUN_CONTINUE_CONVERSATION_ERROR
-    return None
 
 
 class CreateAutomationRequest(BaseModel):

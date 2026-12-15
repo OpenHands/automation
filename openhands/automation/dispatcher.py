@@ -1146,7 +1146,7 @@ async def _execute_run(
             budget_conflict,
             status_detail=make_run_status_detail(
                 phase=RunStatusPhase.DISPATCH,
-                kind=RunStatusDetailKind.UNKNOWN,
+                kind=RunStatusDetailKind.BLOCKED,
                 detail=budget_conflict,
                 transient=False,
                 source="automation_service",
@@ -1755,6 +1755,10 @@ async def _execute_run(
     if require_matching_preset_runner and not is_stock_preset_invocation(
         automation.entrypoint, automation.setup_script_path
     ):
+        # Preset metadata can survive a tarball or entrypoint patch. In that
+        # shape, pre-starting an app-server conversation would cap an orphaned
+        # conversation while the custom runner creates (or skips) its own. Leave
+        # preset_kind unset so custom SDK code gets AUTOMATION_MAX_BUDGET_PER_RUN.
         preset_kind = None
     git_connections = None
     if (
