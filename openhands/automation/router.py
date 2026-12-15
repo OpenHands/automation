@@ -53,9 +53,11 @@ from openhands.automation.factory.spec_protection import (
 from openhands.automation.factory.specs import (
     FactoryMemberPreview,
     FactoryPluginPreview,
+    FactoryPluginSource,
     FactorySpecChangeEntry,
     FactorySpecChangeSource,
     FactorySpecChangeSummary,
+    FactorySpecChangeType,
     FactorySpecDeleteResponse,
     FactorySpecInstallRequest,
     FactorySpecInstallResponse,
@@ -861,7 +863,7 @@ async def _preflight_factory_spec_update(
 ) -> FactorySpecPreflightResponse:
     metadata = factory.spec_metadata or {}
     installed = metadata["factory_plugin"]
-    plugin = body.plugin or AutomationPluginSource(
+    plugin = body.plugin or FactoryPluginSource(
         source=installed["source"],
         repo_path=installed.get("repo_path"),
         ref=installed.get("requested_ref"),
@@ -904,7 +906,7 @@ def _runtime_warnings(
             for key, label in _RUNTIME_LABELS.items()
             if target[key]
         ]
-        return [f"New member requires: {', '.join(needs)}."] if needs else []
+        return [f"New automation requires: {', '.join(needs)}."] if needs else []
     changed = [
         label
         for key, label in _RUNTIME_LABELS.items()
@@ -942,10 +944,10 @@ def _member_change(
     if automation is None:
         assert target is not None
         return FactorySpecChangeEntry(
-            type="member_added",
+            type=FactorySpecChangeType.ADDED,
             member_id=member_id,
             destructive=False,
-            message=f"Member {member_id} will be created in this factory.",
+            message=f"Automation {member_id} will be created in this factory.",
             after=_change_source(target.plugin.model_dump()),
             changed_fields=["source", "rendered_config", "trigger"],
             warnings=_runtime_warnings(target, None),
@@ -954,11 +956,11 @@ def _member_change(
     before = _change_source(metadata.get("plugin"))
     if target is None:
         return FactorySpecChangeEntry(
-            type="member_removed",
+            type=FactorySpecChangeType.REMOVED,
             member_id=member_id,
             destructive=True,
             message=(
-                f"Member {member_id} is no longer declared and will be "
+                f"Automation {member_id} is no longer declared and will be "
                 "removed from this factory."
             ),
             before=before,
@@ -990,17 +992,19 @@ def _member_change(
     if warnings:
         changed.append("runtime_requirements")
     if not changed:
-        message = f"Member {member_id} is unchanged."
+        message = f"Automation {member_id} is unchanged."
     elif destructive:
         message = (
-            f"Member {member_id} changes plugin identity and will be recreated "
+            f"Automation {member_id} changes plugin identity and will be recreated "
             "after destructive confirmation."
         )
     else:
         labels = ", ".join(_CHANGE_LABELS.get(field, field) for field in changed)
-        message = f"Member {member_id} will update {labels}."
+        message = f"Automation {member_id} will update {labels}."
     return FactorySpecChangeEntry(
-        type="member_updated" if changed else "member_unchanged",
+        type=FactorySpecChangeType.UPDATED
+        if changed
+        else FactorySpecChangeType.UNCHANGED,
         member_id=member_id,
         destructive=destructive,
         message=message,
@@ -1044,10 +1048,10 @@ def _build_factory_spec_update_preview(
     return FactorySpecUpdatePreviewResponse(
         valid=True,
         summary=FactorySpecChangeSummary(
-            added=counts["member_added"],
-            updated=counts["member_updated"],
-            removed=counts["member_removed"],
-            unchanged=counts["member_unchanged"],
+            added=counts[FactorySpecChangeType.ADDED],
+            updated=counts[FactorySpecChangeType.UPDATED],
+            removed=counts[FactorySpecChangeType.REMOVED],
+            unchanged=counts[FactorySpecChangeType.UNCHANGED],
             destructive=sum(change.destructive for change in changes),
             warnings=sum(len(change.warnings) for change in changes),
         ),
@@ -1157,7 +1161,8 @@ async def update_factory_spec_instance(
     kept = {
         change.member_id
         for change in preview.changes
-        if change.type in {"member_updated", "member_unchanged"}
+        if change.type
+        in {FactorySpecChangeType.UPDATED, FactorySpecChangeType.UNCHANGED}
         and not change.destructive
     }
     prepared: dict[str, tuple[dict[str, Any], Any, bool | None]] = {}
@@ -1192,7 +1197,7 @@ async def update_factory_spec_instance(
     for change in preview.changes:
         automation = current_by_id.get(change.member_id)
         if automation is not None and (
-            change.type == "member_removed" or change.destructive
+            change.type == FactorySpecChangeType.REMOVED or change.destructive
         ):
             await _soft_delete_factory_spec_member(session, automation)
             touched.append(automation)
