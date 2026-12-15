@@ -494,6 +494,12 @@ _PRESET_RUNNER_KINDS = (
 )
 
 
+def is_stock_preset_invocation(
+    entrypoint: str | None, setup_script_path: str | None
+) -> bool:
+    return entrypoint == _get_preset_entrypoint() and setup_script_path == "setup.sh"
+
+
 def preset_runner_kind(tarball_bytes: bytes) -> str | None:
     """Return the preset runner kind in a tarball, if it has one."""
     try:

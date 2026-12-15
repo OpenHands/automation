@@ -77,6 +77,7 @@ from openhands.automation.plugin_specs import (
     runtime_metadata_env,
 )
 from openhands.automation.preset_router import (
+    is_stock_preset_invocation,
     preset_runner_kind,
     with_current_preset_runner,
 )
@@ -1745,8 +1746,20 @@ async def _execute_run(
     # server gets none of them. The stock runners attach to the one started here.
     runner_takes_repository_list = _runner_takes_repository_list(tarball_source)
     preset_kind = (
-        preset_runner_kind(tarball_source) if isinstance(tarball_source, bytes) else ""
+        preset_runner_kind(tarball_source)
+        if isinstance(tarball_source, bytes)
+        else None
     )
+    preset_type = (automation.preset_metadata or {}).get("preset_type")
+    if run.max_budget_per_run is not None and preset_type in _STOCK_PRESET_TYPES:
+        service_started_cap_safe = (
+            preset_kind == preset_type
+            and is_stock_preset_invocation(
+                automation.entrypoint, automation.setup_script_path
+            )
+        )
+        if not service_started_cap_safe:
+            preset_kind = ""
     git_connections = None
     if (
         runner_takes_repository_list
