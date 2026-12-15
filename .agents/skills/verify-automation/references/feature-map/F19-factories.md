@@ -43,7 +43,9 @@ Routes: `POST /api/automation/v1/factories`, `GET /api/automation/v1/factories`,
 - CLI: `control-automation api POST /v1/factories --json '{"name":"..."}'`.
 - A factory made through this API has no description (`null`) or other
   attribute, and no built-in default. Only a factory spec install sets
-  `description`, from the plugin's `Factory.MD`.
+  `description`, from the plugin's `FACTORY.md`. The name matches in any case
+  (`factory.md`, `Factory.md`); with several spellings the first in ASCII order
+  wins and preflight warns about the rest.
 - Git sync neither writes nor reads `factory_id`.
 - Enterprise reads factories through `GET /v1/service/factories`, with
   `X-Service-API-Key: <AUTOMATION_SERVICE_KEY>` (its `AUTOMATIONS_SERVICE_KEY`),

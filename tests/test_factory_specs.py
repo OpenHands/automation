@@ -123,9 +123,9 @@ def _write_factory_plugin(
         json.dumps({"name": name, "version": "0.1.0", "factory": factory})
     )
     if isinstance(factory_md, bytes):
-        (plugin / "Factory.MD").write_bytes(factory_md)
+        (plugin / "FACTORY.md").write_bytes(factory_md)
     elif factory_md is not None:
-        (plugin / "Factory.MD").write_text(factory_md)
+        (plugin / "FACTORY.md").write_text(factory_md)
     return plugin
 
 
@@ -313,7 +313,7 @@ async def test_preflight_factory_spec_rejects_factory_description_over_limit(tmp
     assert response.valid is False
     assert response.factory is not None
     assert response.errors[0].code == "factory_description_too_large"
-    assert response.errors[0].location == "Factory.MD"
+    assert response.errors[0].location == "FACTORY.md"
     assert "64 KiB" in response.errors[0].message
 
 
@@ -335,7 +335,7 @@ async def test_preflight_factory_spec_rejects_invalid_factory_description_text(
     assert response.valid is False
     assert response.factory is not None
     assert response.errors[0].code == "factory_description_unreadable"
-    assert response.errors[0].location == "Factory.MD"
+    assert response.errors[0].location == "FACTORY.md"
     assert "UTF-8" in response.errors[0].message
     assert "codec" not in response.errors[0].message
 
@@ -355,31 +355,93 @@ async def test_preflight_factory_spec_rejects_nul_in_factory_description(tmp_pat
 
     assert response.valid is False
     assert response.errors[0].code == "factory_description_unreadable"
-    assert response.errors[0].location == "Factory.MD"
+    assert response.errors[0].location == "FACTORY.md"
     assert "NUL" in response.errors[0].message
 
 
 @pytest.mark.asyncio
-async def test_preflight_factory_spec_warns_about_other_description_spelling(
+@pytest.mark.parametrize(
+    "name", ["FACTORY.md", "factory.md", "Factory.md", "Factory.MD", "FACTORY.MD"]
+)
+async def test_preflight_factory_spec_loads_description_in_any_case(tmp_path, name):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _write_automation_plugin(repo, "member")
+    factory = _write_factory_plugin(repo, _one_factory_automation_manifest())
+    (factory / name).write_text("# Title\n")
+
+    response = await _preflight_one_factory_automation_factory(repo, factory)
+
+    assert response.valid is True, response.errors
+    assert response.factory is not None
+    assert response.factory.description == "# Title\n"
+    assert response.warnings == []
+
+
+def test_load_factory_description_picks_first_in_ascii_order(tmp_path):
+    for name in ("factory.md", "Factory.md", "FACTORY.md"):
+        (tmp_path / name).write_text(f"from {name}\n")
+
+    assert load_factory_description_markdown(tmp_path) == "from FACTORY.md\n"
+
+
+def test_load_factory_description_ascii_order_puts_upper_before_lower(tmp_path):
+    for name in ("factory.md", "Factory.md"):
+        (tmp_path / name).write_text(f"from {name}\n")
+
+    assert load_factory_description_markdown(tmp_path) == "from Factory.md\n"
+
+
+def test_load_factory_description_ignores_other_names(tmp_path):
+    for name in ("FACTORY.txt", "FACTORY.markdown", "factory-notes.md", "README.md"):
+        (tmp_path / name).write_text("# Not it\n")
+
+    assert load_factory_description_markdown(tmp_path) is None
+
+
+def test_load_factory_description_ignores_directory_in_subfolder(tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "FACTORY.md").write_text("# Nested\n")
+
+    assert load_factory_description_markdown(tmp_path) is None
+
+
+def test_load_factory_description_error_names_the_chosen_file(tmp_path):
+    (tmp_path / "factory.md").write_bytes(b"# ok\n\xff\xfe")
+
+    with pytest.raises(FactorySpecError) as exc_info:
+        load_factory_description_markdown(tmp_path)
+
+    assert exc_info.value.errors[0].location == "factory.md"
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_warns_about_ignored_description_spellings(
     tmp_path,
 ):
     repo = tmp_path / "repo"
     repo.mkdir()
     _write_automation_plugin(repo, "member")
     factory = _write_factory_plugin(repo, _one_factory_automation_manifest())
-    (factory / "Factory.md").write_text("# Title\n")
+    (factory / "FACTORY.md").write_text("# Used\n")
+    (factory / "factory.md").write_text("# Ignored\n")
+    (factory / "Factory.md").write_text("# Ignored too\n")
 
     response = await _preflight_one_factory_automation_factory(repo, factory)
 
     assert response.valid is True, response.errors
     assert response.factory is not None
-    assert response.factory.description is None
-    assert len(response.warnings) == 1
-    assert response.warnings[0].startswith("Factory.md is ignored")
+    assert response.factory.description == "# Used\n"
+    assert response.warnings == [
+        "Factory.md is ignored: FACTORY.md sorts first and is used as the "
+        "factory description.",
+        "factory.md is ignored: FACTORY.md sorts first and is used as the "
+        "factory description.",
+    ]
 
 
 def test_load_factory_description_checks_size_before_reading(tmp_path, monkeypatch):
-    path = tmp_path / "Factory.MD"
+    path = tmp_path / "FACTORY.md"
     path.write_bytes(b"a" * (FACTORY_DESCRIPTION_MAX_BYTES + 1))
 
     def read_bytes(self):
@@ -410,12 +472,12 @@ async def test_preflight_factory_description_tracks_resolved_git_refs(tmp_path):
     _git("commit", "-m", "version one", cwd=repo)
     first_ref = _git("rev-parse", "HEAD", cwd=repo)
 
-    (factory / "Factory.MD").write_text("# Version two\n")
+    (factory / "FACTORY.md").write_text("# Version two\n")
     _git("add", ".", cwd=repo)
     _git("commit", "-m", "version two", cwd=repo)
     second_ref = _git("rev-parse", "HEAD", cwd=repo)
 
-    (factory / "Factory.MD").unlink()
+    (factory / "FACTORY.md").unlink()
     _git("add", ".", cwd=repo)
     _git("commit", "-m", "remove description", cwd=repo)
     removed_ref = _git("rev-parse", "HEAD", cwd=repo)
@@ -1303,7 +1365,7 @@ async def test_install_factory_spec_edited_local_description_conflicts(
     )
     _repo, factory, body = _single_repo_factory(tmp_path, factory_md="old\n")
     first = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
-    (factory / "Factory.MD").write_text("new\n")
+    (factory / "FACTORY.md").write_text("new\n")
 
     second = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
 
