@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -76,19 +75,17 @@ async def fetch_latest_finish_tool_response(
     return latest_finish_tool_response_from_events(items)
 
 
-async def _fetch_from_run_agent_server(
+async def fetch_latest_finish_tool_response_for_run(
     run: AutomationRun,
     conversation_id: str,
-    fetch: Callable[[httpx.AsyncClient, str, str, str], Awaitable[Any]],
-    what: str,
 ) -> Any | None:
-    """Best-effort ``fetch`` from the agent server holding a run's conversation."""
+    """Best-effort lookup of the latest raw FinishTool response for a run."""
     try:
         backend = get_backend(run)
         async with httpx.AsyncClient(timeout=60.0) as client:
             if backend.is_local_mode:
                 ctx = await backend.get_execution_context(client)
-                return await fetch(
+                return await fetch_latest_finish_tool_response(
                     client,
                     ctx.agent_url,
                     ctx.session_key,
@@ -108,7 +105,7 @@ async def _fetch_from_run_agent_server(
             if result is None:
                 return None
             agent_url, session_key = result
-            return await fetch(
+            return await fetch_latest_finish_tool_response(
                 client,
                 agent_url,
                 session_key,
@@ -116,23 +113,9 @@ async def _fetch_from_run_agent_server(
             )
     except Exception as exc:
         logger.warning(
-            "Could not fetch %s for run %s conversation %s: %s",
-            what,
+            "Could not fetch finish tool response for run %s conversation %s: %s",
             run.id,
             conversation_id,
             exc,
         )
         return None
-
-
-async def fetch_latest_finish_tool_response_for_run(
-    run: AutomationRun,
-    conversation_id: str,
-) -> Any | None:
-    """Best-effort lookup of the latest raw FinishTool response for a run."""
-    return await _fetch_from_run_agent_server(
-        run,
-        conversation_id,
-        fetch_latest_finish_tool_response,
-        "finish tool response",
-    )
