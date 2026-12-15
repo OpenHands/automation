@@ -610,7 +610,7 @@ class ServiceSettings(BaseSettings):
         AUTOMATION_FACTORY_TOKEN_TTL_SECONDS: Lifetime of the factory run token
             (default: 86400, the shared contract's 24 hours). Keep it above the
             longest possible run, or the token expires mid-run.
-        AUTOMATION_FACTORY_SPEC_MAX_MEMBERS: Maximum member automations a factory
+        AUTOMATION_FACTORY_SPEC_MAX_AUTOMATIONS: Maximum factory automations a factory
             spec preflight accepts (default: 20).
         AUTOMATION_WEBHOOK_SECRET: Webhook signature secret (optional)
         AUTOMATION_OPENHANDS_API_BASE_URL: OpenHands API URL (default: https://app.all-hands.dev)
@@ -766,8 +766,8 @@ class ServiceSettings(BaseSettings):
     # this can change without a contract change.
     factory_token_ttl_seconds: int = Field(default=24 * 60 * 60, gt=0)
 
-    # Maximum member automations allowed in one factory spec preflight.
-    factory_spec_max_members: int = Field(default=20, ge=1)
+    # Maximum factory automations allowed in one factory spec preflight.
+    factory_spec_max_automations: int = Field(default=20, ge=1)
 
     # Public base URL where this service is reachable (without /api/automation).
     # Example: https://app.all-hands.dev or https://domain/acmecorp
