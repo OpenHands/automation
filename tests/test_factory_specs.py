@@ -598,16 +598,16 @@ async def _install_single_repo_factory(
     return response.json(), body
 
 
-def _factory_spec_conflict_detail(identifier: str) -> str:
+def _factory_spec_conflict_detail() -> str:
     return (
-        f"This automation is managed by factory spec {identifier}. "
+        "This automation is managed by a factory spec. "
         "Update the factory spec instance instead of editing this automation directly."
     )
 
 
-def _factory_spec_factory_conflict_detail(identifier: str) -> str:
+def _factory_spec_factory_conflict_detail() -> str:
     return (
-        f"This factory is managed by factory spec {identifier}. "
+        "This factory is managed by a factory spec. "
         "Update the factory spec instance instead of editing this factory directly."
     )
 
@@ -684,7 +684,7 @@ async def test_install_factory_spec_creates_factory_members_and_attribution(
 async def test_generic_delete_rejects_factory_spec_member(
     async_client, async_session, tmp_path, monkeypatch
 ):
-    payload, body = await _install_single_repo_factory(
+    payload, _body = await _install_single_repo_factory(
         async_client, tmp_path, monkeypatch, members=1
     )
     automation = payload["automations"][0]
@@ -692,9 +692,7 @@ async def test_generic_delete_rejects_factory_spec_member(
     response = await async_client.delete(f"{BASE}/{automation['id']}")
 
     assert response.status_code == 409, response.text
-    assert response.json()["detail"] == _factory_spec_conflict_detail(
-        body["identifier"]
-    )
+    assert response.json()["detail"] == _factory_spec_conflict_detail()
     row = await async_session.get(Automation, uuid.UUID(automation["id"]))
     assert row is not None
     assert row.deleted_at is None
@@ -723,7 +721,7 @@ async def test_generic_delete_rejects_factory_spec_member(
 async def test_generic_patch_rejects_any_factory_spec_member_field(
     async_client, tmp_path, monkeypatch, patch_body
 ):
-    payload, body = await _install_single_repo_factory(
+    payload, _body = await _install_single_repo_factory(
         async_client, tmp_path, monkeypatch, members=1
     )
     automation = payload["automations"][0]
@@ -731,16 +729,14 @@ async def test_generic_patch_rejects_any_factory_spec_member_field(
     response = await async_client.patch(f"{BASE}/{automation['id']}", json=patch_body)
 
     assert response.status_code == 409, (patch_body, response.text)
-    assert response.json()["detail"] == _factory_spec_conflict_detail(
-        body["identifier"]
-    )
+    assert response.json()["detail"] == _factory_spec_conflict_detail()
 
 
 @pytest.mark.asyncio
 async def test_generic_patch_rejects_factory_spec_member_move(
     async_client, tmp_path, monkeypatch
 ):
-    payload, body = await _install_single_repo_factory(
+    payload, _body = await _install_single_repo_factory(
         async_client, tmp_path, monkeypatch, members=1
     )
     other_factory = await async_client.post(
@@ -755,9 +751,7 @@ async def test_generic_patch_rejects_factory_spec_member_move(
     )
 
     assert response.status_code == 409, response.text
-    assert response.json()["detail"] == _factory_spec_conflict_detail(
-        body["identifier"]
-    )
+    assert response.json()["detail"] == _factory_spec_conflict_detail()
 
 
 @pytest.mark.asyncio
@@ -793,14 +787,14 @@ async def test_spec_member_creator_without_manage_gets_conflict_for_protected_ed
     )
 
     assert response.status_code == 409, response.text
-    assert response.json()["detail"] == _factory_spec_conflict_detail(identifier)
+    assert response.json()["detail"] == _factory_spec_conflict_detail()
 
 
 @pytest.mark.asyncio
 async def test_generic_patch_rejects_noop_factory_spec_member_edits(
     async_client, tmp_path, monkeypatch
 ):
-    payload, body = await _install_single_repo_factory(
+    payload, _body = await _install_single_repo_factory(
         async_client, tmp_path, monkeypatch, members=1
     )
     automation = payload["automations"][0]
@@ -814,9 +808,7 @@ async def test_generic_patch_rejects_noop_factory_spec_member_edits(
     )
 
     assert response.status_code == 409, response.text
-    assert response.json()["detail"] == _factory_spec_conflict_detail(
-        body["identifier"]
-    )
+    assert response.json()["detail"] == _factory_spec_conflict_detail()
 
 
 @pytest.mark.asyncio
@@ -851,7 +843,7 @@ async def test_generic_patch_still_allows_non_spec_managed_detach_and_runtime_ed
 async def test_generic_factory_delete_rejects_spec_managed_factory(
     async_client, async_session, tmp_path, monkeypatch
 ):
-    payload, body = await _install_single_repo_factory(
+    payload, _body = await _install_single_repo_factory(
         async_client, tmp_path, monkeypatch, members=1
     )
     automation_id = uuid.UUID(payload["automations"][0]["id"])
@@ -863,9 +855,7 @@ async def test_generic_factory_delete_rejects_spec_managed_factory(
     response = await async_client.delete(f"{BASE}/factories/{payload['factory']['id']}")
 
     assert response.status_code == 409, response.text
-    assert response.json()["detail"] == _factory_spec_factory_conflict_detail(
-        body["identifier"]
-    )
+    assert response.json()["detail"] == _factory_spec_factory_conflict_detail()
     await async_session.refresh(automation)
     assert automation.factory_id == uuid.UUID(payload["factory"]["id"])
 
@@ -874,7 +864,7 @@ async def test_generic_factory_delete_rejects_spec_managed_factory(
 async def test_generic_factory_operations_reject_spec_managed_factory(
     async_client, tmp_path, monkeypatch
 ):
-    payload, body = await _install_single_repo_factory(
+    payload, _body = await _install_single_repo_factory(
         async_client, tmp_path, monkeypatch, members=1
     )
     factory_id = payload["factory"]["id"]
@@ -893,9 +883,7 @@ async def test_generic_factory_operations_reject_spec_managed_factory(
 
     for response in responses:
         assert response.status_code == 409, response.text
-        assert response.json()["detail"] == _factory_spec_factory_conflict_detail(
-            body["identifier"]
-        )
+        assert response.json()["detail"] == _factory_spec_factory_conflict_detail()
 
 
 @pytest.mark.asyncio
