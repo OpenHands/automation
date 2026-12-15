@@ -189,7 +189,17 @@ class FactorySpecUpdateRequest(_StrictModel):
 
     mode: Literal["repull"] | None = None
     plugin: AutomationPluginSource | None = None
+    inputs: dict[str, Any] | None = Field(
+        default=None, description="New setup inputs; omitted, the installed ones."
+    )
     confirm_destructive: bool = False
+    fingerprint: str | None = Field(
+        default=None,
+        description=(
+            "The ``fingerprint`` of the preview the user confirmed. When given, "
+            "the update answers 409 with the new preview if the changes differ."
+        ),
+    )
     approved_secret_sources: list[str] = Field(
         default_factory=list,
         description=(
@@ -304,6 +314,7 @@ class FactorySpecUpdatePreviewResponse(_StrictModel):
     errors: list[FactorySpecPreflightError] = Field(default_factory=list)
     factory: FactoryPluginPreview | None = None
     inputs: dict[str, Any] = Field(default_factory=dict)
+    fingerprint: str | None = None
 
 
 class FactorySpecDeleteResponse(_StrictModel):

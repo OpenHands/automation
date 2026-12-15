@@ -63,7 +63,8 @@ Routes: `POST /api/automation/v1/preset/prompt`, `POST /api/automation/v1/preset
   `POST /v1/factory-spec/preflight` (`FactorySpecPreflightRequest`),
   `POST /v1/factory-spec` (`FactorySpecInstallRequest`), and factory-spec
   lifecycle updates (`FactorySpecUpdateRequest`: `mode: repull` or `plugin`,
-  plus `confirm_destructive` on apply), all `extra="forbid"`; create responses
+  optional new `inputs`, plus `confirm_destructive` and the preview's
+  `fingerprint` on apply), all `extra="forbid"`; create responses
   are the F05 `AutomationResponse` or a factory plus member automation list for
   factory-spec installs. Reading,
   editing, deleting and downloading a preset go through the F05 routes
