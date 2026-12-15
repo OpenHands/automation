@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openhands.automation.factory_router import get_org_factory
+from openhands.automation.factory.router import get_org_factory
 from openhands.automation.outcome_parsers import OutcomeParserDefinition
 
 

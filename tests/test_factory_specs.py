@@ -1,5 +1,6 @@
 import asyncio
 import json
+import shutil
 import uuid
 from pathlib import Path
 
@@ -16,12 +17,12 @@ from openhands.automation.auth import (
     create_http_client,
 )
 from openhands.automation.db import get_session, set_sqlite_mode, using_sqlite
-from openhands.automation.factory_spec_protection import (
+from openhands.automation.factory.spec_protection import (
     assert_factory_spec_member_generic_delete_allowed,
     assert_factory_spec_member_generic_update_allowed,
     assert_generic_factory_detach_allowed,
 )
-from openhands.automation.factory_specs import (
+from openhands.automation.factory.specs import (
     FactorySpecPreflightRequest,
     preflight_factory_spec,
 )
@@ -34,6 +35,7 @@ from openhands.automation.models import (
 )
 from openhands.automation.utils import utcnow
 from openhands.automation.utils.change_events import bind_request
+from tests.private_git_server import make_bare_repo
 
 
 @pytest.fixture
@@ -607,6 +609,18 @@ def _factory_spec_conflict_detail(identifier: str) -> str:
     )
 
 
+CRON_TRIGGER = {"type": "cron", "schedule": "0 9 * * *"}
+
+
+def _member_plugin_json(runtime: dict | None = None) -> str:
+    automation = {
+        "schema_version": "openhands.automation.plugin.v1",
+        "entrypoint": {"command": "python3 main.py"},
+        "runtime": runtime or {},
+    }
+    return json.dumps({"name": "m", "version": "0.1.0", "automation": automation})
+
+
 async def _count(session, model) -> int:
     return await session.scalar(select(func.count()).select_from(model)) or 0
 
@@ -956,6 +970,156 @@ async def test_install_factory_spec_same_identifier_changed_commit_conflicts(
     assert "update flow" in response.json()["detail"]
     assert await _count(async_session, Factory) == 1
     assert await _count(async_session, Automation) == 2
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_same_identifier_other_factory_conflicts(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    manifest = {
+        "schema_version": "openhands.factory.plugin.v1",
+        "automations": [
+            {"id": "m", "plugin": {"repo_path": "m"}, "trigger": CRON_TRIGGER}
+        ],
+    }
+    # Two factories of one repository share its commit.
+    make_bare_repo(
+        tmp_path,
+        "repo",
+        {
+            "review/.plugin/plugin.json": json.dumps(
+                {"name": "review", "version": "0.1.0", "factory": manifest}
+            ),
+            "triage/.plugin/plugin.json": json.dumps(
+                {"name": "triage", "version": "0.1.0", "factory": manifest}
+            ),
+            "m/.plugin/plugin.json": _member_plugin_json(),
+            "m/main.py": "",
+        },
+    )
+    body = {
+        "name": "Factory",
+        "identifier": "factory",
+        "plugin": {
+            "source": (tmp_path / "repo.git").as_uri(),
+            "repo_path": "review",
+        },
+    }
+    other = {**body, "plugin": {**body["plugin"], "repo_path": "triage"}}
+
+    first = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+    second = await async_client.post(FACTORY_SPEC, json=other, headers=AUTH_HEADERS)
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 409, second.text
+    assert await _count(async_session, Factory) == 1
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_edited_local_folder_conflicts(
+    async_client, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    _repo, factory, body = _single_repo_factory(tmp_path)
+    first = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+    plugin_json = factory / ".plugin" / "plugin.json"
+    plugin = json.loads(plugin_json.read_text())
+    plugin["factory"]["automations"].pop()
+    plugin_json.write_text(json.dumps(plugin))
+
+    second = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+
+    assert first.status_code == 201, first.text
+    assert second.status_code == 409, second.text
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_retry_returns_outcome_keys(
+    async_client, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    _repo, _factory, body = _single_repo_factory(tmp_path, members=1)
+    first = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+    url = f"{BASE}/factories/{first.json()['factory']['id']}"
+    added = await async_client.put(
+        f"{url}/outcome-keys/prs", json={"type": "number"}, headers=AUTH_HEADERS
+    )
+    assert added.status_code == 200, added.text
+
+    retry = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+
+    stored = (await async_client.get(url, headers=AUTH_HEADERS)).json()
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["factory"] == stored
+    assert "prs" in stored["outcome_keys"]
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_stores_the_commits_preflight_resolved(
+    async_client, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    tool_sha = make_bare_repo(
+        tmp_path,
+        "tool",
+        {".plugin/plugin.json": json.dumps({"name": "tool", "version": "0.1.0"})},
+    )
+    tool = {"source": (tmp_path / "tool.git").as_uri(), "ref": "main"}
+    manifest = {
+        "schema_version": "openhands.factory.plugin.v1",
+        "automations": [
+            {"id": "m", "plugin": {"repo_path": "m"}, "trigger": CRON_TRIGGER}
+        ],
+    }
+    make_bare_repo(
+        tmp_path,
+        "repo",
+        {
+            "factory/.plugin/plugin.json": json.dumps(
+                {"name": "factory", "version": "0.1.0", "factory": manifest}
+            ),
+            "m/.plugin/plugin.json": _member_plugin_json({"plugins": [tool]}),
+            "m/main.py": "",
+        },
+    )
+
+    async def preflight_then_sources_go_away(*args, **kwargs):
+        result = await preflight_factory_spec(*args, **kwargs)
+        for name in ("tool", "repo"):
+            shutil.rmtree(tmp_path / f"{name}.git")
+        return result
+
+    monkeypatch.setattr(
+        "openhands.automation.router.preflight_factory_spec",
+        preflight_then_sources_go_away,
+    )
+
+    response = await async_client.post(
+        FACTORY_SPEC,
+        json={
+            "name": "Factory",
+            "identifier": "factory",
+            "plugin": {
+                "source": (tmp_path / "repo.git").as_uri(),
+                "repo_path": "factory",
+            },
+        },
+        headers=AUTH_HEADERS,
+    )
+
+    assert response.status_code == 201, response.text
+    (automation,) = response.json()["automations"]
+    (required,) = automation["plugin_spec"]["required_plugins"]
+    assert required["ref"] == tool_sha
 
 
 @pytest.mark.asyncio

@@ -1647,6 +1647,13 @@ class TestRunnersAttachToTheStartedConversation:
         source = (PRESETS_DIR / preset_name / "sdk_main.py").read_text()
         assert "RemoteConversation.attach(" in source
 
+    @pytest.mark.parametrize("preset_name", PRESETS)
+    def test_source_works_in_the_folder_the_service_names(self, preset_name):
+        """In a shared sandbox that is the conversation's own folder."""
+        source = (PRESETS_DIR / preset_name / "sdk_main.py").read_text()
+        assert 'workspace_dir = os.environ.get("AUTOMATION_WORKSPACE_DIR")' in source
+        assert '**({"working_dir": workspace_dir} if workspace_dir else {}),' in source
+
     @pytest.mark.parametrize("preset_name", ["prompt", "plugin"])
     def test_repository_instructions_ride_in_the_task_message(self, preset_name):
         """The app server built the system prompt before the runner cloned the

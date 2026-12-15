@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.auth import AuthenticatedUser, require_permission
 from openhands.automation.db import get_session
-from openhands.automation.factory_router import get_org_factory
+from openhands.automation.factory.router import get_org_factory
 from openhands.automation.kv_router import KVAuthContext, get_kv_auth_context
 from openhands.automation.models import (
     Automation,

@@ -21,7 +21,7 @@ from sqlalchemy import select
 from openhands.automation.config import Settings
 from openhands.automation.execution import build_tarball
 from openhands.automation.models import AutomationRun
-from openhands.automation.utils.factory_token import (
+from openhands.automation.factory.token import (
     MAX_AUTOMATION_NAME_LENGTH,
     create_factory_token,
     derive_factory_token_signing_key,
