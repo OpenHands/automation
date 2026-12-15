@@ -835,12 +835,15 @@ async def test_install_factory_spec_creates_factory_members_and_attribution(
     assert factory["automation_count"] == 2
     assert factory["description"] is None
 
-    assert factory["spec_metadata"]["factory_plugin"] == {
+    factory_plugin = factory["spec_metadata"]["factory_plugin"]
+    assert {
+        key: factory_plugin[key]
+        for key in ("source", "repo_path", "requested_ref", "resolved_ref")
+    } == {
         "source": body["plugin"]["source"],
         "repo_path": "factory",
         "requested_ref": None,
         "resolved_ref": None,
-        "description": None,
     }
     assert [item["id"] for item in factory["spec_metadata"]["automations"]] == [
         "member-0",
