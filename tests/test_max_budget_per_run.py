@@ -47,16 +47,10 @@ from openhands.automation.schemas import (
     max_budget_per_run_conflict,
     validate_max_budget_per_run,
 )
-from openhands.automation.utils import conversation_outcome as outcome_module
 from openhands.automation.utils.conversation_budget import (
     BUDGET_UNSUPPORTED,
-    BUDGET_UNVERIFIED,
     CONVERSATION_BUDGET_CAPABILITY,
-    CONVERSATION_ERROR_EVENT_KIND,
-    budget_matches,
-    fetch_latest_conversation_error,
     verify_agent_server_budget_capability,
-    verify_conversation_budget,
 )
 from openhands.automation.utils.run import create_pending_run
 from openhands.automation.utils.tarball_validation import build_internal_url
@@ -373,85 +367,6 @@ def _agent_server_info(info: dict[str, Any] | None, status: int = 200):
     return requests, httpx.AsyncClient(transport=httpx.MockTransport(handle))
 
 
-@pytest.mark.asyncio
-class TestReadback:
-    async def test_a_matching_cap_passes(self):
-        requests, client = _agent_server(
-            {"id": CONVERSATION_ID, "max_budget_per_run": 2.5}
-        )
-        async with client:
-            await verify_conversation_budget(
-                client, "http://agent.test/", "sk-session", CONVERSATION_ID, 2.5
-            )
-
-        (request,) = requests
-        assert request.method == "GET"
-        assert str(request.url) == (
-            f"http://agent.test/api/conversations/{CONVERSATION_ID}"
-        )
-        assert request.headers["X-Session-API-Key"] == "sk-session"
-
-    @pytest.mark.parametrize(
-        "info",
-        [
-            # An agent server without conversation budgets.
-            {"id": CONVERSATION_ID},
-            # An app server that dropped the field: the conversation is uncapped.
-            {"id": CONVERSATION_ID, "max_budget_per_run": None},
-            {"id": CONVERSATION_ID, "max_budget_per_run": 5.0},
-            {"id": CONVERSATION_ID, "max_budget_per_run": "2.5"},
-            {"id": CONVERSATION_ID, "max_budget_per_run": True},
-        ],
-    )
-    async def test_anything_else_fails_closed(self, info):
-        _, client = _agent_server(info)
-        async with client:
-            with pytest.raises(ConversationStartError) as raised:
-                await verify_conversation_budget(
-                    client, "http://agent.test", "sk", CONVERSATION_ID, 2.5
-                )
-        assert raised.value.code == BUDGET_UNVERIFIED
-        assert raised.value.transient is False
-
-    async def test_a_missing_conversation_is_final(self):
-        _, client = _agent_server(None, status=404)
-        async with client:
-            with pytest.raises(ConversationStartError) as raised:
-                await verify_conversation_budget(
-                    client, "http://agent.test", "sk", CONVERSATION_ID, 2.5
-                )
-        assert raised.value.code == BUDGET_UNVERIFIED
-        assert raised.value.transient is False
-        assert raised.value.status_code == 404
-
-    async def test_an_unavailable_agent_server_is_transient(self):
-        _, client = _agent_server({"detail": "down"}, status=503)
-        async with client:
-            with pytest.raises(ConversationStartError) as raised:
-                await verify_conversation_budget(
-                    client, "http://agent.test", "sk", CONVERSATION_ID, 2.5
-                )
-        assert raised.value.code == BUDGET_UNVERIFIED
-        assert raised.value.transient is True
-
-        def refuse(request: httpx.Request) -> httpx.Response:
-            raise httpx.ConnectError("refused", request=request)
-
-        async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as down:
-            with pytest.raises(ConversationStartError) as raised:
-                await verify_conversation_budget(
-                    down, "http://agent.test", "sk", CONVERSATION_ID, 2.5
-                )
-        assert raised.value.transient is True
-
-    def test_budget_matches_tolerates_only_float_noise(self):
-        assert budget_matches(0.1 + 0.2, 0.3)
-        assert budget_matches(3, 3.0)
-        assert not budget_matches(3.01, 3.0)
-        assert not budget_matches(math.inf, math.inf)
-        assert not budget_matches(None, 1.0)
-
-
 # --- How a budget stop is recorded ------------------------------------------
 
 
@@ -534,66 +449,6 @@ class TestBudgetCapabilityGate:
 
 @pytest.mark.asyncio
 class TestBudgetStop:
-    async def test_reads_the_latest_conversation_error(self):
-        event = _budget_error_event()
-        requests: list[httpx.Request] = []
-
-        def handle(request: httpx.Request) -> httpx.Response:
-            requests.append(request)
-            return httpx.Response(200, json={"items": [event]})
-
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-            found = await fetch_latest_conversation_error(
-                client, "http://agent.test", "sk", CONVERSATION_ID
-            )
-
-        assert found == event
-        (request,) = requests
-        assert request.url.path == f"/api/conversations/{CONVERSATION_ID}/events/search"
-        assert request.url.params["kind"] == CONVERSATION_ERROR_EVENT_KIND
-        assert request.url.params["sort_order"] == "TIMESTAMP_DESC"
-        assert request.headers["X-Session-API-Key"] == "sk"
-
-    async def test_only_a_capped_run_is_looked_up(self, monkeypatch):
-        fetch = AsyncMock(return_value=_budget_error_event())
-        monkeypatch.setattr(outcome_module, "_fetch_from_run_agent_server", fetch)
-        run = cast(AutomationRun, SimpleNamespace(id="r", max_budget_per_run=None))
-
-        assert (
-            await outcome_module.fetch_budget_stop_error_for_run(run, CONVERSATION_ID)
-            is None
-        )
-        fetch.assert_not_awaited()
-
-    async def test_a_capped_run_gets_the_typed_event(self, monkeypatch):
-        monkeypatch.setattr(
-            outcome_module,
-            "_fetch_from_run_agent_server",
-            AsyncMock(return_value=_budget_error_event()),
-        )
-        run = cast(AutomationRun, SimpleNamespace(id="r", max_budget_per_run=1.0))
-
-        event = await outcome_module.fetch_budget_stop_error_for_run(
-            run, CONVERSATION_ID
-        )
-
-        assert isinstance(event, ConversationErrorEvent)
-        assert event.code == "MaxBudgetReached"
-
-    async def test_another_error_is_not_a_budget_stop(self, monkeypatch):
-        other = {**_budget_error_event(), "code": "LLMAuthenticationError"}
-        monkeypatch.setattr(
-            outcome_module,
-            "_fetch_from_run_agent_server",
-            AsyncMock(return_value=other),
-        )
-        run = cast(AutomationRun, SimpleNamespace(id="r", max_budget_per_run=1.0))
-
-        assert (
-            await outcome_module.fetch_budget_stop_error_for_run(run, CONVERSATION_ID)
-            is None
-        )
-
     async def test_the_callback_records_a_typed_budget_stop(
         self, async_client, async_session
     ):

@@ -12,12 +12,7 @@ import httpx
 from openhands.automation.backends import get_backend
 from openhands.automation.config import get_config
 from openhands.automation.models import AutomationRun
-from openhands.automation.utils.conversation_budget import (
-    MAX_BUDGET_REACHED_CODE,
-    fetch_latest_conversation_error,
-)
 from openhands.automation.utils.sandbox import get_sandbox_agent_url
-from openhands.sdk.event.conversation_error import ConversationErrorEvent
 
 
 logger = logging.getLogger(__name__)
@@ -141,36 +136,3 @@ async def fetch_latest_finish_tool_response_for_run(
         fetch_latest_finish_tool_response,
         "finish tool response",
     )
-
-
-async def fetch_budget_stop_error_for_run(
-    run: AutomationRun,
-    conversation_id: str,
-) -> ConversationErrorEvent | None:
-    """The run's ``MaxBudgetReached`` conversation error, if that is how it ended.
-
-    The SDK's completion callback (``OpenHandsCloudWorkspace``) sends a failed
-    run's error as text, which loses the typed code. For a capped run the
-    service reads the conversation's latest ConversationErrorEvent back from
-    the agent server, so a budget stop is recorded with its code and quota
-    classification rather than inferred from cost.
-    """
-    if run.max_budget_per_run is None:
-        return None
-    event = await _fetch_from_run_agent_server(
-        run,
-        conversation_id,
-        fetch_latest_conversation_error,
-        "conversation error",
-    )
-    if not isinstance(event, dict) or event.get("code") != MAX_BUDGET_REACHED_CODE:
-        return None
-    try:
-        return ConversationErrorEvent.model_validate(event)
-    except ValueError:
-        logger.warning(
-            "Unreadable MaxBudgetReached event for run %s conversation %s",
-            run.id,
-            conversation_id,
-        )
-        return None
