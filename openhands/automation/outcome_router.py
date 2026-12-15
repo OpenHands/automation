@@ -21,6 +21,7 @@ from openhands.automation.models import (
     Factory,
 )
 from openhands.automation.outcome_aggregation import aggregate_buckets, aggregate_total
+from openhands.automation.outcome_key_registry import unsupported_outcome_key_reason
 from openhands.automation.outcome_parsers import parse_outcome_payload
 from openhands.automation.outcome_periods import resolve_effective_at
 from openhands.automation.outcome_schemas import (
@@ -130,6 +131,10 @@ async def submit_outcome(
         else:
             raise ValueError("An outcome submission needs values or payload")
         for columns in columns_list:
+            if reason := unsupported_outcome_key_reason(factory, columns["key"]):
+                raise ValueError(
+                    f"Outcome key {columns['key']!r} is not supported: {reason}"
+                )
             if factory.outcome_key_types.get(columns["key"]) != columns["value_type"]:
                 raise ValueError(
                     f"Outcome key {columns['key']!r} is not registered "
@@ -335,6 +340,8 @@ async def aggregate_factory_outcome_values(
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> OutcomeAggregateResponse:
     factory = await get_org_factory(session, user.org_id, factory_id)
+    if reason := unsupported_outcome_key_reason(factory, key):
+        raise HTTPException(422, f"Outcome key {key!r} is not supported: {reason}")
     semantics, _ = factory.outcome_semantics(key)
 
     conditions = _fact_conditions(

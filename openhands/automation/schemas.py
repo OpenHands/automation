@@ -1424,11 +1424,27 @@ class AutomationListResponse(BaseModel):
 
 
 class OutcomeKeyDefinition(BaseModel):
-    """A registered outcome key. Grows by optional fields, never by reshaping."""
+    """A registered outcome key.
+
+    To change this model, add an optional field with a default, or bump
+    ``contract``. A reshape needs a contract number, a fixture of the old shape
+    in ``tests/test_outcome_key_contract.py``, and a rule for keys of the old
+    contract. The schema snapshot test fails until you do one of them.
+    """
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     value_type: OutcomeValueType = Field(alias="type")
+    # No default on purpose. Keys are stored with exclude_defaults=True, so a
+    # default would drop an explicit marker equal to it, and a default that
+    # changed later would change the meaning of every stored key.
+    contract: int | None = Field(
+        default=None,
+        description=(
+            "The contract version of this key. Absent means contract 0, the alpha "
+            "shape. This release accepts no explicit value."
+        ),
+    )
     semantics: OutcomeSemantics = Field(
         default="increment",
         description=(
@@ -1452,6 +1468,15 @@ class OutcomeKeyDefinition(BaseModel):
         default=None,
         description="The columns of a table.v1 key. Required for it, and only then.",
     )
+
+    @field_validator("contract")
+    @classmethod
+    def check_contract(cls, value: int | None) -> int | None:
+        if value == 0:
+            raise ValueError("Contract 0 is the absence of the field. Omit contract")
+        if value is not None:
+            raise ValueError(f"This release does not support contract {value}")
+        return value
 
     @model_validator(mode="after")
     def check_semantics(self) -> "OutcomeKeyDefinition":
@@ -1477,6 +1502,16 @@ class OutcomeKeyDefinition(BaseModel):
         if self.columns is None:
             raise ValueError("A table.v1 key needs columns")
         check_table_columns(self.columns)
+
+
+class UnsupportedOutcomeKey(BaseModel):
+    """A stored outcome key this release cannot read."""
+
+    key: str
+    contract: int | None = Field(
+        default=None, description="The contract the stored key declares, if any."
+    )
+    reason: str
 
 
 class FactoryCreate(BaseModel):
@@ -1531,6 +1566,13 @@ class FactoryResponse(BaseModel):
     spec_metadata: dict[str, Any] | None = None
     spec_managed: bool = False
     outcome_keys: dict[str, OutcomeKeyDefinition] = Field(default_factory=dict)
+    unsupported_outcome_keys: list[UnsupportedOutcomeKey] = Field(
+        default_factory=list,
+        description=(
+            "Stored keys this release cannot read. Their facts stay listable. "
+            "Submits and aggregate reads on them are refused."
+        ),
+    )
     automation_count: int = Field(
         ..., description="Live (not soft-deleted) automations in this factory"
     )

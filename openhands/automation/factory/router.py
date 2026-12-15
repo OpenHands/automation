@@ -24,6 +24,7 @@ from openhands.automation.factory.spec_protection import (
     assert_direct_factory_edit_allowed,
 )
 from openhands.automation.models import Automation, AutomationOutcomeValue, Factory
+from openhands.automation.outcome_key_registry import read_outcome_keys
 from openhands.automation.outcome_values import MAX_OUTCOME_KEYS, validate_outcome_key
 from openhands.automation.schemas import (
     FactoryCreate,
@@ -62,6 +63,7 @@ async def _count_live(session: AsyncSession, factory_id: uuid.UUID) -> int:
 
 
 def factory_response(factory: Factory, automation_count: int) -> FactoryResponse:
+    outcome_keys, unsupported_outcome_keys = read_outcome_keys(factory.outcome_keys)
     return FactoryResponse(
         id=factory.id,
         name=factory.name,
@@ -69,7 +71,8 @@ def factory_response(factory: Factory, automation_count: int) -> FactoryResponse
         spec_identifier=factory.spec_identifier,
         spec_metadata=factory.spec_metadata,
         spec_managed=factory.spec_metadata is not None,
-        outcome_keys=_outcome_key_definitions(factory),
+        outcome_keys=outcome_keys,
+        unsupported_outcome_keys=unsupported_outcome_keys,
         automation_count=automation_count,
         created_at=factory.created_at,
         updated_at=factory.updated_at,
@@ -129,13 +132,6 @@ async def factory_outcome_key_in_use(
 
 def _outcome_keys(factory: Factory) -> dict[str, dict[str, Any]]:
     return dict(factory.outcome_keys or {})
-
-
-def _outcome_key_definitions(factory: Factory) -> dict[str, OutcomeKeyDefinition]:
-    return {
-        key: OutcomeKeyDefinition.model_validate(spec)
-        for key, spec in _outcome_keys(factory).items()
-    }
 
 
 def _checked_outcome_key(key: str) -> str:
@@ -319,7 +315,7 @@ async def get_factory_outcome_keys(
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> dict[str, OutcomeKeyDefinition]:
     factory = await get_org_factory(session, user.org_id, factory_id)
-    return _outcome_key_definitions(factory)
+    return read_outcome_keys(factory.outcome_keys)[0]
 
 
 @router.put("/{factory_id}/outcome-keys/{key}")
@@ -334,14 +330,13 @@ async def put_factory_outcome_key(
     factory = await get_org_factory(session, user.org_id, factory_id, lock="update")
     assert_direct_factory_edit_allowed(factory)
     keys = _outcome_keys(factory)
-    current = OutcomeKeyDefinition.model_validate(keys[key]) if key in keys else None
+    current = read_outcome_keys({key: keys[key]})[0].get(key) if key in keys else None
+    unreadable = key in keys and current is None
     if (
-        current is not None
-        and current != data
-        and await factory_outcome_key_in_use(session, factory.id, key)
-    ):
+        unreadable or (current is not None and current != data)
+    ) and await factory_outcome_key_in_use(session, factory.id, key):
         raise _key_conflict(key)
-    if current is None and len(keys) >= MAX_OUTCOME_KEYS:
+    if key not in keys and len(keys) >= MAX_OUTCOME_KEYS:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, "Too many outcome keys"
         )

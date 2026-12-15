@@ -124,7 +124,11 @@ class Factory(Base):
 
     @property
     def outcome_key_types(self) -> dict[str, str]:
-        return {key: spec["type"] for key, spec in (self.outcome_keys or {}).items()}
+        return {
+            key: spec["type"]
+            for key, spec in (self.outcome_keys or {}).items()
+            if isinstance(spec, dict) and "type" in spec
+        }
 
     def outcome_semantics(
         self, key: str
