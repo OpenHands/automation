@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 import re
 import stat
 import tempfile
@@ -53,15 +55,17 @@ from openhands.sdk.plugin.strict_fetch import fetch_plugin_strict
 from openhands.sdk.secret import SecretValue
 
 
-FACTORY_PLUGIN_KEY: Final = "factory"
+logger = logging.getLogger(__name__)
+
+FACTORY_PLUGIN_KEY: Final[str] = "factory"
 # One preflight can fetch many repositories, each with its own 60 s git timeout.
-FACTORY_PREFLIGHT_TIMEOUT_SECONDS: Final = 120.0
-FACTORY_DESCRIPTION_FILENAME: Final = "Factory.MD"
-FACTORY_DESCRIPTION_MAX_BYTES: Final = 64 * 1024
-_INPUT_TEMPLATE_RE: Final = re.compile(
+FACTORY_PREFLIGHT_TIMEOUT_SECONDS: Final[float] = 120.0
+FACTORY_DESCRIPTION_FILENAME: Final[str] = "Factory.MD"
+FACTORY_DESCRIPTION_MAX_BYTES: Final[int] = 64 * 1024
+_INPUT_TEMPLATE_RE: Final[re.Pattern[str]] = re.compile(
     r"{{\s*(?P<json>json\s+)?inputs\.(?P<path>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*}}"
 )
-_ANY_TEMPLATE_RE: Final = re.compile(r"{{.*?}}", re.DOTALL)
+_ANY_TEMPLATE_RE: Final[re.Pattern[str]] = re.compile(r"{{.*?}}", re.DOTALL)
 
 
 class _StrictModel(BaseModel):
@@ -450,11 +454,9 @@ def _check_kind(
 
 def load_factory_description_markdown(plugin_root: Path) -> str | None:
     """Read a factory plugin's optional root Factory.MD file."""
-    path = plugin_root / FACTORY_DESCRIPTION_FILENAME
+    factory_description_path = plugin_root / FACTORY_DESCRIPTION_FILENAME
     try:
-        file_stat = path.lstat()
-    except FileNotFoundError:
-        return None
+        names = os.listdir(plugin_root)
     except OSError as exc:
         raise FactorySpecError(
             FactorySpecPreflightError(
@@ -464,17 +466,38 @@ def load_factory_description_markdown(plugin_root: Path) -> str | None:
                 hint="Make Factory.MD a readable UTF-8 markdown file.",
             )
         ) from exc
-    if not stat.S_ISREG(file_stat.st_mode):
-        raise FactorySpecError(
-            FactorySpecPreflightError(
-                code="factory_description_unreadable",
-                location=FACTORY_DESCRIPTION_FILENAME,
-                message="Factory.MD exists but is not a regular text file.",
-                hint="Make Factory.MD a readable UTF-8 markdown file.",
-            )
+    # Match the exact name, also on case-insensitive disks.
+    if FACTORY_DESCRIPTION_FILENAME not in names:
+        logger.info(
+            "No %s in the factory plugin; the factory has no description",
+            FACTORY_DESCRIPTION_FILENAME,
         )
+        return None
     try:
-        data = path.read_bytes()
+        file_stat = factory_description_path.lstat()
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise FactorySpecError(
+                FactorySpecPreflightError(
+                    code="factory_description_unreadable",
+                    location=FACTORY_DESCRIPTION_FILENAME,
+                    message="Factory.MD exists but is not a regular text file.",
+                    hint="Make Factory.MD a readable UTF-8 markdown file.",
+                )
+            )
+        if file_stat.st_size > FACTORY_DESCRIPTION_MAX_BYTES:
+            raise FactorySpecError(
+                FactorySpecPreflightError(
+                    code="factory_description_too_large",
+                    location=FACTORY_DESCRIPTION_FILENAME,
+                    message=(
+                        "Factory.MD exceeds the 64 KiB limit "
+                        f"({file_stat.st_size} bytes > "
+                        f"{FACTORY_DESCRIPTION_MAX_BYTES} bytes)."
+                    ),
+                    hint="Shorten Factory.MD to 64 KiB or less.",
+                )
+            )
+        data = factory_description_path.read_bytes()
     except OSError as exc:
         raise FactorySpecError(
             FactorySpecPreflightError(
@@ -484,20 +507,8 @@ def load_factory_description_markdown(plugin_root: Path) -> str | None:
                 hint="Make Factory.MD a readable UTF-8 markdown file.",
             )
         ) from exc
-    if len(data) > FACTORY_DESCRIPTION_MAX_BYTES:
-        raise FactorySpecError(
-            FactorySpecPreflightError(
-                code="factory_description_too_large",
-                location=FACTORY_DESCRIPTION_FILENAME,
-                message=(
-                    "Factory.MD exceeds the 64 KiB limit "
-                    f"({len(data)} bytes > {FACTORY_DESCRIPTION_MAX_BYTES} bytes)."
-                ),
-                hint="Shorten Factory.MD to 64 KiB or less.",
-            )
-        )
     try:
-        return data.decode("utf-8")
+        text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise FactorySpecError(
             FactorySpecPreflightError(
@@ -507,6 +518,32 @@ def load_factory_description_markdown(plugin_root: Path) -> str | None:
                 hint="Save Factory.MD as UTF-8 markdown text.",
             )
         ) from exc
+    # Valid UTF-8, but Postgres text columns cannot store it.
+    if "\x00" in text:
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="factory_description_unreadable",
+                location=FACTORY_DESCRIPTION_FILENAME,
+                message="Factory.MD must not contain NUL characters.",
+                hint="Remove the NUL characters from Factory.MD.",
+            )
+        )
+    return text
+
+
+def _factory_description_name_warnings(plugin_root: Path) -> list[str]:
+    """Warn about files that differ from Factory.MD only in case."""
+    try:
+        names = os.listdir(plugin_root)
+    except OSError:
+        return []
+    return [
+        f"{name} is ignored: the factory description is read only from "
+        f"{FACTORY_DESCRIPTION_FILENAME}, and the name is case-sensitive."
+        for name in sorted(names)
+        if name != FACTORY_DESCRIPTION_FILENAME
+        and name.casefold() == FACTORY_DESCRIPTION_FILENAME.casefold()
+    ]
 
 
 def _fetch_factory(
@@ -911,6 +948,10 @@ async def _fill_response(
         except FactorySpecError as exc:
             description = None
             response.errors += list(exc.errors)
+        if description is None:
+            response.warnings += await asyncio.to_thread(
+                _factory_description_name_warnings, checked.path
+            )
         manifest = _factory_manifest(checked.manifest)
         response.factory = FactoryPluginPreview(
             source=plugin.source,
