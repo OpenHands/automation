@@ -13,8 +13,9 @@ import httpx
 import pytest
 from sqlalchemy import select
 
+from openhands.automation import runtime_policy
 from openhands.automation.backends.cloud import CloudSandboxBackend
-from openhands.automation.config import Settings, clear_config_cache
+from openhands.automation.config import Settings, clear_config_cache, get_config
 from openhands.automation.models import (
     Automation,
     AutomationRun,
@@ -27,6 +28,7 @@ from openhands.automation.utils.agent_server import (
     VerificationResult,
 )
 from openhands.automation.utils.api_key import APIKeyError
+from openhands.automation.utils.timeout import resolve_automation_timeout_seconds
 from openhands.automation.watchdog import (
     PRUNE_BATCH_SIZE,
     _should_cleanup_after_terminal,
@@ -787,6 +789,75 @@ class TestVerifyAndMarkRunStillRunning:
             # Deadline pushed up to one watchdog interval into the future.
             deferred_for = (run.timeout_at - utcnow()).total_seconds()
             assert 0 < deferred_for <= mock_settings.watchdog_interval_seconds
+
+    @pytest.mark.parametrize(
+        ("stored_timeout", "legacy_budget"), [(None, 600), (3600, 1800)]
+    )
+    async def test_unstamped_run_keeps_watchdog_grace_after_policy_refresh(
+        self,
+        async_session_factory,
+        automation_with_run,
+        monkeypatch,
+        stored_timeout,
+        legacy_budget,
+    ):
+        config = get_config()
+        monkeypatch.setattr(config.service, "service_key", "synthetic-key")
+        monkeypatch.setattr(config.sandbox, "default_run_duration", 600)
+        monkeypatch.setattr(config.sandbox, "max_run_duration", 1800)
+        monkeypatch.setattr(
+            runtime_policy, "_policy", runtime_policy.AutomationRuntimePolicy()
+        )
+
+        started_at = utcnow()
+        original_deadline = started_at + timedelta(
+            seconds=legacy_budget + config.sandbox.run_timeout_margin
+        )
+        hard_deadline = started_at + timedelta(
+            seconds=legacy_budget
+            + config.sandbox.sandbox_ready_timeout
+            + config.sandbox.run_timeout_hard_grace
+        )
+        run_id = automation_with_run["run_id"]
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            automation = await session.get(Automation, run.automation_id)
+            automation.timeout = stored_timeout
+            run.started_at = started_at
+            run.timeout_at = original_deadline
+            run.run_metadata = None
+            await session.commit()
+
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"max_run_duration": 60})
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            await runtime_policy.refresh_policy(client, config.service)
+        assert resolve_automation_timeout_seconds(stored_timeout) == 60
+
+        backend = _create_mock_backend(
+            VerificationResult(verified=False, error="Command still running")
+        )
+        with patch("openhands.automation.watchdog.get_backend", return_value=backend):
+            with patch(
+                "openhands.automation.watchdog.utcnow",
+                return_value=original_deadline + timedelta(seconds=300),
+            ):
+                assert await mark_stale_runs(async_session_factory, config.service) == 0
+            backend.cleanup_after_verification.assert_not_awaited()
+            async with async_session_factory() as session:
+                run = await session.get(AutomationRun, run_id)
+                assert run.status == AutomationRunStatus.RUNNING
+
+            with patch(
+                "openhands.automation.watchdog.utcnow",
+                return_value=hard_deadline + timedelta(seconds=1),
+            ):
+                assert await mark_stale_runs(async_session_factory, config.service) == 1
+            backend.cleanup_after_verification.assert_awaited_once()
+            async with async_session_factory() as session:
+                run = await session.get(AutomationRun, run_id)
+                assert run.status == AutomationRunStatus.FAILED
 
     @pytest.mark.asyncio
     async def test_still_running_past_hard_cap_marks_timed_out(
