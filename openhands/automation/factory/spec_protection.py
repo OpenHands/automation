@@ -9,9 +9,6 @@ from fastapi import HTTPException, status
 from openhands.automation.models import Automation, Factory
 
 
-FactorySpecResource = Literal["automation", "factory"]
-
-
 def is_factory_spec_managed_factory(factory: Factory) -> bool:
     return factory.spec_metadata is not None
 
@@ -23,7 +20,9 @@ def is_factory_spec_managed_automation(automation: Automation) -> bool:
     )
 
 
-def _raise_factory_spec_conflict(resource: FactorySpecResource) -> NoReturn:
+def _raise_factory_spec_conflict(
+    resource: Literal["automation", "factory"],
+) -> NoReturn:
     raise HTTPException(
         status_code=status.HTTP_409_CONFLICT,
         detail=(
