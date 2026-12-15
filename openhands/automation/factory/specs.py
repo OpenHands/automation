@@ -21,6 +21,7 @@ from pydantic import (
     ConfigDict,
     Field,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -176,10 +177,10 @@ class FactorySpecInstallRequest(FactorySpecPreflightRequest):
 
     @field_validator("name", "identifier")
     @classmethod
-    def strip_non_blank(cls, value: str) -> str:
+    def strip_non_blank(cls, value: str, info: ValidationInfo) -> str:
         stripped = value.strip()
         if not stripped:
-            raise ValueError("must not be blank")
+            raise ValueError(f"{info.field_name} must not be blank")
         return stripped
 
 

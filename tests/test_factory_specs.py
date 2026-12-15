@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import uuid
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -1281,6 +1282,61 @@ async def test_install_factory_spec_retry_returns_outcome_keys(
     assert retry.status_code == 200, retry.text
     assert retry.json()["factory"] == stored
     assert "prs" in stored["outcome_keys"]
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_telemetry_runs_after_commit_and_flags_first(
+    async_client, async_session_factory, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    _repo, _factory, body = _single_repo_factory(tmp_path)
+    visible_counts: list[int] = []
+
+    async def capture_after_commit(*args, **kwargs):
+        async with async_session_factory() as session:
+            visible_counts.append(
+                await session.scalar(select(func.count()).select_from(Automation)) or 0
+            )
+
+    with patch(
+        "openhands.automation.router.capture_automation_event",
+        new_callable=AsyncMock,
+        side_effect=capture_after_commit,
+    ) as capture:
+        response = await async_client.post(
+            FACTORY_SPEC, json=body, headers=AUTH_HEADERS
+        )
+
+    assert response.status_code == 201, response.text
+    assert visible_counts == [2, 2]
+    properties = [call.kwargs["properties"] for call in capture.call_args_list]
+    assert [item["automation_name"] for item in properties] == [
+        "member-0",
+        "member-1",
+    ]
+    assert [item["is_first_automation_in_org"] for item in properties] == [
+        True,
+        False,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_blank_fields_name_the_field(async_client):
+    response = await async_client.post(
+        FACTORY_SPEC,
+        json={"name": " ", "identifier": " ", "plugin": {"source": "x"}},
+        headers=AUTH_HEADERS,
+    )
+
+    assert response.status_code == 422
+    errors = response.json()["detail"]
+    messages = {tuple(error["loc"]): error["msg"] for error in errors}
+    assert messages[("body", "name")] == "Value error, name must not be blank"
+    assert (
+        messages[("body", "identifier")] == "Value error, identifier must not be blank"
+    )
 
 
 @pytest.mark.asyncio
