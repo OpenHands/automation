@@ -465,24 +465,23 @@ def _factory_description_names(names: Iterable[str]) -> list[str]:
     return sorted(name for name in names if name.casefold() == wanted)
 
 
-def _description_error(
-    code: str, name: str, message: str, hint: str
-) -> FactorySpecError:
-    return FactorySpecError(
-        FactorySpecPreflightError(code=code, location=name, message=message, hint=hint)
-    )
-
-
 def load_factory_description_markdown(plugin_root: Path) -> str | None:
     """Read a factory plugin's optional root FACTORY.md file, in any case."""
     try:
         names = os.listdir(plugin_root)
     except OSError as exc:
-        raise _description_error(
-            "factory_description_unreadable",
-            FACTORY_DESCRIPTION_FILENAME,
-            f"{FACTORY_DESCRIPTION_FILENAME} exists but cannot be inspected.",
-            f"Make {FACTORY_DESCRIPTION_FILENAME} a readable UTF-8 markdown file.",
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="factory_description_unreadable",
+                location=FACTORY_DESCRIPTION_FILENAME,
+                message=(
+                    f"{FACTORY_DESCRIPTION_FILENAME} exists but cannot be inspected."
+                ),
+                hint=(
+                    f"Make {FACTORY_DESCRIPTION_FILENAME} a readable UTF-8 "
+                    "markdown file."
+                ),
+            )
         ) from exc
     candidates = _factory_description_names(names)
     if not candidates:
@@ -496,45 +495,57 @@ def load_factory_description_markdown(plugin_root: Path) -> str | None:
     try:
         file_stat = (plugin_root / name).lstat()
         if not stat.S_ISREG(file_stat.st_mode):
-            raise _description_error(
-                "factory_description_unreadable",
-                name,
-                f"{name} exists but is not a regular text file.",
-                hint,
+            raise FactorySpecError(
+                FactorySpecPreflightError(
+                    code="factory_description_unreadable",
+                    location=name,
+                    message=f"{name} exists but is not a regular text file.",
+                    hint=hint,
+                )
             )
         if file_stat.st_size > FACTORY_DESCRIPTION_MAX_BYTES:
-            raise _description_error(
-                "factory_description_too_large",
-                name,
-                f"{name} exceeds the 64 KiB limit "
-                f"({file_stat.st_size} bytes > "
-                f"{FACTORY_DESCRIPTION_MAX_BYTES} bytes).",
-                f"Shorten {name} to 64 KiB or less.",
+            raise FactorySpecError(
+                FactorySpecPreflightError(
+                    code="factory_description_too_large",
+                    location=name,
+                    message=(
+                        f"{name} exceeds the 64 KiB limit "
+                        f"({file_stat.st_size} bytes > "
+                        f"{FACTORY_DESCRIPTION_MAX_BYTES} bytes)."
+                    ),
+                    hint=f"Shorten {name} to 64 KiB or less.",
+                )
             )
         data = (plugin_root / name).read_bytes()
     except OSError as exc:
-        raise _description_error(
-            "factory_description_unreadable",
-            name,
-            f"{name} exists but cannot be read.",
-            hint,
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="factory_description_unreadable",
+                location=name,
+                message=f"{name} exists but cannot be read.",
+                hint=hint,
+            )
         ) from exc
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise _description_error(
-            "factory_description_unreadable",
-            name,
-            f"{name} must be valid UTF-8 markdown text.",
-            f"Save {name} as UTF-8 markdown text.",
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="factory_description_unreadable",
+                location=name,
+                message=f"{name} must be valid UTF-8 markdown text.",
+                hint=f"Save {name} as UTF-8 markdown text.",
+            )
         ) from exc
     # Valid UTF-8, but Postgres text columns cannot store it.
     if "\x00" in text:
-        raise _description_error(
-            "factory_description_unreadable",
-            name,
-            f"{name} must not contain NUL characters.",
-            f"Remove the NUL characters from {name}.",
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="factory_description_unreadable",
+                location=name,
+                message=f"{name} must not contain NUL characters.",
+                hint=f"Remove the NUL characters from {name}.",
+            )
         )
     return text
 
