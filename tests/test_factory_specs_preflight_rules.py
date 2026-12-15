@@ -458,9 +458,7 @@ async def test_install_and_update_need_the_same_secret_approval(
         # An approval given at install is not reused by a later update.
         update = f"{url}/{installed.json()['factory']['id']}/update/preflight"
         seen = len(server.requests)
-        refused = await async_client.post(
-            update, json={"mode": "repull"}, headers=headers
-        )
+        refused = await async_client.post(update, json={}, headers=headers)
         assert [error["code"] for error in refused.json()["errors"]] == [
             "member_secret_approval_required"
         ]
@@ -468,7 +466,7 @@ async def test_install_and_update_need_the_same_secret_approval(
 
         updated = await async_client.post(
             update,
-            json={"mode": "repull", "approved_secret_sources": [private]},
+            json={"approved_secret_sources": [private]},
             headers=headers,
         )
         assert updated.json()["valid"], updated.text
