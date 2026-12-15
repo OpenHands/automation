@@ -29,6 +29,7 @@ from openhands.automation.models import (
     Factory,
     TarballUpload,
 )
+from openhands.automation.utils import utcnow
 from openhands.automation.utils.change_events import bind_request
 from tests.private_git_server import make_bare_repo
 
@@ -585,6 +586,32 @@ def _single_repo_factory(
     return repo, factory, body
 
 
+async def _install_single_repo_factory(
+    async_client, tmp_path, monkeypatch, *, members=2
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    _repo, _factory, body = _single_repo_factory(tmp_path, members=members)
+    response = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
+    assert response.status_code == 201, response.text
+    return response.json(), body
+
+
+def _factory_spec_conflict_detail() -> str:
+    return (
+        "This automation is managed by a factory spec. "
+        "Update the factory spec instance instead of editing this automation directly."
+    )
+
+
+def _factory_spec_factory_conflict_detail() -> str:
+    return (
+        "This factory is managed by a factory spec. "
+        "Update the factory spec instance instead of editing this factory directly."
+    )
+
+
 CRON_TRIGGER = {"type": "cron", "schedule": "0 9 * * *"}
 
 
@@ -651,6 +678,212 @@ async def test_install_factory_spec_creates_factory_members_and_attribution(
     assert first["factory_spec_metadata"]["plugin"]["same_repository"] is True
     assert await _count(async_session, Factory) == 1
     assert await _count(async_session, Automation) == 2
+
+
+@pytest.mark.asyncio
+async def test_generic_delete_rejects_factory_spec_member(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    payload, _body = await _install_single_repo_factory(
+        async_client, tmp_path, monkeypatch, members=1
+    )
+    automation = payload["automations"][0]
+
+    response = await async_client.delete(f"{BASE}/{automation['id']}")
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == _factory_spec_conflict_detail()
+    row = await async_session.get(Automation, uuid.UUID(automation["id"]))
+    assert row is not None
+    assert row.deleted_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "patch_body",
+    [
+        {"name": "Renamed member"},
+        {"description": "changed"},
+        {"tags": ["changed"]},
+        {"enabled": False},
+        {"factory_id": None},
+        {"plugin": {"source": "changed", "repo_path": "member-0", "ref": "main"}},
+        {"config": {"repository": "Other/repo"}},
+        {"trigger": {"type": "cron", "schedule": "5 9 * * *"}},
+        {"entrypoint": "python changed.py"},
+        {"setup_script_path": "scripts/setup.sh"},
+        {"model": "other-model"},
+        {"agent_profile_id": str(uuid.UUID("00000000-0000-4000-8000-000000000123"))},
+        {"tarball_path": "https://example.com/other.tar.gz"},
+        {"prompt": "changed prompt"},
+    ],
+)
+async def test_generic_patch_rejects_any_factory_spec_member_field(
+    async_client, tmp_path, monkeypatch, patch_body
+):
+    payload, _body = await _install_single_repo_factory(
+        async_client, tmp_path, monkeypatch, members=1
+    )
+    automation = payload["automations"][0]
+
+    response = await async_client.patch(f"{BASE}/{automation['id']}", json=patch_body)
+
+    assert response.status_code == 409, (patch_body, response.text)
+    assert response.json()["detail"] == _factory_spec_conflict_detail()
+
+
+@pytest.mark.asyncio
+async def test_generic_patch_rejects_factory_spec_member_move(
+    async_client, tmp_path, monkeypatch
+):
+    payload, _body = await _install_single_repo_factory(
+        async_client, tmp_path, monkeypatch, members=1
+    )
+    other_factory = await async_client.post(
+        f"{BASE}/factories", json={"name": "Other factory"}
+    )
+    assert other_factory.status_code == 201, other_factory.text
+    automation = payload["automations"][0]
+
+    response = await async_client.patch(
+        f"{BASE}/{automation['id']}",
+        json={"factory_id": other_factory.json()["id"]},
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == _factory_spec_conflict_detail()
+
+
+@pytest.mark.asyncio
+async def test_spec_member_creator_without_manage_gets_conflict_for_protected_edit(
+    readonly_client, async_session
+):
+    identifier = "openhands-pr-review-factory"
+    factory = Factory(
+        org_id=uuid.UUID("87654321-4321-8765-4321-876543218765"),
+        name="Spec factory",
+        spec_identifier=identifier,
+        spec_metadata={"kind": "factory_spec", "identifier": identifier},
+    )
+    async_session.add(factory)
+    await async_session.flush()
+    automation = Automation(
+        user_id=uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        created_by_user_id=uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        org_id=uuid.UUID("87654321-4321-8765-4321-876543218765"),
+        name="Member",
+        trigger={"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+        tarball_path="plugin-spec://runtime",
+        entrypoint="python main.py",
+        factory_id=factory.id,
+        factory_spec_member_id="member-0",
+        factory_spec_metadata={"identifier": identifier, "trigger": {}},
+    )
+    async_session.add(automation)
+    await async_session.commit()
+
+    response = await readonly_client.patch(
+        f"{BASE}/{automation.id}", json={"factory_id": None}
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == _factory_spec_conflict_detail()
+
+
+@pytest.mark.asyncio
+async def test_generic_patch_rejects_noop_factory_spec_member_edits(
+    async_client, tmp_path, monkeypatch
+):
+    payload, _body = await _install_single_repo_factory(
+        async_client, tmp_path, monkeypatch, members=1
+    )
+    automation = payload["automations"][0]
+
+    response = await async_client.patch(
+        f"{BASE}/{automation['id']}",
+        json={
+            "factory_id": automation["factory_id"],
+            "trigger": automation["trigger"],
+        },
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == _factory_spec_conflict_detail()
+
+
+@pytest.mark.asyncio
+async def test_generic_patch_still_allows_non_spec_managed_detach_and_runtime_edit(
+    async_client,
+):
+    factory = await async_client.post(f"{BASE}/factories", json={"name": "Plain"})
+    assert factory.status_code == 201, factory.text
+    automation = await async_client.post(
+        BASE,
+        json={
+            "name": "Plain automation",
+            "trigger": {"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+            "tarball_path": "https://example.com/automation.tar.gz",
+            "entrypoint": "python main.py",
+            "factory_id": factory.json()["id"],
+        },
+    )
+    assert automation.status_code == 201, automation.text
+
+    response = await async_client.patch(
+        f"{BASE}/{automation.json()['id']}",
+        json={"factory_id": None, "entrypoint": "python changed.py"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["factory_id"] is None
+    assert response.json()["entrypoint"] == "python changed.py"
+
+
+@pytest.mark.asyncio
+async def test_generic_factory_delete_rejects_spec_managed_factory(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    payload, _body = await _install_single_repo_factory(
+        async_client, tmp_path, monkeypatch, members=1
+    )
+    automation_id = uuid.UUID(payload["automations"][0]["id"])
+    automation = await async_session.get(Automation, automation_id)
+    assert automation is not None
+    automation.deleted_at = utcnow()
+    await async_session.commit()
+
+    response = await async_client.delete(f"{BASE}/factories/{payload['factory']['id']}")
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == _factory_spec_factory_conflict_detail()
+    await async_session.refresh(automation)
+    assert automation.factory_id == uuid.UUID(payload["factory"]["id"])
+
+
+@pytest.mark.asyncio
+async def test_generic_factory_operations_reject_spec_managed_factory(
+    async_client, tmp_path, monkeypatch
+):
+    payload, _body = await _install_single_repo_factory(
+        async_client, tmp_path, monkeypatch, members=1
+    )
+    factory_id = payload["factory"]["id"]
+
+    responses = [
+        await async_client.patch(
+            f"{BASE}/factories/{factory_id}", json={"name": "Renamed factory"}
+        ),
+        await async_client.put(
+            f"{BASE}/factories/{factory_id}/outcome-keys/prs",
+            json={"type": "number"},
+        ),
+        await async_client.delete(f"{BASE}/factories/{factory_id}/outcome-keys/prs"),
+        await async_client.delete(f"{BASE}/factories/{factory_id}"),
+    ]
+
+    for response in responses:
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"] == _factory_spec_factory_conflict_detail()
 
 
 @pytest.mark.asyncio
@@ -789,7 +1022,7 @@ async def test_install_factory_spec_edited_local_folder_conflicts(
 
 @pytest.mark.asyncio
 async def test_install_factory_spec_retry_returns_outcome_keys(
-    async_client, tmp_path, monkeypatch
+    async_client, async_session, tmp_path, monkeypatch
 ):
     monkeypatch.setattr(
         "openhands.automation.router._allow_local_plugin_sources", lambda: True
@@ -797,10 +1030,10 @@ async def test_install_factory_spec_retry_returns_outcome_keys(
     _repo, _factory, body = _single_repo_factory(tmp_path, members=1)
     first = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
     url = f"{BASE}/factories/{first.json()['factory']['id']}"
-    added = await async_client.put(
-        f"{url}/outcome-keys/prs", json={"type": "number"}, headers=AUTH_HEADERS
-    )
-    assert added.status_code == 200, added.text
+    factory = await async_session.get(Factory, uuid.UUID(first.json()["factory"]["id"]))
+    assert factory is not None
+    factory.outcome_keys = {"prs": {"type": "number"}}
+    await async_session.commit()
 
     retry = await async_client.post(FACTORY_SPEC, json=body, headers=AUTH_HEADERS)
 
