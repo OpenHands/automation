@@ -934,6 +934,7 @@ _CHANGE_LABELS = {
     "requested_ref": "requested ref",
     "resolved_sha": "resolved commit",
     "rendered_config": "rendered config",
+    "outcome_stream_name": "outcome stream name",
     "runtime_requirements": "runtime requirements",
 }
 
@@ -986,6 +987,8 @@ def _factory_automation_change(
     target_trigger = target.trigger.model_dump() if target.trigger else None
     if metadata.get("trigger") != target_trigger:
         changed.append("trigger")
+    if automation.outcome_stream_name != target.manifest.outcome_stream_name:
+        changed.append("outcome_stream_name")
     # Members installed before the runtime was recorded have nothing to compare.
     installed_runtime = metadata.get("runtime")
     warnings = (
@@ -1560,6 +1563,7 @@ def _plugin_runtime_fields(
             "config": plugin_config,
             **pins,
         },
+        "outcome_stream_name": manifest.outcome_stream_name,
         "manifest": manifest,
         "model": model,
         "agent_profile_id": agent_profile_id,
@@ -2058,13 +2062,14 @@ async def update_automation(
         plugin_source = AutomationPluginSource.model_validate(
             auto.plugin_spec["plugin"]
         )
-        resolved_config, _, _, _ = await _fetch_validated_plugin_manifest(
+        resolved_config, manifest, _, _ = await _fetch_validated_plugin_manifest(
             plugin_source,
             requested_config,
             _plugin_secrets_for(request, auto.user_id, auto.org_id),
         )
         # A config edit must not repin code or change the selected profiles.
         update_data["plugin_spec"] = {**auto.plugin_spec, "config": resolved_config}
+        update_data["outcome_stream_name"] = manifest.outcome_stream_name
 
     # Handle trigger field mapping (only if trigger has a real value)
     if body.trigger is not None:
@@ -2384,6 +2389,7 @@ async def _pin_plugins_for_run_as_change(
             pinned_required_plugins=required_plugins,
         )
         auto.plugin_spec = runtime_fields["plugin_spec"]
+        auto.outcome_stream_name = runtime_fields["outcome_stream_name"]
         auto.entrypoint = runtime_fields["entrypoint"]
         auto.setup_script_path = runtime_fields["setup_script_path"]
     elif (auto.preset_metadata or {}).get("preset_type") == "plugin":

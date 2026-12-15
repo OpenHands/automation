@@ -87,6 +87,33 @@ async def test_a_later_total_replaces_an_earlier_one_for_the_same_period(
     }
 
 
+async def test_a_later_total_replaces_an_earlier_one_after_a_stream_rename(
+    async_client, async_session, world
+):
+    factory, automation, _ = world
+    for stream, value in [(None, 10), ("code-review", 11), ("security", 12)]:
+        automation.outcome_stream_name = stream
+        await async_session.commit()
+        response = await submit(
+            async_client, automation, payload={"merged": value}, period="2025-W48"
+        )
+        assert response.status_code == 201, response.text
+
+    sums = {
+        stream: await aggregate(async_client, factory, "merged", **filters)
+        for stream, filters in [
+            ("all", {}),
+            ("code-review", {"stream_name": "code-review"}),
+            ("security", {"stream_name": "security"}),
+        ]
+    }
+    assert {s: (v["value"], v["count"]) for s, v in sums.items()} == {
+        "all": (12, 1),
+        "code-review": (None, 0),
+        "security": (12, 1),
+    }
+
+
 async def test_a_period_counts_at_its_start_whatever_the_window_and_the_run_time(
     async_client, world
 ):

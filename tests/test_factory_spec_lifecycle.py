@@ -11,7 +11,7 @@ from openhands.automation.factory.specs import (
     FactorySpecPreflightError,
     FactorySpecPreflightResponse,
 )
-from openhands.automation.models import Automation, Factory
+from openhands.automation.models import Automation, AutomationOutcomeValue, Factory
 from openhands.automation.schemas import CronTrigger
 
 
@@ -52,7 +52,9 @@ def _runtime(*, secret: str | None = None) -> dict[str, Any]:
     }
 
 
-def _automation_manifest(name: str, *, secret: str | None = None) -> dict[str, Any]:
+def _automation_manifest(
+    name: str, *, secret: str | None = None, stream_name: str | None = None
+) -> dict[str, Any]:
     runtime: dict[str, Any] = {"llm_profile": {"required": False}}
     if secret is not None:
         runtime["agent_profile"] = {
@@ -62,7 +64,7 @@ def _automation_manifest(name: str, *, secret: str | None = None) -> dict[str, A
             "allowed_mcp_server_refs": ["github"],
             "allowed_secret_refs": [secret],
         }
-    return {
+    manifest = {
         "name": name,
         "description": f"{name} automation",
         "schema_version": "openhands.automation.plugin.v1",
@@ -70,6 +72,9 @@ def _automation_manifest(name: str, *, secret: str | None = None) -> dict[str, A
         "runtime": runtime,
         "config_schema": {"type": "object"},
     }
+    if stream_name is not None:
+        manifest["outcomes"] = {"stream_name": stream_name}
+    return manifest
 
 
 def _factory_automation_preview(
@@ -82,6 +87,7 @@ def _factory_automation_preview(
     config: dict[str, Any] | None = None,
     schedule: str = "0 9 * * *",
     secret: str | None = None,
+    stream_name: str | None = None,
 ) -> dict[str, Any]:
     return {
         "id": factory_automation_key,
@@ -92,7 +98,9 @@ def _factory_automation_preview(
             "resolved_ref": resolved_ref,
             "same_repository": source == "github:OpenHands/extensions",
         },
-        "manifest": _automation_manifest(factory_automation_key, secret=secret),
+        "manifest": _automation_manifest(
+            factory_automation_key, secret=secret, stream_name=stream_name
+        ),
         "config": config or {"repository": "OpenHands/automation"},
         "trigger": _trigger(schedule),
         "runtime": _runtime(secret=secret),
@@ -156,8 +164,11 @@ def _factory_automation_metadata(
     config: dict[str, Any] | None = None,
     schedule: str = "0 9 * * *",
     secret: str | None = None,
+    stream_name: str | None = None,
 ) -> dict[str, Any]:
-    manifest = _automation_manifest(factory_automation_key, secret=secret)
+    manifest = _automation_manifest(
+        factory_automation_key, secret=secret, stream_name=stream_name
+    )
     return {
         "kind": "factory_spec_automation",
         "identifier": "factory-instance",
@@ -203,6 +214,7 @@ def _automation_row(
         factory_id=factory_id,
         factory_spec_automation_key=factory_automation_key,
         factory_spec_metadata=metadata,
+        outcome_stream_name=metadata["manifest"].get("outcomes", {}).get("stream_name"),
     )
 
 
@@ -276,6 +288,7 @@ def _install_fake_runtime(
                 "tarball_path": "plugin-spec://runtime",
                 "setup_script_path": None,
                 "entrypoint": "python main.py",
+                "outcome_stream_name": member.manifest.outcome_stream_name,
             },
             trigger,
             None,
@@ -443,6 +456,56 @@ async def test_update_apply_requires_destructive_confirmation_and_then_applies(
     assert second.status_code == 200, second.text
     assert second.json()["summary"]["updated"] == 0
     assert second.json()["summary"]["destructive"] == 0
+
+
+@pytest.mark.asyncio
+async def test_update_apply_refreshes_stream_names_and_preserves_historic_facts(
+    async_client, async_session, monkeypatch
+):
+    factory, automations = await _seed_factory(
+        async_session, {"review": {"stream_name": "code-review"}}
+    )
+    historic = AutomationOutcomeValue(
+        org_id=ORG_ID,
+        factory_id=factory.id,
+        automation_id=automations["review"].id,
+        source="user",
+        key="reviews_posted",
+        stream_name="code-review",
+        value_type="number",
+        numeric_value=1.0,
+    )
+    async_session.add(historic)
+    await async_session.commit()
+    target = _preflight_response(
+        [
+            _factory_automation_preview(
+                "review", resolved_ref="sha-old", stream_name="security-review"
+            ),
+            _factory_automation_preview(
+                "triage", resolved_ref="sha-add", stream_name="triage"
+            ),
+        ]
+    )
+    _install_fake_preflight(monkeypatch, target)
+    _install_fake_runtime(monkeypatch)
+
+    preview = await _preview(async_client, factory.id)
+    review = next(
+        c for c in preview["changes"] if c["factory_automation_key"] == "review"
+    )
+    assert review["changed_fields"] == ["outcome_stream_name"]
+    response = await _update(async_client, factory.id)
+
+    assert response.status_code == 200, response.text
+    rows = list(await async_session.scalars(select(Automation)))
+    live = {
+        row.factory_spec_automation_key: row for row in rows if row.deleted_at is None
+    }
+    assert live["review"].outcome_stream_name == "security-review"
+    assert live["triage"].outcome_stream_name == "triage"
+    await async_session.refresh(historic)
+    assert historic.stream_name == "code-review"
 
 
 @pytest.mark.asyncio

@@ -92,6 +92,7 @@ class OutcomeValueResponse(BaseModel):
     run_id: uuid.UUID | None = None
     source: str
     key: str
+    stream_name: str | None = None
     value_type: str
     numeric_value: float | None = None
     text_value: str | None = None

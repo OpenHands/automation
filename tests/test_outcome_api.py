@@ -34,12 +34,13 @@ def outcome_auth(mock_authenticated_user, monkeypatch):
     clear_config_cache()
 
 
-async def make_automation(session, user, *, factory=None):
+async def make_automation(session, user, *, factory=None, outcome_stream_name=None):
     automation = Automation(
         user_id=user.user_id,
         org_id=user.org_id,
         name="Outcomes",
         factory_id=factory.id if factory else None,
+        outcome_stream_name=outcome_stream_name,
         trigger={"type": "cron", "schedule": "0 9 * * *"},
         tarball_path="s3://bucket/code.tar.gz",
         entrypoint="python3 main.py",
@@ -116,6 +117,140 @@ async def test_factory_writes_validate_registry_and_keep_history(
     assert (await async_client.get(f"{reads}/values")).status_code == 404
 
 
+async def test_outcome_stream_names_are_attached_filtered_and_historical(
+    async_client, async_session, mock_authenticated_user, outcome_auth
+):
+    factory = Factory(
+        org_id=mock_authenticated_user.org_id,
+        name="Review factory",
+        outcome_keys={"reviews_posted": {"type": "number"}},
+    )
+    async_session.add(factory)
+    await async_session.commit()
+    first = await make_automation(
+        async_session,
+        mock_authenticated_user,
+        factory=factory,
+        outcome_stream_name="code-review",
+    )
+    second = await make_automation(
+        async_session,
+        mock_authenticated_user,
+        factory=factory,
+        outcome_stream_name="code-review",
+    )
+    unstreamed = await make_automation(
+        async_session, mock_authenticated_user, factory=factory
+    )
+    url = "/api/automation/v1/outcomes"
+
+    for automation, body in (
+        (first, {"values": [{"key": "reviews_posted", "type": "number", "value": 1}]}),
+        (second, {"payload": {"reviews_posted": 2}}),
+        (unstreamed, {"payload": {"reviews_posted": 10}}),
+    ):
+        response = await async_client.post(
+            url, params={"automation_id": str(automation.id)}, json=body
+        )
+        assert response.status_code == 201, response.text
+
+    rejected = await async_client.post(
+        url,
+        params={"automation_id": str(first.id)},
+        json={
+            "values": [{"key": "reviews_posted", "type": "number", "value": 1}],
+            "stream_name": "caller-injected",
+        },
+    )
+    assert rejected.status_code == 422, rejected.text
+
+    reads = f"/api/automation/v1/factories/{factory.id}/outcomes"
+    filtered = await async_client.get(
+        f"{reads}/values",
+        params={"key": "reviews_posted", "stream_name": "code-review"},
+    )
+    assert filtered.status_code == 200, filtered.text
+    filtered_body = filtered.json()
+    assert filtered_body["total"] == 2
+    assert {value["automation_id"] for value in filtered_body["values"]} == {
+        str(first.id),
+        str(second.id),
+    }
+    assert {value["stream_name"] for value in filtered_body["values"]} == {
+        "code-review"
+    }
+
+    aggregate = await async_client.get(
+        f"{reads}/aggregate",
+        params={
+            "key": "reviews_posted",
+            "operation": "sum",
+            "stream_name": "code-review",
+        },
+    )
+    assert aggregate.status_code == 200, aggregate.text
+    assert aggregate.json()["value"] == 3
+    assert aggregate.json()["count"] == 2
+
+    all_values = await async_client.get(
+        f"{reads}/values", params={"key": "reviews_posted"}
+    )
+    assert all_values.status_code == 200, all_values.text
+    assert all_values.json()["total"] == 3
+    assert {value["stream_name"] for value in all_values.json()["values"]} == {
+        "code-review",
+        None,
+    }
+    all_aggregate = await async_client.get(
+        f"{reads}/aggregate",
+        params={"key": "reviews_posted", "operation": "sum"},
+    )
+    assert all_aggregate.json()["value"] == 13
+
+    no_match = await async_client.get(
+        f"{reads}/values",
+        params={"key": "reviews_posted", "stream_name": "security-review"},
+    )
+    assert no_match.status_code == 200, no_match.text
+    assert no_match.json() == {"values": [], "total": 0}
+    for route, extra in (
+        ("values", {}),
+        ("aggregate", {"key": "reviews_posted", "operation": "sum"}),
+    ):
+        invalid = await async_client.get(
+            f"{reads}/{route}", params={**extra, "stream_name": "Bad Stream"}
+        )
+        assert invalid.status_code == 422, invalid.text
+
+    first.outcome_stream_name = "security-review"
+    await async_session.commit()
+    response = await async_client.post(
+        url,
+        params={"automation_id": str(first.id)},
+        json={"payload": {"reviews_posted": 4}},
+    )
+    assert response.status_code == 201, response.text
+    first.outcome_stream_name = None
+    await async_session.commit()
+    response = await async_client.post(
+        url,
+        params={"automation_id": str(first.id)},
+        json={"payload": {"reviews_posted": 5}},
+    )
+    assert response.status_code == 201, response.text
+
+    history = await async_client.get(
+        f"{reads}/values",
+        params={"key": "reviews_posted", "automation_id": str(first.id)},
+    )
+    assert history.status_code == 200, history.text
+    assert [value["stream_name"] for value in reversed(history.json()["values"])] == [
+        "code-review",
+        "security-review",
+        None,
+    ]
+
+
 async def test_run_token_cannot_impersonate_or_submit_without_factory(
     async_client, async_session, mock_authenticated_user, monkeypatch
 ):
@@ -134,7 +269,10 @@ async def test_run_token_cannot_impersonate_or_submit_without_factory(
     async_session.add(factory)
     await async_session.commit()
     automation = await make_automation(
-        async_session, mock_authenticated_user, factory=factory
+        async_session,
+        mock_authenticated_user,
+        factory=factory,
+        outcome_stream_name="code-review",
     )
     run = AutomationRun(automation_id=automation.id, status=AutomationRunStatus.RUNNING)
     async_session.add(run)
@@ -151,6 +289,7 @@ async def test_run_token_cannot_impersonate_or_submit_without_factory(
         assert response.status_code == 201, response.text
         stored = await async_session.scalar(select(AutomationOutcomeValue))
         assert stored.source == "agent" and stored.run_id == run.id
+        assert stored.stream_name == "code-review"
         response = await async_client.post(
             url,
             json={**body, "run_id": str(uuid.uuid4())},
