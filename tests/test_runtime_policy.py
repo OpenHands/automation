@@ -156,13 +156,12 @@ async def test_discovers_policy_after_enterprise_upgrades_without_worker_restart
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: next(responses))
     ) as client:
-        fallback_maximum = 86_400 if explicit_opt_in else 90_000
         for expected_maximum, expected_default in (
-            (fallback_maximum, 600),
-            (fallback_maximum, 600),
+            (90_000, 600),
+            (90_000, 600),
             (86_400, 900),
             (86_400, 900),
-            (fallback_maximum, 600),
+            (90_000, 600),
         ):
             await runtime_policy.refresh_policy(client, settings)
             assert get_max_automation_timeout_seconds() == expected_maximum

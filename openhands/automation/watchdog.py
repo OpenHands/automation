@@ -62,6 +62,7 @@ from openhands.automation.utils.run_status_detail import (
 )
 from openhands.automation.utils.sandbox import pause_sandbox
 from openhands.automation.utils.time import ensure_utc, utcnow
+from openhands.automation.utils.timeout import resolve_deployment_timeout_seconds
 from openhands.automation.utils.transient import classify_httpx_transient_error
 from openhands.automation.utils.unhealthy import (
     maybe_disable_unhealthy_automation_after_run,
@@ -139,12 +140,8 @@ async def _defer_still_running(
         # Older dispatchers and dispatchers with policy disabled kept the
         # deployment budget without stamping it. A policy learned later must
         # not retroactively change their watchdog grace period.
-        automation_timeout = await _get_automation_timeout(session, run)
-        effective_timeout = min(
-            automation_timeout
-            if automation_timeout is not None
-            else sandbox_cfg.default_run_duration,
-            sandbox_cfg.max_run_duration,
+        effective_timeout = resolve_deployment_timeout_seconds(
+            await _get_automation_timeout(session, run)
         )
     anchor = ensure_utc(run.started_at or run.created_at)
     hard_deadline = anchor + timedelta(

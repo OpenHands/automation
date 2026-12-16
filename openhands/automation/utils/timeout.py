@@ -83,12 +83,21 @@ def default_automation_timeout(timeout: int | None) -> int:
     return validated_timeout
 
 
+def resolve_deployment_timeout_seconds(timeout: int | None) -> int:
+    """Resolve a run budget using deployment settings."""
+    sandbox = get_config().sandbox
+    effective_timeout = timeout if timeout is not None else sandbox.default_run_duration
+    return min(effective_timeout, sandbox.max_run_duration)
+
+
 def resolve_automation_timeout_seconds(timeout: int | None) -> int:
     """Return the effective run timeout in seconds.
 
     ``None`` preserves the configured service default, while explicit user values
     are capped by the configured public API limit as a defense in depth.
     """
+    if not runtime_policy_applies():
+        return resolve_deployment_timeout_seconds(timeout)
     effective_timeout = (
         timeout if timeout is not None else get_default_automation_timeout_seconds()
     )

@@ -37,13 +37,7 @@ _endpoint_missing = False
 
 
 def runtime_policy_applies() -> bool:
-    settings = get_config().service
-    # Explicit opt-ins already used the policy's safety ceilings when empty.
-    # Automatic discovery preserves deployment-only behavior until it has data.
-    return settings.uses_runtime_timeout_policy and (
-        _policy.has_overrides
-        or "runtime_timeout_policy_enabled" in settings.model_fields_set
-    )
+    return get_config().service.uses_runtime_timeout_policy and _policy.has_overrides
 
 
 def runtime_setting(
