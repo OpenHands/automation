@@ -1,14 +1,14 @@
 """Automation timeout policy helpers."""
 
 from openhands.automation.config import get_config
-from openhands.automation.runtime_policy import runtime_setting
+from openhands.automation.runtime_policy import runtime_policy_applies, runtime_setting
 from openhands.automation.utils.kv import KV_TOKEN_EXPIRATION_HOURS
 
 
 def get_default_automation_timeout_seconds() -> int:
     """Return the configured default run timeout in seconds."""
     config = get_config()
-    if not config.service.uses_runtime_timeout_policy:
+    if not runtime_policy_applies():
         return config.sandbox.default_run_duration
     default = runtime_setting(
         "default_run_duration", config.sandbox.default_run_duration
@@ -20,7 +20,7 @@ def get_max_automation_timeout_seconds() -> int:
     """Return the configured maximum user-provided run timeout in seconds."""
     config = get_config()
     deployment_max = config.sandbox.max_run_duration
-    if not config.service.uses_runtime_timeout_policy:
+    if not runtime_policy_applies():
         return deployment_max
 
     # The remote policy may tighten the deployment limit. The factory token
@@ -83,12 +83,21 @@ def default_automation_timeout(timeout: int | None) -> int:
     return validated_timeout
 
 
+def resolve_deployment_timeout_seconds(timeout: int | None) -> int:
+    """Resolve a run budget using deployment settings."""
+    sandbox = get_config().sandbox
+    effective_timeout = timeout if timeout is not None else sandbox.default_run_duration
+    return min(effective_timeout, sandbox.max_run_duration)
+
+
 def resolve_automation_timeout_seconds(timeout: int | None) -> int:
     """Return the effective run timeout in seconds.
 
     ``None`` preserves the configured service default, while explicit user values
     are capped by the configured public API limit as a defense in depth.
     """
+    if not runtime_policy_applies():
+        return resolve_deployment_timeout_seconds(timeout)
     effective_timeout = (
         timeout if timeout is not None else get_default_automation_timeout_seconds()
     )

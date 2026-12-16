@@ -118,6 +118,58 @@ async def test_service_policy_stays_within_runtime_limits(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_opt_in", [False, True])
+async def test_discovers_policy_after_enterprise_upgrades_without_worker_restart(
+    monkeypatch,
+    explicit_opt_in,
+):
+    monkeypatch.delenv("AUTOMATION_RUNTIME_TIMEOUT_POLICY_ENABLED", raising=False)
+    if explicit_opt_in:
+        monkeypatch.setenv("AUTOMATION_RUNTIME_TIMEOUT_POLICY_ENABLED", "true")
+    settings = ServiceSettings(
+        openhands_api_base_url="https://enterprise.example",
+        service_key="synthetic-key",
+        factory_token_ttl_seconds=90_000,
+    )
+    sandbox = get_config().sandbox.model_copy(
+        update={"max_run_duration": 90_000, "default_run_duration": 600}
+    )
+    config = SimpleNamespace(service=settings, sandbox=sandbox)
+    monkeypatch.setattr(runtime_policy, "get_config", lambda: config)
+    monkeypatch.setattr(timeout, "get_config", lambda: config)
+    monkeypatch.setattr(
+        runtime_policy, "_policy", runtime_policy.AutomationRuntimePolicy()
+    )
+    monkeypatch.setattr(runtime_policy, "_endpoint_missing", False)
+    responses = iter(
+        [
+            httpx.Response(404),
+            httpx.Response(200, json={}),
+            httpx.Response(
+                200, json={"max_run_duration": 90_000, "default_run_duration": 900}
+            ),
+            httpx.Response(503),
+            httpx.Response(200, json={}),
+        ]
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: next(responses))
+    ) as client:
+        for expected_maximum, expected_default in (
+            (90_000, 600),
+            (90_000, 600),
+            (86_400, 900),
+            (86_400, 900),
+            (90_000, 600),
+        ):
+            await runtime_policy.refresh_policy(client, settings)
+            assert get_max_automation_timeout_seconds() == expected_maximum
+            assert default_automation_timeout(None) == expected_default
+            assert resolve_automation_timeout_seconds(90_000) == expected_maximum
+
+
+@pytest.mark.asyncio
 async def test_transport_fault_retains_policy_until_enterprise_clears_it(monkeypatch):
     monkeypatch.setattr(
         runtime_policy,
