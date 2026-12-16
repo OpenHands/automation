@@ -146,9 +146,7 @@ def _stored_definition(definition: OutcomeKeyDefinition) -> dict[str, Any]:
 
 
 def _same_meaning(a: OutcomeKeyDefinition, b: OutcomeKeyDefinition) -> bool:
-    return a.model_copy(update={"contract": 0}) == b.model_copy(
-        update={"contract": 0}
-    )
+    return a.model_copy(update={"contract": 0}) == b.model_copy(update={"contract": 0})
 
 
 def _checked_outcome_key(key: str) -> str:
