@@ -24,7 +24,7 @@ from openhands.automation.factory.spec_protection import (
     assert_direct_factory_edit_allowed,
 )
 from openhands.automation.models import Automation, AutomationOutcomeValue, Factory
-from openhands.automation.outcome_key_registry import OutcomeKeys
+from openhands.automation.outcome_key_registry import read_outcome_keys
 from openhands.automation.outcome_values import MAX_OUTCOME_KEYS, validate_outcome_key
 from openhands.automation.schemas import (
     FactoryCreate,
@@ -63,7 +63,7 @@ async def _count_live(session: AsyncSession, factory_id: uuid.UUID) -> int:
 
 
 def factory_response(factory: Factory, automation_count: int) -> FactoryResponse:
-    outcome_keys = OutcomeKeys.read(factory.outcome_keys)
+    outcome_keys, unsupported_outcome_keys = read_outcome_keys(factory.outcome_keys)
     return FactoryResponse(
         id=factory.id,
         name=factory.name,
@@ -71,8 +71,8 @@ def factory_response(factory: Factory, automation_count: int) -> FactoryResponse
         spec_identifier=factory.spec_identifier,
         spec_metadata=factory.spec_metadata,
         spec_managed=factory.spec_metadata is not None,
-        outcome_keys=outcome_keys.supported,
-        unsupported_outcome_keys=outcome_keys.unsupported,
+        outcome_keys=outcome_keys,
+        unsupported_outcome_keys=unsupported_outcome_keys,
         automation_count=automation_count,
         created_at=factory.created_at,
         updated_at=factory.updated_at,
@@ -315,7 +315,7 @@ async def get_factory_outcome_keys(
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> dict[str, OutcomeKeyDefinition]:
     factory = await get_org_factory(session, user.org_id, factory_id)
-    return OutcomeKeys.read(factory.outcome_keys).supported
+    return read_outcome_keys(factory.outcome_keys)[0]
 
 
 @router.put("/{factory_id}/outcome-keys/{key}")
@@ -330,9 +330,7 @@ async def put_factory_outcome_key(
     factory = await get_org_factory(session, user.org_id, factory_id, lock="update")
     assert_direct_factory_edit_allowed(factory)
     keys = _outcome_keys(factory)
-    current = (
-        OutcomeKeys.read({key: keys[key]}).supported.get(key) if key in keys else None
-    )
+    current = read_outcome_keys({key: keys[key]})[0].get(key) if key in keys else None
     unreadable = key in keys and current is None
     if (
         unreadable or (current is not None and current != data)

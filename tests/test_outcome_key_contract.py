@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from openhands.automation.models import AutomationOutcomeValue, Factory
-from openhands.automation.outcome_key_registry import OutcomeKeys
+from openhands.automation.outcome_key_registry import read_outcome_keys
 from openhands.automation.schemas import OutcomeKeyDefinition
 from tests.test_outcome_api import make_automation, outcome_auth  # noqa: F401
 
@@ -32,12 +32,11 @@ STORED_SHAPES = {
         "columns": [{"name": "pr", "type": "string"}],
     },
 }
-# Each entry: the stored key, and the contract it is reported with.
 UNSUPPORTED = {
-    "a field this release does not know": ({"type": "number", "kind": "level"}, 0),
-    "a later contract": ({"type": "number", "contract": 1}, 1),
-    "a contract that is not an integer": ({"type": "number", "contract": "v2"}, None),
-    "a type this release does not know": ({"type": "money"}, 0),
+    "a field this release does not know": {"type": "number", "kind": "level"},
+    "an explicit contract": {"type": "number", "contract": 1},
+    "contract 0 spelled out": {"type": "number", "contract": 0},
+    "a type this release does not know": {"type": "money"},
 }
 
 
@@ -72,34 +71,29 @@ def test_the_key_schema_matches_its_snapshot():
 
 @pytest.mark.parametrize("shape", STORED_SHAPES.values(), ids=STORED_SHAPES.keys())
 def test_every_stored_shape_is_still_read(shape):
-    keys = OutcomeKeys.read({"k": shape})
-    assert list(keys.supported) == ["k"]
-    assert keys.unsupported == []
-    assert keys.supported["k"].contract == 0
-    assert "contract" not in keys.supported["k"].model_dump(
+    supported, unsupported = read_outcome_keys({"k": shape})
+    assert list(supported) == ["k"]
+    assert unsupported == []
+    assert supported["k"].contract is None
+    assert "contract" not in supported["k"].model_dump(
         by_alias=True, exclude_defaults=True
     )
 
 
-@pytest.mark.parametrize(
-    ("stored", "contract"), UNSUPPORTED.values(), ids=UNSUPPORTED.keys()
-)
-def test_a_key_this_release_cannot_read_is_reported_not_raised(stored, contract):
-    keys = OutcomeKeys.read({"good": {"type": "number"}, "bad": stored})
-    assert list(keys.supported) == ["good"]
-    assert [item.key for item in keys.unsupported] == ["bad"]
-    assert keys.unsupported[0].contract == contract
-    assert keys.unsupported[0].reason
+@pytest.mark.parametrize("stored", UNSUPPORTED.values(), ids=UNSUPPORTED.keys())
+def test_a_key_this_release_cannot_read_is_reported_not_raised(stored):
+    supported, unsupported = read_outcome_keys(
+        {"good": {"type": "number"}, "bad": stored}
+    )
+    assert list(supported) == ["good"]
+    assert [item.key for item in unsupported] == ["bad"]
+    assert unsupported[0].reason
 
 
-@pytest.mark.parametrize(
-    "stored", [{"type": "number"}, {"type": "number", "contract": 0}]
-)
-def test_contract_0_is_stored_as_no_field(stored):
-    key = OutcomeKeyDefinition.model_validate(stored)
-    assert key.contract == 0
-    assert key.model_dump(by_alias=True, exclude_defaults=True) == {"type": "number"}
-    assert OutcomeKeyDefinition.model_fields["contract"].default == 0
+def test_the_marker_survives_a_stored_round_trip_only_when_it_is_set():
+    plain = OutcomeKeyDefinition.model_validate({"type": "number"})
+    assert plain.model_dump(by_alias=True, exclude_defaults=True) == {"type": "number"}
+    assert OutcomeKeyDefinition.model_fields["contract"].default is None
 
 
 @pytest.fixture
@@ -132,7 +126,7 @@ async def test_one_unreadable_key_does_not_break_factory_reads(async_client, wor
         item["key"]: item["contract"] for item in body["unsupported_outcome_keys"]
     } == {
         "future": 1,
-        "odd": 0,
+        "odd": None,
     }
     assert all(item["reason"] for item in body["unsupported_outcome_keys"])
 
@@ -201,53 +195,14 @@ async def test_the_facts_of_an_unsupported_key_stay_listable(
     assert [row["value"] for row in listed.json()["values"]] == [7]
 
 
-async def test_a_request_may_set_only_contract_0(async_client, async_session, world):
+async def test_a_request_may_not_set_the_contract(async_client, world):
     factory, _ = world
-    for value in (-1, 1, 2):
+    for value in (0, 1, 2):
         response = await async_client.put(
             f"{FACTORIES}/{factory.id}/outcome-keys/new",
             json={"type": "number", "contract": value},
         )
         assert response.status_code == 422, (value, response.text)
-    accepted = await async_client.put(
-        f"{FACTORIES}/{factory.id}/outcome-keys/new",
-        json={"type": "number", "contract": 0},
-    )
-    assert accepted.status_code == 200, accepted.text
-    assert accepted.json()["outcome_keys"]["new"]["contract"] == 0
-    stored = (
-        await async_session.execute(
-            select(Factory.outcome_keys).where(Factory.id == factory.id)
-        )
-    ).scalar_one()
-    assert stored["new"] == {"type": "number"}
-
-
-async def test_a_contract_that_is_not_an_integer_does_not_break_factory_reads(
-    async_client,
-    async_session,
-    mock_authenticated_user,
-    outcome_auth,  # noqa: F811
-):
-    factory = Factory(
-        org_id=mock_authenticated_user.org_id,
-        name="Hand-edited factory",
-        outcome_keys={
-            "lines": {"type": "number"},
-            "edited": {"type": "number", "contract": "v2"},
-        },
-    )
-    async_session.add(factory)
-    await async_session.commit()
-
-    one = await async_client.get(f"{FACTORIES}/{factory.id}")
-    assert one.status_code == 200, one.text
-    assert list(one.json()["outcome_keys"]) == ["lines"]
-    [item] = one.json()["unsupported_outcome_keys"]
-    assert (item["key"], item["contract"]) == ("edited", None)
-    assert (await async_client.get(FACTORIES)).status_code == 200
-    keys = await async_client.get(f"{FACTORIES}/{factory.id}/outcome-keys")
-    assert keys.status_code == 200, keys.text
 
 
 async def test_put_on_an_unsupported_key_is_a_conflict_only_when_it_is_in_use(

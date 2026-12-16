@@ -315,7 +315,7 @@ async def test_the_registry_checks_semantics_and_protects_keys_in_use(
     assert created.status_code == 200, created.text
     assert created.json()["outcome_keys"]["fresh"] == {
         "type": "number",
-        "contract": 0,
+        "contract": None,
         "semantics": "total",
         "grain": "month",
         "shape": None,

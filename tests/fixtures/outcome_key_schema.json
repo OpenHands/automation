@@ -73,8 +73,15 @@
       "default": null
     },
     "contract": {
-      "default": 0,
-      "type": "integer"
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "grain": {
       "anyOf": [
