@@ -2488,6 +2488,11 @@ async def change_run_as(
         assert body.service_account_id is not None  # guaranteed by the schema
         new_run_as = ResolvedRunAs(body.service_account_id, AutomationRunAsKind.SERVICE)
 
+    if (auto.brokered_git_scope or {}).get("provider") == "github":
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail="A brokered GitHub automation cannot change who it runs as",
+        )
     if (auto.user_id, auto.run_as_kind) == (new_run_as.user_id, new_run_as.kind):
         raise HTTPException(
             status.HTTP_409_CONFLICT,

@@ -172,12 +172,15 @@ def _listed_runner_repos(environ, attaches: bool):
 
 
 ATTACHES_TO_STARTED_CONVERSATION = _attaches_to_started_conversation(os.environ)
-IS_BROKERED_GITLAB = os.environ.get("AUTOMATION_BROKERED_GITLAB") == "1"
+IS_BROKERED_GIT = any(
+    os.environ.get(flag) == "1"
+    for flag in ("AUTOMATION_BROKERED_GITHUB", "AUTOMATION_BROKERED_GITLAB")
+)
 brokered_agent_server_url = os.environ.get(
     "AUTOMATION_BROKERED_AGENT_SERVER_URL", ""
 ).rstrip("/")
-if IS_BROKERED_GITLAB and IS_LOCAL_MODE:
-    print("FAIL: brokered GitLab requires an Enterprise sandbox", file=sys.stderr)
+if IS_BROKERED_GIT and IS_LOCAL_MODE:
+    print("FAIL: brokered Git requires an Enterprise sandbox", file=sys.stderr)
     sys.exit(1)
 
 
@@ -258,7 +261,7 @@ if IS_LOCAL_MODE:
     if not agent_server_url:
         print("FAIL: AGENT_SERVER_URL not set for local mode", file=sys.stderr)
         sys.exit(1)
-elif IS_BROKERED_GITLAB:
+elif IS_BROKERED_GIT:
     if (
         api_key
         or os.environ.get("AUTOMATION_CALLBACK_API_KEY")
@@ -645,7 +648,7 @@ if IS_LOCAL_MODE:
         api_key=session_key if session_key else None,
         working_dir=workspace_base,
     )
-elif IS_BROKERED_GITLAB:
+elif IS_BROKERED_GIT:
     workspace_ctx = _brokered_workspace()
 else:
     # Direct cloud mode: use OpenHandsCloudWorkspace connected to sandbox's agent server

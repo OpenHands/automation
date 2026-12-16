@@ -130,6 +130,45 @@ async def test_execute_run_checks_git_intent_before_backend(monkeypatch, intent)
 
 
 @pytest.mark.asyncio
+async def test_github_brokered_launch_is_default_off_even_with_gitlab_on(monkeypatch):
+    from openhands.automation import dispatcher
+    from openhands.automation.config import ServiceSettings
+
+    run = AutomationRun(
+        id=uuid.uuid4(),
+        status=AutomationRunStatus.RUNNING,
+        automation=Automation(id=uuid.uuid4(), tarball_path="fixture.tar.gz"),
+        brokered_launch_intent={"mode": "brokered", "scope": {"provider": "github"}},
+    )
+    start = AsyncMock()
+    backend = MagicMock()
+    terminal = AsyncMock()
+    monkeypatch.setattr(dispatcher, "_dispatch_brokered_prompt", start)
+    monkeypatch.setattr(dispatcher, "get_backend", backend)
+    monkeypatch.setattr(dispatcher, "mark_run_terminal", terminal)
+    monkeypatch.setattr(
+        dispatcher,
+        "maybe_disable_unhealthy_automation_after_run",
+        AsyncMock(return_value=False),
+    )
+    monkeypatch.setattr(dispatcher, "capture_automation_event", AsyncMock())
+    settings = ServiceSettings()
+    assert settings.brokered_github_launch_enabled is False
+    settings.brokered_git_launch_enabled = True
+
+    await _execute_run(run, settings, MagicMock(), MagicMock())
+
+    start.assert_not_awaited()
+    backend.assert_not_called()
+    assert run.status == AutomationRunStatus.FAILED
+    terminal_call = terminal.await_args
+    assert terminal_call is not None
+    assert terminal_call.kwargs["status_detail"]["code"] == (
+        "brokered_launch_not_supported"
+    )
+
+
+@pytest.mark.asyncio
 async def test_brokered_dispatch_uses_only_the_enterprise_launch(monkeypatch):
     from openhands.automation import dispatcher
 
@@ -138,6 +177,7 @@ async def test_brokered_dispatch_uses_only_the_enterprise_launch(monkeypatch):
         status=AutomationRunStatus.RUNNING,
         automation=Automation(id=uuid.uuid4(), tarball_path="fixture.tar.gz"),
         brokered_launch_intent={"version": 1},
+        run_metadata={dispatcher.RUN_TIMEOUT_METADATA_KEY: 123},
     )
     start = AsyncMock()
     direct_backend = MagicMock()
@@ -148,7 +188,7 @@ async def test_brokered_dispatch_uses_only_the_enterprise_launch(monkeypatch):
 
     await _execute_run(run, settings, session_factory, client)
 
-    start.assert_awaited_once_with(run, settings, session_factory, client)
+    start.assert_awaited_once_with(run, settings, session_factory, client, 123)
     direct_backend.assert_not_called()
 
 

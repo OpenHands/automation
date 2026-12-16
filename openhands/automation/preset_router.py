@@ -42,6 +42,7 @@ from openhands.automation.auth import (
     AuthenticatedUser,
     get_http_client,
 )
+from openhands.automation.brokered_launch import valid_github_repository
 from openhands.automation.config import get_config
 from openhands.automation.constants import MODEL_PROFILE_PATTERN
 from openhands.automation.db import get_session
@@ -218,12 +219,34 @@ class PromptGitLabScope(BaseModel):
     access: Literal["read", "read_write"]
 
 
+class PromptGitHubScope(BaseModel):
+    """One GitHub.com repository reached through an org service account's app."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["github"]
+    host: Literal["github.com"] = "github.com"
+    service_account_id: uuid.UUID
+    app_id: int = Field(gt=0, strict=True)
+    installation_id: int = Field(gt=0, strict=True)
+    repository_id: int = Field(gt=0, strict=True)
+    repository: str = Field(min_length=3, max_length=140)
+    access: Literal["read", "read_write"]
+
+    @field_validator("repository")
+    @classmethod
+    def validate_repository(cls, repository: str) -> str:
+        if not valid_github_repository(repository):
+            raise ValueError("Expected a GitHub repository in owner/name format")
+        return repository
+
+
 class CreatePromptAutomationRequest(BaseModel):
     """Request to create an automation from a prompt."""
 
     model_config = ConfigDict(extra="forbid")
 
-    brokered_git_scope: PromptGitLabScope | None = None
+    brokered_git_scope: PromptGitLabScope | PromptGitHubScope | None = None
 
     run_as_user_id: uuid.UUID | None = Field(
         default=None, description=RUN_AS_USER_ID_DESCRIPTION
@@ -723,12 +746,30 @@ async def create_automation_from_prompt(
     """
     if body.brokered_git_scope is not None:
         settings = get_config().service
-        if not settings.brokered_git_launch_enabled or settings.is_local_mode:
+        github_scope = isinstance(body.brokered_git_scope, PromptGitHubScope)
+        enabled = (
+            settings.brokered_github_launch_enabled
+            if github_scope
+            else settings.brokered_git_launch_enabled
+        )
+        if not enabled or settings.is_local_mode:
+            provider = "GitHub" if github_scope else "GitLab"
             raise HTTPException(
                 status.HTTP_503_SERVICE_UNAVAILABLE,
-                "Brokered GitLab automation is unavailable",
+                f"Brokered {provider} automation is unavailable",
             )
-        if body.repos or body.run_as_user_id or body.factory_id or body.template:
+        if isinstance(body.brokered_git_scope, PromptGitHubScope):
+            if (
+                body.repos
+                or body.factory_id
+                or body.template
+                or body.run_as_user_id != body.brokered_git_scope.service_account_id
+            ):
+                raise HTTPException(
+                    status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    "Brokered GitHub requires one repository and its service account",
+                )
+        elif body.repos or body.run_as_user_id or body.factory_id or body.template:
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_CONTENT,
                 "Brokered GitLab needs one project on an owner-run prompt preset",
@@ -757,6 +798,14 @@ async def create_automation_from_prompt(
         body.agent_profile_id, request, user, runs_as_user_id=body.run_as_user_id
     )
     run_as = await resolve_run_as(body.run_as_user_id, user, get_http_client(request))
+    if isinstance(body.brokered_git_scope, PromptGitHubScope) and (
+        run_as.kind != AutomationRunAsKind.SERVICE
+        or run_as.user_id != body.brokered_git_scope.service_account_id
+    ):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "Brokered GitHub must run as the connected service account",
+        )
     model = (
         None
         if body.agent_profile_id
@@ -832,7 +881,7 @@ async def create_automation_from_prompt(
             factory_id=body.factory_id,
             preset_metadata=preset_metadata,
             brokered_git_scope=(
-                body.brokered_git_scope.model_dump()
+                body.brokered_git_scope.model_dump(mode="json")
                 if body.brokered_git_scope
                 else None
             ),
