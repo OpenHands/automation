@@ -1440,6 +1440,7 @@ class OutcomeKeyDefinition(BaseModel):
     # contract of every stored key.
     contract: int = Field(
         default=0,
+        strict=True,
         description=(
             "The contract version of this key. 0, the alpha shape, is the only one "
             "this release reads. A stored key with no contract is contract 0."

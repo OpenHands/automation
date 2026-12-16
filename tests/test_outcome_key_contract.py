@@ -37,6 +37,9 @@ UNSUPPORTED = {
     "a field this release does not know": ({"type": "number", "kind": "level"}, 0),
     "a later contract": ({"type": "number", "contract": 1}, 1),
     "a contract that is not an integer": ({"type": "number", "contract": "v2"}, None),
+    "a contract that is a fraction": ({"type": "number", "contract": 1.5}, None),
+    "a contract written as a string": ({"type": "number", "contract": "0"}, None),
+    "a contract that is a boolean": ({"type": "number", "contract": True}, None),
     "a type this release does not know": ({"type": "money"}, 0),
 }
 
@@ -203,7 +206,7 @@ async def test_the_facts_of_an_unsupported_key_stay_listable(
 
 async def test_a_request_may_set_only_contract_0(async_client, async_session, world):
     factory, _ = world
-    for value in (-1, 1, 2):
+    for value in (-1, 1, 2, "0", 0.0, True):
         response = await async_client.put(
             f"{FACTORIES}/{factory.id}/outcome-keys/new",
             json={"type": "number", "contract": value},
