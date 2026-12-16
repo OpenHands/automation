@@ -5179,6 +5179,68 @@ class TestReportRunPhase:
         await async_session.refresh(run)
         assert run.current_phase == "Cloning repositories"
 
+    async def test_brokered_callbacks_use_the_recorded_run_and_conversation(
+        self, async_client, async_session, monkeypatch
+    ):
+        from openhands.automation.config import clear_config_cache
+        from openhands.automation.run_callback_tokens import (
+            CallbackPurpose,
+            mint_run_callback_token,
+        )
+
+        signing_key = "synthetic-callback-signing-key-only"
+        monkeypatch.setenv("AUTOMATION_RUN_CALLBACK_SIGNING_KEY", signing_key)
+        clear_config_cache()
+        try:
+            run = await self._seed_run(async_session, "RUNNING")
+            run.brokered_launch_intent = {"version": 1}
+            run.sandbox_id = "synthetic-sandbox"
+            run.conversation_id = str(uuid.uuid4())
+            automation = await async_session.get(Automation, run.automation_id)
+            automation.keep_alive = True
+            await async_session.commit()
+            result_reader = AsyncMock(return_value=None)
+            monkeypatch.setattr(
+                "openhands.automation.router.fetch_latest_finish_tool_response_for_run",
+                result_reader,
+            )
+
+            def headers(purpose):
+                token = mint_run_callback_token(
+                    key=signing_key.encode(),
+                    run_id=run.id,
+                    sandbox_id=run.sandbox_id,
+                    purpose=purpose,
+                    ttl_seconds=120,
+                )
+                return {"Authorization": f"Bearer {token}"}
+
+            path = f"/api/automation/v1/runs/{run.id}"
+            phase = {"phase": "Fetching repository"}
+            completed = {"status": "COMPLETED"}
+
+            direct_response = await async_client.post(f"{path}/phase", json=phase)
+            assert direct_response.status_code == 403
+            response = await async_client.post(
+                f"{path}/brokered/phase",
+                json=phase,
+                headers=headers(CallbackPurpose.PHASE),
+            )
+            assert response.status_code == 204
+            response = await async_client.post(
+                f"{path}/brokered/complete",
+                json=completed,
+                headers=headers(CallbackPurpose.COMPLETE),
+            )
+            assert response.status_code == 204
+            await async_session.refresh(run)
+            assert run.current_phase == "Fetching repository"
+            assert run.status == AutomationRunStatus.COMPLETED
+            result_reader.assert_awaited_once()
+            assert result_reader.await_args.args[1] == run.conversation_id
+        finally:
+            clear_config_cache()
+
     async def test_report_phase_returns_409_for_terminal_run(
         self, async_client, async_session
     ):

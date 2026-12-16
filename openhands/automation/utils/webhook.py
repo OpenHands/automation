@@ -14,6 +14,7 @@ from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.acknowledgements import DEFAULT_ACKNOWLEDGEMENT
+from openhands.automation.brokered_launch import snapshot_brokered_launch
 from openhands.automation.config import get_settings
 from openhands.automation.db import using_sqlite
 from openhands.automation.models import (
@@ -290,6 +291,9 @@ async def create_automation_run(
         id=uuid.uuid4(),
         automation_id=automation.id,
         status=AutomationRunStatus.PENDING,
+        brokered_launch_intent=snapshot_brokered_launch(
+            automation, subject_key=subject_key
+        ),
         trigger_source="event",
         event_payload=event_payload,
         telemetry_distinct_id=automation.telemetry_distinct_id,

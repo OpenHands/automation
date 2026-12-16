@@ -344,6 +344,7 @@ class TestCloudSandboxBackend:
     def mock_run(self):
         """Create a mock AutomationRun."""
         run = MagicMock()
+        run.brokered_launch_intent = None
         run.sandbox_id = "sandbox-123"
         # Default to None — individual tests override when needed
         run.bash_command_id = None

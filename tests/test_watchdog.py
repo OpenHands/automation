@@ -609,6 +609,7 @@ class TestVerifyAndMarkRunVerificationFailed:
             transient=True,
         )
         run = MagicMock()
+        run.brokered_launch_intent = None
         run.id = uuid.uuid4()
         run.sandbox_id = "sandbox-123"
         run.status_detail = None
@@ -1622,3 +1623,54 @@ async def test_watchdog_carries_workspace_deferred_state_between_cycles(monkeypa
     await watchdog_loop(AsyncMock(), settings, shutdown_event)
 
     assert seen_states == [set(), {deferred_id}]
+
+
+async def test_brokered_timeout_retries_sandbox_reclaim_without_a_sandbox_id(
+    async_session_factory, automation_with_run, mock_settings, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from openhands.automation import watchdog
+
+    run_id = automation_with_run["run_id"]
+    reclaim = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(watchdog, "reclaim_brokered_sandbox", reclaim)
+    monkeypatch.setattr(watchdog, "retire_run_credentials", AsyncMock())
+    direct_backend = AsyncMock()
+    monkeypatch.setattr(watchdog, "get_backend", direct_backend)
+
+    async with async_session_factory() as session:
+        run = await session.get(AutomationRun, run_id)
+        run.sandbox_id = None
+        run.brokered_launch_intent = {
+            "identity": {"user_id": str(TEST_USER_ID), "org_id": str(TEST_ORG_ID)}
+        }
+        assert await watchdog._verify_and_mark_run(session, run, mock_settings)
+        await session.commit()
+
+    assert (
+        await watchdog.cleanup_due_brokered_sandboxes(
+            async_session_factory, mock_settings
+        )
+        == 0
+    )
+    async with async_session_factory() as session:
+        run = await session.get(AutomationRun, run_id)
+        assert run.status == AutomationRunStatus.FAILED
+        assert run.sandbox_cleanup_due_at is not None
+        run.sandbox_cleanup_due_at = utcnow() - timedelta(seconds=1)
+        await session.commit()
+
+    assert (
+        await watchdog.cleanup_due_brokered_sandboxes(
+            async_session_factory, mock_settings
+        )
+        == 1
+    )
+    async with async_session_factory() as session:
+        run = await session.get(AutomationRun, run_id)
+        assert run.sandbox_cleanup_due_at is None
+
+    assert reclaim.await_count == 2
+    assert all(call.args[0].id == run_id for call in reclaim.await_args_list)
+    direct_backend.assert_not_called()

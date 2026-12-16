@@ -9,6 +9,7 @@ from sqlalchemy import CursorResult, case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
+from openhands.automation.brokered_launch import snapshot_brokered_launch
 from openhands.automation.db import using_sqlite
 from openhands.automation.git_sync import mark_git_sync_dirty
 from openhands.automation.models import (
@@ -233,6 +234,7 @@ async def create_pending_run(
         id=uuid.uuid4(),
         automation_id=automation.id,
         status=AutomationRunStatus.PENDING,
+        brokered_launch_intent=snapshot_brokered_launch(automation),
         trigger_source=trigger_source,
         triggered_by_user_id=triggered_by_user_id,
         event_payload=event_payload,
@@ -302,6 +304,12 @@ async def mark_run_status(
     ):
         values["completed_at"] = now
         run.completed_at = now
+
+    if status == AutomationRunStatus.FAILED and (run.brokered_launch_intent or {}).get(
+        "identity"
+    ):
+        values["sandbox_cleanup_due_at"] = now
+        run.sandbox_cleanup_due_at = now
 
     if error_detail and status == AutomationRunStatus.FAILED:
         values["error_detail"] = error_detail

@@ -27,7 +27,7 @@ from typing import Any
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import and_, or_, select, text
+from sqlalchemy import and_, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
@@ -39,6 +39,8 @@ from openhands.automation.backends import (
     StartedConversation,
     get_backend,
 )
+from openhands.automation.backends.cloud import CloudSandboxBackend
+from openhands.automation.brokered_launch import snapshot_brokered_launch
 from openhands.automation.config import ServiceSettings, get_config
 from openhands.automation.conversations import COALESCED_TURNS_KEY
 from openhands.automation.db import using_sqlite
@@ -80,6 +82,11 @@ from openhands.automation.preset_router import (
     is_stock_preset_invocation,
     preset_runner_kind,
     with_current_preset_runner,
+)
+from openhands.automation.run_callback_tokens import (
+    MAX_TTL_SECONDS,
+    CallbackPurpose,
+    mint_run_callback_token,
 )
 from openhands.automation.runtime_policy import RUN_TIMEOUT_METADATA_KEY
 from openhands.automation.subjects import conversation_id_for, service_account_id_of
@@ -370,6 +377,8 @@ def _budget_mode_conflict(run: AutomationRun) -> str | None:
             "max_budget_per_run cannot apply to a continue_conversation run: its "
             "events reach an existing conversation"
         )
+    if run.brokered_launch_intent is not None:
+        return "max_budget_per_run cannot apply to a brokered Git automation run"
     return None
 
 
@@ -1054,6 +1063,138 @@ def outcome_run_env(
     return env
 
 
+async def _dispatch_brokered_prompt(
+    run: AutomationRun,
+    settings: ServiceSettings,
+    session_factory: async_sessionmaker[AsyncSession],
+    client: httpx.AsyncClient,
+    timeout: int,
+) -> None:
+    """Launch a stock prompt through Enterprise and attach its scoped runner."""
+    automation = run.automation
+    intent = snapshot_brokered_launch(automation, subject_key=run.subject_key)
+    if intent is None or intent != run.brokered_launch_intent or "refusal" in intent:
+        raise ValueError("The brokered GitLab scope is unavailable or changed")
+    signing_secret = settings.run_callback_signing_key
+    signing_key = signing_secret.get_secret_value().encode() if signing_secret else b""
+    ttl = timeout + settings.sandbox_event_flush_grace_seconds + 300
+    if not settings.service_key or len(signing_key) < 32 or ttl > MAX_TTL_SECONDS:
+        raise ValueError("Brokered GitLab automation launch is not configured")
+
+    upload_id = parse_internal_upload_id(automation.tarball_path)
+    if upload_id is None:
+        raise ValueError("Brokered automation requires the stock prompt preset")
+    async with session_factory() as session:
+        tarball = with_current_preset_runner(
+            await _download_internal_tarball(upload_id, automation.org_id, session)
+        )
+    with tarfile.open(fileobj=io.BytesIO(tarball), mode="r:*") as archive:
+        runner = archive.extractfile("main.py")
+        if (
+            runner is None
+            or b"AUTOMATION_BROKERED_AGENT_SERVER_URL" not in runner.read()
+        ):
+            raise ValueError("The prompt runner does not support brokered GitLab")
+
+    backend = get_backend(run)
+    if not isinstance(backend, CloudSandboxBackend):
+        raise ValueError("Brokered GitLab automation requires the Enterprise backend")
+    if not await run_is_running(session_factory, run.id):
+        return
+    ctx, conversation_id = await backend.start_brokered_conversation(
+        client, scope=intent["scope"], service_key=settings.service_key
+    )
+    try:
+        sandbox_id = ctx.sandbox_id
+        if sandbox_id is None or ctx.api_url is None:
+            raise ValueError("The brokered sandbox is not attachable")
+        async with session_factory() as session, session.begin():
+            result = await session.execute(
+                update(AutomationRun)
+                .where(
+                    AutomationRun.id == run.id,
+                    AutomationRun.status == AutomationRunStatus.RUNNING,
+                    AutomationRun.brokered_launch_intent.is_not(None),
+                    AutomationRun.sandbox_id == run.sandbox_id,
+                )
+                .values(sandbox_id=sandbox_id, conversation_id=conversation_id)
+                .returning(AutomationRun.id)
+            )
+            recorded = result.scalar_one_or_none() is not None
+        if not recorded:
+            await backend.release_context(client, ctx)
+            return
+
+        tokens = {
+            purpose: mint_run_callback_token(
+                key=signing_key,
+                run_id=run.id,
+                sandbox_id=sandbox_id,
+                purpose=purpose,
+                ttl_seconds=ttl,
+            )
+            for purpose in CallbackPurpose
+        }
+        automation_api_url = settings.resolved_base_url.rstrip("/")
+        callback_base = f"{automation_api_url}/v1/runs/{run.id}/brokered"
+        env = automation_env_metadata(automation, run)
+        env.update(
+            {
+                "AUTOMATION_BROKERED_GITLAB": "1",
+                "AUTOMATION_RUN_MODE": "cloud",
+                "OPENHANDS_CLOUD_API_URL": ctx.api_url,
+                "AUTOMATION_BROKERED_AGENT_SERVER_URL": ctx.agent_url,
+                "SANDBOX_ID": sandbox_id,
+                "SESSION_API_KEY": ctx.session_key,
+                "AUTOMATION_CONVERSATION_ID": conversation_id,
+                "AUTOMATION_CONVERSATION_STARTED": "app_server",
+                "AUTOMATION_RUNNER_REPOS": "[]",
+                "AUTOMATION_API_URL": automation_api_url,
+                "AUTOMATION_PHASE_URL": f"{callback_base}/phase",
+                "AUTOMATION_CALLBACK_URL": f"{callback_base}/complete",
+                "AUTOMATION_PHASE_CALLBACK_TOKEN": tokens[CallbackPurpose.PHASE],
+                "AUTOMATION_COMPLETE_CALLBACK_TOKEN": tokens[CallbackPurpose.COMPLETE],
+                "AUTOMATION_EVENT_PAYLOAD": json.dumps(
+                    _build_event_payload(automation, run)
+                ),
+            }
+        )
+        if not await run_is_running(session_factory, run.id):
+            await backend.release_context(client, ctx)
+            return
+        result = await execute_in_context(
+            agent_url=ctx.agent_url,
+            session_key=ctx.session_key,
+            entrypoint=automation.entrypoint,
+            tarball_source=tarball,
+            work_dir=backend.get_work_dir(str(run.id)),
+            env_vars=env,
+            timeout=timeout,
+            run_id=str(run.id),
+            sandbox_id=sandbox_id,
+            setup_script_path=None,
+        )
+        if not result.success:
+            raise ValueError("The scoped automation runner could not start")
+        if result.bash_command_id:
+            await update_bash_command_id(
+                session_factory, run.id, result.bash_command_id
+            )
+        if (
+            not await update_run_timeout_at(
+                session_factory,
+                run.id,
+                utcnow()
+                + timedelta(seconds=timeout + get_config().sandbox.run_timeout_margin),
+            )
+            and result.bash_command_id
+        ):
+            await backend.stop_command(result.bash_command_id)
+    except BaseException:
+        await backend.release_context(client, ctx)
+        raise
+
+
 async def _execute_run(
     run: AutomationRun,
     settings: ServiceSettings,
@@ -1078,7 +1219,6 @@ async def _execute_run(
     automation = run.automation
     automation_id = str(automation.id)
     tarball_path = automation.tarball_path
-    backend = get_backend(run)
 
     def _log_ctx(sandbox_id: str | None = None) -> dict[str, Any]:
         return log_extra(
@@ -1132,15 +1272,6 @@ async def _execute_run(
             },
         )
 
-    # 1. Calculate effective timeout (doesn't depend on ctx). This same value
-    # drives both the bash command timeout and the watchdog cleanup deadline.
-    stored_timeout = (run.run_metadata or {}).get(RUN_TIMEOUT_METADATA_KEY)
-    effective_timeout = (
-        resolve_automation_timeout_seconds(automation.timeout)
-        if stored_timeout is None
-        else stored_timeout
-    )
-
     # A capped run must run capped or not at all: fail before any
     # preflight or sandbox when the cap cannot be applied here.
     budget_conflict = _budget_mode_conflict(run)
@@ -1161,6 +1292,55 @@ async def _execute_run(
             ),
         )
         return
+
+    # 1. Calculate effective timeout (doesn't depend on ctx). This same value
+    # drives both the bash command timeout and the watchdog cleanup deadline.
+    stored_timeout = (run.run_metadata or {}).get(RUN_TIMEOUT_METADATA_KEY)
+    effective_timeout = (
+        resolve_automation_timeout_seconds(automation.timeout)
+        if stored_timeout is None
+        else stored_timeout
+    )
+
+    if run.brokered_launch_intent is not None:
+        if settings.brokered_git_launch_enabled:
+            try:
+                await _dispatch_brokered_prompt(
+                    run, settings, session_factory, client, effective_timeout
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Brokered automation dispatch failed (%s)", type(exc).__name__
+                )
+                await _fail(
+                    "The brokered GitLab automation could not start.",
+                    status_detail=make_run_status_detail(
+                        phase=RunStatusPhase.DISPATCH,
+                        kind=RunStatusDetailKind.ENVIRONMENT_UNAVAILABLE,
+                        detail="The brokered GitLab automation could not start.",
+                        transient=False,
+                        source="automation_service",
+                        operation="brokered_git_launch",
+                        code="brokered_launch_failed",
+                    ),
+                )
+            return
+        detail = "This Automation version cannot launch with brokered Git credentials."
+        await _fail(
+            detail,
+            status_detail=make_run_status_detail(
+                phase=RunStatusPhase.DISPATCH,
+                kind=RunStatusDetailKind.ENVIRONMENT_UNAVAILABLE,
+                detail=detail,
+                transient=False,
+                source="automation_service",
+                operation="authorize_git_launch",
+                code="brokered_launch_not_supported",
+            ),
+        )
+        return
+
+    backend = get_backend(run)
 
     # 2. Preflight plugin automations before creating a sandbox. The agent server
     # performs the real fetch after it is ready, but this catches bad sources,

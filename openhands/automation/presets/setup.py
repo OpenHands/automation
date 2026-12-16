@@ -20,8 +20,10 @@ from pathlib import Path
 def _report_phase() -> None:
     """Best-effort progress phase for the dashboard; never fails the setup."""
     url = os.environ.get("AUTOMATION_PHASE_URL", "")
-    token = os.environ.get("AUTOMATION_CALLBACK_API_KEY") or os.environ.get(
-        "OPENHANDS_API_KEY", ""
+    token = (
+        os.environ.get("AUTOMATION_PHASE_CALLBACK_TOKEN")
+        or os.environ.get("AUTOMATION_CALLBACK_API_KEY")
+        or os.environ.get("OPENHANDS_API_KEY", "")
     )
     if not url or not token:
         return

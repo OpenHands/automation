@@ -75,6 +75,83 @@ def mock_client():
     return MagicMock()
 
 
+@pytest.mark.parametrize(
+    "intent",
+    [None, {}, {"mode": "brokered"}],
+    ids=["direct", "empty-intent", "brokered"],
+)
+@pytest.mark.asyncio
+async def test_execute_run_checks_git_intent_before_backend(monkeypatch, intent):
+    from openhands.automation import dispatcher
+
+    class BackendReached(Exception):
+        pass
+
+    run = AutomationRun(
+        id=uuid.uuid4(),
+        status=AutomationRunStatus.RUNNING,
+        automation=Automation(id=uuid.uuid4(), tarball_path="fixture.tar.gz"),
+        brokered_launch_intent=intent,
+    )
+    backend = MagicMock(side_effect=BackendReached)
+    terminal = AsyncMock()
+    unhealthy = AsyncMock(return_value=False)
+    telemetry = AsyncMock()
+    monkeypatch.setattr(dispatcher, "get_backend", backend)
+    monkeypatch.setattr(dispatcher, "mark_run_terminal", terminal)
+    monkeypatch.setattr(
+        dispatcher, "maybe_disable_unhealthy_automation_after_run", unhealthy
+    )
+    monkeypatch.setattr(dispatcher, "capture_automation_event", telemetry)
+    session_factory, settings, client = MagicMock(), MagicMock(), MagicMock()
+    settings.brokered_git_launch_enabled = False
+
+    if intent is None:
+        with pytest.raises(BackendReached):
+            await _execute_run(run, settings, session_factory, client)
+        backend.assert_called_once_with(run)
+        terminal.assert_not_awaited()
+        return
+
+    await _execute_run(run, settings, session_factory, client)
+
+    backend.assert_not_called()
+    assert run.status == AutomationRunStatus.FAILED
+    terminal_call = terminal.await_args
+    assert terminal_call is not None
+    assert terminal_call.args[:3] == (
+        session_factory,
+        run,
+        AutomationRunStatus.FAILED,
+    )
+    assert terminal_call.kwargs["status_detail"]["code"] == (
+        "brokered_launch_not_supported"
+    )
+
+
+@pytest.mark.asyncio
+async def test_brokered_dispatch_uses_only_the_enterprise_launch(monkeypatch):
+    from openhands.automation import dispatcher
+
+    run = AutomationRun(
+        id=uuid.uuid4(),
+        status=AutomationRunStatus.RUNNING,
+        automation=Automation(id=uuid.uuid4(), tarball_path="fixture.tar.gz"),
+        brokered_launch_intent={"version": 1},
+    )
+    start = AsyncMock()
+    direct_backend = MagicMock()
+    monkeypatch.setattr(dispatcher, "_dispatch_brokered_prompt", start)
+    monkeypatch.setattr(dispatcher, "get_backend", direct_backend)
+    session_factory, settings, client = MagicMock(), MagicMock(), MagicMock()
+    settings.brokered_git_launch_enabled = True
+
+    await _execute_run(run, settings, session_factory, client)
+
+    start.assert_awaited_once_with(run, settings, session_factory, client)
+    direct_backend.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_fetch_plugins_on_agent_server_posts_pinned_sources():
     requests: list[httpx.Request] = []
@@ -1654,7 +1731,9 @@ class TestExecuteRunPhaseReporting:
         """The presets pick cloud mode from an explicit signal (#688). The real
         cloud backend's env must carry it next to the sandbox identity, and no
         AGENT_SERVER_URL."""
-        backend = CloudSandboxBackend(api_url="https://app.test", run=MagicMock())
+        backend = CloudSandboxBackend(
+            api_url="https://app.test", run=MagicMock(brokered_launch_intent=None)
+        )
         with patch(
             "openhands.automation.backends.cloud.get_api_key_for_automation_run",
             new_callable=AsyncMock,

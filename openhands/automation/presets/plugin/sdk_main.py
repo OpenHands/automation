@@ -270,7 +270,8 @@ print(f"  AUTOMATION_RUN_ID: {os.environ.get('AUTOMATION_RUN_ID') or 'NONE'}")
 # Keep this block in sync with presets/prompt/sdk_main.py.
 AUTOMATION_PHASE_URL = os.environ.get("AUTOMATION_PHASE_URL", "")
 _PHASE_TOKEN = (
-    os.environ.get("AUTOMATION_CALLBACK_API_KEY")
+    os.environ.get("AUTOMATION_PHASE_CALLBACK_TOKEN")
+    or os.environ.get("AUTOMATION_CALLBACK_API_KEY")
     or os.environ.get("OPENHANDS_API_KEY")
     or ""
 )

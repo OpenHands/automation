@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -753,6 +753,10 @@ class ServiceSettings(BaseSettings):
     # Discover installation-wide timeout overrides from the configured app API.
     # Keep false as a deployment-level opt-out.
     runtime_timeout_policy_enabled: bool = True
+
+    # Dedicated to run-scoped callback credentials. It stays on the service.
+    run_callback_signing_key: SecretStr | None = None
+    brokered_git_launch_enabled: bool = False
 
     @property
     def uses_runtime_timeout_policy(self) -> bool:

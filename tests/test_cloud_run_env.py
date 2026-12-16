@@ -782,7 +782,8 @@ class TestCloudSandboxesNeverGetAgentServerUrl:
         assert "AGENT_SERVER_URL" not in env
 
     async def test_cloud_backend_env(self):
-        backend = CloudSandboxBackend(api_url=API_URL, run=MagicMock())
+        run = MagicMock(brokered_launch_intent=None)
+        backend = CloudSandboxBackend(api_url=API_URL, run=run)
         with patch(
             "openhands.automation.backends.cloud.get_api_key_for_automation_run",
             new_callable=AsyncMock,
