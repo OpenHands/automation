@@ -5189,12 +5189,12 @@ class TestReportRunPhase:
         )
 
         signing_key = "synthetic-callback-signing-key-only"
+        sandbox_id: str = "synthetic-sandbox"
         monkeypatch.setenv("AUTOMATION_RUN_CALLBACK_SIGNING_KEY", signing_key)
         clear_config_cache()
         try:
             run = await self._seed_run(async_session, "RUNNING")
             run.brokered_launch_intent = {"version": 1}
-            sandbox_id = "synthetic-sandbox"
             run.sandbox_id = sandbox_id
             run.conversation_id = str(uuid.uuid4())
             automation = await async_session.get(Automation, run.automation_id)
@@ -5238,8 +5238,9 @@ class TestReportRunPhase:
             assert run.current_phase == "Fetching repository"
             assert run.status == AutomationRunStatus.COMPLETED
             result_reader.assert_awaited_once()
-            assert result_reader.await_args is not None
-            assert result_reader.await_args.args[1] == run.conversation_id
+            call = result_reader.await_args
+            assert call is not None
+            assert call.args[1] == run.conversation_id
         finally:
             clear_config_cache()
 

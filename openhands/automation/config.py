@@ -757,6 +757,7 @@ class ServiceSettings(BaseSettings):
     # Dedicated to run-scoped callback credentials. It stays on the service.
     run_callback_signing_key: SecretStr | None = None
     brokered_git_launch_enabled: bool = False
+    brokered_github_launch_enabled: bool = False
 
     @property
     def uses_runtime_timeout_policy(self) -> bool:

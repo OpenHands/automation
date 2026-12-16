@@ -1063,6 +1063,13 @@ def outcome_run_env(
     return env
 
 
+def _brokered_gate_open(settings: ServiceSettings, intent: dict[str, Any]) -> bool:
+    scope = intent.get("scope")
+    if isinstance(scope, dict) and scope.get("provider") == "github":
+        return settings.brokered_github_launch_enabled
+    return settings.brokered_git_launch_enabled
+
+
 async def _dispatch_brokered_prompt(
     run: AutomationRun,
     settings: ServiceSettings,
@@ -1140,7 +1147,11 @@ async def _dispatch_brokered_prompt(
         env = automation_env_metadata(automation, run)
         env.update(
             {
-                "AUTOMATION_BROKERED_GITLAB": "1",
+                (
+                    "AUTOMATION_BROKERED_GITHUB"
+                    if intent["scope"]["provider"] == "github"
+                    else "AUTOMATION_BROKERED_GITLAB"
+                ): "1",
                 "AUTOMATION_RUN_MODE": "cloud",
                 "OPENHANDS_CLOUD_API_URL": ctx.api_url,
                 "AUTOMATION_BROKERED_AGENT_SERVER_URL": ctx.agent_url,
@@ -1303,7 +1314,7 @@ async def _execute_run(
     )
 
     if run.brokered_launch_intent is not None:
-        if settings.brokered_git_launch_enabled:
+        if _brokered_gate_open(settings, run.brokered_launch_intent):
             try:
                 await _dispatch_brokered_prompt(
                     run, settings, session_factory, client, effective_timeout

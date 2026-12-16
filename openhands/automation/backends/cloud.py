@@ -503,21 +503,42 @@ class CloudSandboxBackend(ExecutionBackend):
                 code="brokered_auth_missing",
             )
         self._api_key = issued
-        body = {
-            "trigger": "automation",
-            "selected_repository": scope["repository"],
-            "git_provider": "gitlab",
-            "git_provider_id": scope["git_provider_id"],
-            "gitlab_broker": {
-                "project": scope["repository"],
-                "access": scope["access"],
-            },
-            "brokered_automation": {
-                "run_id": str(self._run.id),
-                "host": scope["host"],
-                "project_id": scope["project_id"],
-            },
-        }
+        if scope.get("provider") == "github":
+            body = {
+                "trigger": "automation",
+                "selected_repository": scope["repository"],
+                "git_provider": "github",
+                "github_broker": {
+                    "repository": scope["repository"],
+                    "access": scope["access"],
+                },
+                "brokered_automation": {
+                    "run_id": str(self._run.id),
+                    "provider": "github",
+                    "host": "github.com",
+                    "project_id": scope["repository_id"],
+                    "app_id": scope["app_id"],
+                    "installation_id": scope["installation_id"],
+                    "github_repository": scope["repository"],
+                    "github_access": scope["access"],
+                },
+            }
+        else:
+            body = {
+                "trigger": "automation",
+                "selected_repository": scope["repository"],
+                "git_provider": "gitlab",
+                "git_provider_id": scope["git_provider_id"],
+                "gitlab_broker": {
+                    "project": scope["repository"],
+                    "access": scope["access"],
+                },
+                "brokered_automation": {
+                    "run_id": str(self._run.id),
+                    "host": scope["host"],
+                    "project_id": scope["project_id"],
+                },
+            }
         if automation.agent_profile_id:
             body["agent_profile_id"] = str(automation.agent_profile_id)
         if automation.model:
