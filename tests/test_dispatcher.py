@@ -177,7 +177,7 @@ async def test_brokered_dispatch_uses_only_the_enterprise_launch(monkeypatch):
         status=AutomationRunStatus.RUNNING,
         automation=Automation(id=uuid.uuid4(), tarball_path="fixture.tar.gz"),
         brokered_launch_intent={"version": 1},
-        run_metadata={dispatcher.RUN_TIMEOUT_METADATA_KEY: 123},
+        run_metadata={runtime_policy.RUN_TIMEOUT_METADATA_KEY: 123},
     )
     start = AsyncMock()
     direct_backend = MagicMock()
@@ -188,6 +188,7 @@ async def test_brokered_dispatch_uses_only_the_enterprise_launch(monkeypatch):
 
     await _execute_run(run, settings, session_factory, client)
 
+    # The launch gets the run's frozen timeout, which bounds its callback tokens.
     start.assert_awaited_once_with(run, settings, session_factory, client, 123)
     direct_backend.assert_not_called()
 
