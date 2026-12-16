@@ -1435,14 +1435,14 @@ class OutcomeKeyDefinition(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     value_type: OutcomeValueType = Field(alias="type")
-    # No default on purpose. Keys are stored with exclude_defaults=True, so a
-    # default would drop an explicit marker equal to it, and a default that
-    # changed later would change the meaning of every stored key.
-    contract: int | None = Field(
-        default=None,
+    # Keys are stored with exclude_defaults=True, so contract 0 is stored as no
+    # field at all. The default must stay 0: changing it would change the
+    # contract of every stored key.
+    contract: int = Field(
+        default=0,
         description=(
-            "The contract version of this key. Absent means contract 0, the alpha "
-            "shape. This release accepts no explicit value."
+            "The contract version of this key. 0, the alpha shape, is the only one "
+            "this release reads. A stored key with no contract is contract 0."
         ),
     )
     semantics: OutcomeSemantics = Field(
@@ -1471,10 +1471,8 @@ class OutcomeKeyDefinition(BaseModel):
 
     @field_validator("contract")
     @classmethod
-    def check_contract(cls, value: int | None) -> int | None:
-        if value == 0:
-            raise ValueError("Contract 0 is the absence of the field. Omit contract")
-        if value is not None:
+    def check_contract(cls, value: int) -> int:
+        if value != 0:
             raise ValueError(f"This release does not support contract {value}")
         return value
 
@@ -1509,7 +1507,11 @@ class UnsupportedOutcomeKey(BaseModel):
 
     key: str
     contract: int | None = Field(
-        default=None, description="The contract the stored key declares, if any."
+        default=None,
+        description=(
+            "The contract the stored key declares: 0 when it declares none. "
+            "None when the stored value is not an integer."
+        ),
     )
     reason: str
 
