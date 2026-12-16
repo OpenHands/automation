@@ -297,7 +297,7 @@ async def _verify_and_mark_run(
     now = utcnow()
 
     if run.brokered_launch_intent is not None:
-        result = await session.execute(
+        timed_out = await session.execute(
             update(AutomationRun)
             .where(
                 AutomationRun.id == run.id,
@@ -316,7 +316,7 @@ async def _verify_and_mark_run(
             )
             .returning(AutomationRun.id)
         )
-        if result.scalar_one_or_none() is None:
+        if timed_out.scalar_one_or_none() is None:
             return False
         await retire_run_credentials(run, settings)
         await record_first_run_outcome(

@@ -10,7 +10,7 @@ recipe.
 
 Maintenance baseline: `6fd57ca10fe086892049482fae0b6aa7701e18d3` (1.39.0, pass of 2026-12-06).
 
-The map has **290 sub-features**.
+The map has **291 sub-features**.
 
 ## Baseline preconditions
 
@@ -82,7 +82,7 @@ them honest: [../maintenance.md](../maintenance.md).
 | F04 | [Tarball uploads](F04-uploads.md) | upload, size and type limits, list, get, delete, use by an automation | `/v1/uploads` | baseline | 13 |
 | F05 | [Automation CRUD and tarball download](F05-automation-crud.md) | create, list and filters, get, patch, delete, change audit, run-as change, tarball download, template reuse | `/v1`, `/v1/{id}`, `/v1/{id}/tarball`, `/v1/{id}/run-as`, `/v1/{id}/changes` | baseline | 25 |
 | F06 | [Prompt and plugin presets](F06-presets.md) | prompt, plugin and plugin-spec presets, factory-spec preflight, install and lifecycle, generated tarball, repos, shared templates, continue-conversation rules | `/v1/preset/prompt`, `/v1/preset/plugin`, `/v1/plugin-spec`, `/v1/factory-spec/preflight`, `/v1/factory-spec`, `/v1/factory-spec/{factory_id}/update`, `DELETE /v1/factory-spec/{factory_id}` | baseline | 19 |
-| F07 | [Dispatch and run lifecycle](F07-dispatch-and-runs.md) | dispatch, run environment, phases, callbacks, cancel, runs list, a real preset run | `/v1/{id}/dispatch`, `/v1/{id}/runs`, `/v1/runs/{run_id}/...` | baseline; `llm`, `pypi` for the preset run | 16 |
+| F07 | [Dispatch and run lifecycle](F07-dispatch-and-runs.md) | dispatch, run environment, phases, callbacks, cancel, runs list, a real preset run | `/v1/{id}/dispatch`, `/v1/{id}/runs`, `/v1/runs/{run_id}/...` | baseline; `llm`, `pypi` for the preset run | 17 |
 | F08 | [Cron scheduling](F08-cron-scheduling.md) | scheduler fires, run environment, timezones, no catch-up, poll floor, disabled automations | the scheduler loop (no route) | baseline; `map run --timeout 400` | 7 |
 | F09 | [Drafts](F09-drafts.md) | draft create from prompt, raw or plugin, validation, patch, test dispatch, delete | `/v1/drafts` | baseline | 20 |
 | F10 | [Custom webhooks](F10-custom-webhooks.md) | webhook create, secrets and rotation, list, patch, disable, delete, signed delivery | `/v1/webhooks` | baseline | 12 |
