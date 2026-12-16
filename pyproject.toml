@@ -1,6 +1,6 @@
 [project]
 name = "openhands-automation"
-version = "1.41.1"
+version = "1.42.0"
 description = "OpenHands automation service"
 readme = "README.md"
 license = "MIT"
