@@ -49,6 +49,11 @@ async def metric_world(async_session, mock_authenticated_user, outcome_auth):  #
         },
         spec_metadata={
             "kind": "factory_spec",
+            "identifier": "metrics-factory",
+            "factory_plugin": {"source": "github:OpenHands/extensions"},
+            "inputs": {},
+            "manifest": {"name": "Metrics factory"},
+            "automations": [],
             "metrics": {
                 "cards": [
                     {
