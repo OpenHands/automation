@@ -62,6 +62,28 @@ async def _count_live(session: AsyncSession, factory_id: uuid.UUID) -> int:
     )
 
 
+def _factory_metric_cards(factory: Factory) -> list[dict[str, Any]]:
+    metadata = factory.spec_metadata or {}
+    metrics = metadata.get("metrics")
+    if not isinstance(metrics, dict):
+        return []
+    cards = metrics.get("cards")
+    if not isinstance(cards, list):
+        return []
+    descriptors: list[dict[str, Any]] = []
+    for card in cards:
+        if not isinstance(card, dict):
+            continue
+        descriptor = {
+            key: card[key]
+            for key in ("id", "type", "title", "display", "default_view")
+            if key in card
+        }
+        if {"id", "type", "title"}.issubset(descriptor):
+            descriptors.append(descriptor)
+    return descriptors
+
+
 def factory_response(factory: Factory, automation_count: int) -> FactoryResponse:
     outcome_keys = OutcomeKeys.read(factory.outcome_keys)
     return FactoryResponse(
@@ -74,6 +96,7 @@ def factory_response(factory: Factory, automation_count: int) -> FactoryResponse
         outcome_keys=outcome_keys.supported,
         unsupported_outcome_keys=outcome_keys.unsupported,
         automation_count=automation_count,
+        metric_cards=_factory_metric_cards(factory),
         created_at=factory.created_at,
         updated_at=factory.updated_at,
     )

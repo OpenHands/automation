@@ -23,6 +23,7 @@ from openhands.automation.db import (
 from openhands.automation.dispatcher import dispatcher_loop
 from openhands.automation.draft_router import router as draft_router
 from openhands.automation.event_router import router as event_router
+from openhands.automation.factory.metrics import router as factory_metrics_router
 from openhands.automation.factory.router import router as factory_router
 from openhands.automation.git_sync import git_sync_loop
 from openhands.automation.git_sync.router import router as git_sync_router
@@ -334,6 +335,7 @@ app.include_router(preset_router, prefix=_base_path)
 app.include_router(draft_router, prefix=_base_path)
 app.include_router(event_router, prefix=_base_path)
 app.include_router(webhook_router, prefix=_base_path)
+app.include_router(factory_metrics_router, prefix=_base_path)
 app.include_router(factory_router, prefix=_base_path)
 app.include_router(service_router, prefix=_base_path)
 app.include_router(telemetry_router, prefix=_base_path)

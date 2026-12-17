@@ -1576,6 +1576,12 @@ class FactoryResponse(BaseModel):
             "Submits and aggregate reads on them are refused."
         ),
     )
+    metric_cards: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description=(
+            "Installed factory metric card descriptors ordered by manifest order."
+        ),
+    )
     automation_count: int = Field(
         ..., description="Live (not soft-deleted) automations in this factory"
     )
