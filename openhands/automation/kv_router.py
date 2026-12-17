@@ -33,7 +33,7 @@ Concurrency and atomicity:
 import json
 import logging
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any
 
@@ -135,6 +135,7 @@ class KVAuthContext:
 async def _try_kv_token_auth(
     authorization: str,
     kv_secret: str,
+    kv_secret_fallbacks: Sequence[str] = (),
 ) -> KVTokenClaims | None:
     """Attempt to authenticate via KV JWT token.
 
@@ -156,7 +157,7 @@ async def _try_kv_token_auth(
         return None
 
     try:
-        return verify_kv_token(kv_secret, token)
+        return verify_kv_token(kv_secret, token, kv_secret_fallbacks)
     except KVTokenError:
         # The token *looks* like a JWT but failed verification — this is a
         # real auth failure, not a "try user auth" situation.
@@ -285,7 +286,9 @@ async def get_kv_auth_context(
 
     # --- Path 1: KV JWT token ---
     if authorization:
-        claims = await _try_kv_token_auth(authorization, kv_config.kv_secret)
+        claims = await _try_kv_token_auth(
+            authorization, kv_config.kv_secret, kv_config.kv_secret_fallback_keys
+        )
         if claims is not None:
             # The signature proves the service issued the token, not that its
             # automation still exists (it may have been hard-deleted, or the
@@ -372,7 +375,9 @@ async def get_token_claims(
         )
 
     try:
-        return verify_kv_token(kv_config.kv_secret, token)
+        return verify_kv_token(
+            kv_config.kv_secret, token, kv_config.kv_secret_fallback_keys
+        )
     except KVTokenError as e:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -682,9 +687,11 @@ async def _lock_write(
     return meta, rows
 
 
-def _decrypt_value(secret: str, row: AutomationKV) -> Any:
+def _decrypt_value(
+    secret: str, row: AutomationKV, fallbacks: Sequence[str] = ()
+) -> Any:
     """Decrypt a single key row's value."""
-    return safe_decrypt(secret, row.value_encrypted)
+    return safe_decrypt(secret, row.value_encrypted, fallbacks)
 
 
 async def _lock_existing_key(
@@ -803,7 +810,7 @@ async def get_value(
         )
     row, version = record
 
-    value = _decrypt_value(kv_config.kv_secret, row)
+    value = _decrypt_value(kv_config.kv_secret, row, kv_config.kv_secret_fallback_keys)
 
     if path:
         try:
@@ -944,7 +951,9 @@ async def patch_value(
             detail="key_not_found",
         )
 
-    value = _decrypt_value(kv_config.kv_secret, existing)
+    value = _decrypt_value(
+        kv_config.kv_secret, existing, kv_config.kv_secret_fallback_keys
+    )
     require_dict(value)
 
     try:
@@ -1032,7 +1041,9 @@ async def increment(
     if existing is None:
         new_value = by
     else:
-        value = _decrypt_value(kv_config.kv_secret, existing)
+        value = _decrypt_value(
+            kv_config.kv_secret, existing, kv_config.kv_secret_fallback_keys
+        )
         require_int(value)
         new_value = value + by
 
@@ -1073,7 +1084,9 @@ async def decrement(
     if existing is None:
         new_value = -by
     else:
-        value = _decrypt_value(kv_config.kv_secret, existing)
+        value = _decrypt_value(
+            kv_config.kv_secret, existing, kv_config.kv_secret_fallback_keys
+        )
         require_int(value)
         new_value = value - by
 
@@ -1110,7 +1123,9 @@ async def lpush(
     if existing is None:
         value: list[Any] = [body.value]
     else:
-        value = _decrypt_value(kv_config.kv_secret, existing)
+        value = _decrypt_value(
+            kv_config.kv_secret, existing, kv_config.kv_secret_fallback_keys
+        )
         require_list(value)
         value.insert(0, body.value)
 
@@ -1147,7 +1162,9 @@ async def rpush(
     if existing is None:
         value: list[Any] = [body.value]
     else:
-        value = _decrypt_value(kv_config.kv_secret, existing)
+        value = _decrypt_value(
+            kv_config.kv_secret, existing, kv_config.kv_secret_fallback_keys
+        )
         require_list(value)
         value.append(body.value)
 
@@ -1183,7 +1200,9 @@ async def lpop(
     if existing is None:
         return KVKeyResponse(key=key, value=None)
 
-    value = _decrypt_value(kv_config.kv_secret, existing)
+    value = _decrypt_value(
+        kv_config.kv_secret, existing, kv_config.kv_secret_fallback_keys
+    )
     require_list(value)
 
     if len(value) == 0:
@@ -1217,7 +1236,9 @@ async def rpop(
     if existing is None:
         return KVKeyResponse(key=key, value=None)
 
-    value = _decrypt_value(kv_config.kv_secret, existing)
+    value = _decrypt_value(
+        kv_config.kv_secret, existing, kv_config.kv_secret_fallback_keys
+    )
     require_list(value)
 
     if len(value) == 0:
@@ -1254,7 +1275,7 @@ async def list_length(
             detail="key_not_found",
         )
 
-    value = _decrypt_value(kv_config.kv_secret, row)
+    value = _decrypt_value(kv_config.kv_secret, row, kv_config.kv_secret_fallback_keys)
     require_list(value)
 
     return KVListLengthResponse(key=key, length=len(value))
@@ -1446,7 +1467,7 @@ async def batch(
         _raise_version_conflict(body.if_version, current_version)
 
     state = {
-        key: _decrypt_value(kv_config.kv_secret, row)
+        key: _decrypt_value(kv_config.kv_secret, row, kv_config.kv_secret_fallback_keys)
         for key, row in existing_rows.items()
     }
 

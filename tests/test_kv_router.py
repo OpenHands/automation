@@ -994,3 +994,49 @@ class TestIfVersionOnIndividualEndpoints:
         resp = await kv_client.delete("/api/automation/v1/kv/foo?if_version=3")
         assert resp.status_code == 200
         assert resp.json()["deleted"] is True
+
+
+class TestKVSecretRotation:
+    """Rows written under a previous kv_secret stay readable through the API."""
+
+    OLD_SECRET = "previous-kv-secret-for-testing-only"
+
+    @pytest.fixture
+    def fallbacks(self, monkeypatch):
+        from openhands.automation.config import clear_config_cache
+
+        monkeypatch.setenv("AUTOMATION_KV_SECRET_FALLBACKS", self.OLD_SECRET)
+        clear_config_cache()
+        yield
+        clear_config_cache()
+
+    async def test_row_under_old_secret_reads_with_fallback(
+        self, kv_client, async_session, fallbacks
+    ):
+        await create_test_state(
+            async_session,
+            TEST_AUTOMATION_ID,
+            {"config": {"mode": "old"}},
+            secret=self.OLD_SECRET,
+        )
+        await async_session.commit()
+
+        response = await kv_client.get("/api/automation/v1/kv/config")
+
+        assert response.status_code == 200
+        assert response.json()["value"] == {"mode": "old"}
+
+    async def test_row_under_old_secret_fails_without_fallback(
+        self, kv_client, async_session
+    ):
+        await create_test_state(
+            async_session,
+            TEST_AUTOMATION_ID,
+            {"config": {"mode": "old"}},
+            secret=self.OLD_SECRET,
+        )
+        await async_session.commit()
+
+        response = await kv_client.get("/api/automation/v1/kv/config")
+
+        assert response.status_code == 500

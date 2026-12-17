@@ -100,7 +100,7 @@ Following OpenHands conventions from the parent project:
 |-----------|----------|
 | **Auth tokens** | JWS (JSON Web Signature) with HS256 |
 | **KV values** | Fernet (AES-128-CBC + HMAC-SHA256), via SDK `Cipher` helper |
-| **Key management** | Single master key from `AUTOMATION_KV_SECRET` env var |
+| **Key management** | Master key from `AUTOMATION_KV_SECRET`; previous keys from `AUTOMATION_KV_SECRET_FALLBACKS` still decrypt and verify |
 | **Libraries** | `pyjwt` for tokens; `openhands.sdk.utils.cipher.Cipher` for values |
 
 **Pattern (mirrors the rest of the platform):**
@@ -778,6 +778,12 @@ dependencies = [
 # When this is set the KV store is enabled service-wide; every automation
 # gets a token at dispatch time. When it's empty the feature is disabled.
 AUTOMATION_KV_SECRET=<random-secret-string>
+
+# Optional: Comma-separated previous values of AUTOMATION_KV_SECRET. Stored values
+# and tokens made under any of them stay readable; new values and tokens use
+# AUTOMATION_KV_SECRET. To rotate: put the old secret here, set the new secret in
+# AUTOMATION_KV_SECRET, then re-encrypt the stored rows before removing the old one.
+AUTOMATION_KV_SECRET_FALLBACKS=<previous-secret>[,<older-secret>]
 
 # Optional: Row-lock timeout in milliseconds for KV operations (default: 5000).
 # Applied via PostgreSQL `SET LOCAL lock_timeout` before each FOR UPDATE.
