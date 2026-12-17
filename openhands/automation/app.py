@@ -9,6 +9,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
+from openhands.automation.audit_forwarder import audit_forward_loop
 from openhands.automation.auth import create_http_client
 from openhands.automation.capabilities_router import router as capabilities_router
 from openhands.automation.config import ServiceSettings, get_config, get_settings
@@ -221,6 +222,17 @@ async def lifespan(app: FastAPI):
     app.state.git_sync_task = git_sync_task
     logger.info("Background git sync started")
 
+    # Audit forwarder: sends each automation change to the enterprise Audit
+    # Log. It exits at once in local mode or without a service key.
+    audit_forward_task = asyncio.create_task(
+        audit_forward_loop(
+            app.state.session_factory,
+            app.state.http_client,
+            settings,
+            shutdown_event,
+        )
+    )
+
     # Stream sources: long-lived inbound connections (Slack Socket Mode),
     # one supervised task each. Starts only once an app is configured.
     streams_task = None
@@ -246,6 +258,7 @@ async def lifespan(app: FastAPI):
         ("dispatcher", dispatcher_task),
         ("watchdog", watchdog_task),
         ("git_sync", git_sync_task),
+        ("audit_forwarder", audit_forward_task),
     ]
     if runtime_policy_task is not None:
         shutdown_tasks.append(("runtime_policy", runtime_policy_task))

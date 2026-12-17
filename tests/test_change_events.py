@@ -241,3 +241,42 @@ async def test_same_second_changes_list_newest_first_on_sqlite(session_factory, 
 
     assert [e.changed_fields for e in events[:4]] == [[c] for c in reversed(columns)]
     assert events[4].action == "create"
+
+
+async def test_a_change_waits_for_the_audit_log(session_factory, strict):
+    automation_id = await _create(session_factory)
+
+    (event,) = await _events(session_factory, automation_id)
+    assert event.audit_pending is True
+
+
+async def test_a_core_disable_waits_for_the_audit_log(session_factory):
+    automation_id = await _create(session_factory)
+
+    async with session_factory() as session:
+        automation = await session.get(Automation, automation_id)
+        change_events.record_core_disable(session, automation)
+        await session.commit()
+
+    assert (await _last(session_factory, automation_id)).audit_pending is True
+
+
+async def test_a_draft_is_kept_out_of_the_audit_log(session_factory, strict):
+    async with session_factory() as session:
+        set_audit_actor(session, ACTOR)
+        draft = _automation(enabled=False, state=AutomationState.DRAFT)
+        session.add(draft)
+        await session.commit()
+
+    await _update(session_factory, draft.id, name="Renamed")
+    # The normal delete moves the automation out of DRAFT in the same flush.
+    await _update(
+        session_factory,
+        draft.id,
+        state=AutomationState.INACTIVE,
+        deleted_at=utcnow(),
+    )
+
+    events = await _events(session_factory, draft.id)
+    assert sorted(e.action for e in events) == ["create", "delete", "update"]
+    assert not any(e.audit_pending for e in events)

@@ -10,6 +10,10 @@ for an API request, through ``bind_request`` (see ``db.get_session``).
 The hook sees only ORM writes. A Core ``update(Automation)`` statement is
 invisible to it, so the two that change audited columns (the auto-disables in
 ``utils/run.py`` and ``utils/unhealthy.py``) call ``record_core_disable``.
+
+A row is written ``audit_pending``: ``audit_forwarder.py`` sends it to the
+enterprise Audit Log and clears the flag. A draft's test-run automation is the
+exception (see ``_is_draft``).
 """
 
 import logging
@@ -26,6 +30,7 @@ from openhands.automation.models import (
     Automation,
     AutomationChangeActorKind,
     AutomationChangeEvent,
+    AutomationState,
 )
 from openhands.automation.utils.run_as import SERVICE_ACCOUNT_ROLE
 
@@ -154,12 +159,26 @@ def _derive_action(changed: set[str], *, is_new: bool, enabled: bool) -> str:
     return "update"
 
 
+def _is_draft(automation: Automation) -> bool:
+    """Whether ``automation`` is a draft's test-run automation.
+
+    A draft is one person's unfinished setup, so its changes are kept out of
+    the Audit Log. ``state`` leaves DRAFT only in a flush that deletes the
+    automation (the normal API and Git sync set it to INACTIVE), hence the
+    look at the old value.
+    """
+    history = inspect(automation).attrs.state.history
+    return AutomationState.DRAFT in (automation.state, *history.deleted)
+
+
 def _audit_row(
     automation_id: uuid.UUID,
     org_id: uuid.UUID,
     actor: AuditActor,
     action: str,
     fields: list[str],
+    *,
+    audit_pending: bool = True,
 ) -> AutomationChangeEvent:
     return AutomationChangeEvent(
         automation_id=automation_id,
@@ -168,6 +187,7 @@ def _audit_row(
         actor_kind=actor.kind,
         action=action,
         changed_fields=fields,
+        audit_pending=audit_pending,
     )
 
 
@@ -205,7 +225,14 @@ def _before_flush(session: Session, _flush_context: Any, _instances: Any) -> Non
                     set(row.changed_fields), is_new=False, enabled=automation.enabled
                 )
         else:
-            row = _audit_row(automation.id, automation.org_id, actor, base, fields)
+            row = _audit_row(
+                automation.id,
+                automation.org_id,
+                actor,
+                base,
+                fields,
+                audit_pending=not _is_draft(automation),
+            )
             session.add(row)
         row.action = (
             f"git_sync_{base}"
