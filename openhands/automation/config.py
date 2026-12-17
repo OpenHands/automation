@@ -449,6 +449,10 @@ class GitSyncSettings(BaseSettings):
     git_sync_git_timeout_seconds: float = 300.0
     git_sync_keep_activation_local: bool = False
     git_sync_secret: str = ""
+    # Comma-separated previous values of git_sync_secret. Stored git-sync
+    # secrets wrapped under one of them stay readable, so git_sync_secret can be
+    # rotated without losing them. New values are wrapped under git_sync_secret.
+    git_sync_secret_fallbacks: str = ""
 
     # After this many consecutive auth failures, the loop stops logging a full
     # traceback every cycle and logs one WARNING instead: a bad/expired token
@@ -474,6 +478,13 @@ class GitSyncSettings(BaseSettings):
         deployment on a bad env var. app.py warns once it knows the mode.
         """
         return bool(self.git_sync_repo_url and self.git_sync_enabled)
+
+    @property
+    def git_sync_secret_fallback_keys(self) -> tuple[str, ...]:
+        """git_sync_secret_fallbacks as a tuple, minus blanks and the current secret."""
+        return split_secret_list(
+            self.git_sync_secret_fallbacks, exclude=self.git_sync_secret
+        )
 
 
 class SlackAppSettings(BaseModel):
