@@ -35,7 +35,29 @@ def ensure_utc(dt: datetime) -> datetime:
     return dt
 
 
+def to_utc(dt: datetime) -> datetime:
+    """Return the instant ``dt`` carries as a UTC datetime; naive means UTC.
+
+    Unlike :func:`ensure_utc`, this converts an aware datetime to UTC. Use it on
+    datetimes a client sends before binding or storing them: SQLite keeps only
+    the wall-clock time, so ``11:00+02:00`` would otherwise act as ``11:00`` UTC.
+    Raises ``ValueError`` when the UTC instant falls outside ``datetime``'s range.
+    """
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    try:
+        return dt.astimezone(UTC)
+    except OverflowError:
+        raise ValueError(
+            f"{dt.isoformat()} is out of range once converted to UTC"
+        ) from None
+
+
 # Annotated datetime type that guarantees UTC-aware serialisation.
 # Use this instead of bare ``datetime`` in Pydantic response schemas so that
 # naive datetimes returned by SQLite are transparently normalised to UTC.
 UtcDatetime = Annotated[datetime, AfterValidator(ensure_utc)]
+
+# Annotated datetime type for client input, converted to UTC (see ``to_utc``).
+# An out-of-range instant fails validation with a 422, not a 500.
+UtcInstant = Annotated[datetime, AfterValidator(to_utc)]

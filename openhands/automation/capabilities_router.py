@@ -6,8 +6,8 @@ acceptable, so a bad configuration is caught before an automation exists.
 Neither endpoint writes.
 """
 
-import fnmatch
 import logging
+import uuid
 from zoneinfo import available_timezones
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -22,20 +22,23 @@ from openhands.automation.draft_schemas import (
     normalize_draft_body,
 )
 from openhands.automation.event_schemas import parse_event
-from openhands.automation.event_schemas.github import (
-    get_supported_event_patterns,
-    get_supported_event_types,
+from openhands.automation.event_schemas.catalog import (
+    SOURCE_LABELS,
+    event_options,
+    pattern_can_match,
+    supported_event_patterns,
 )
+from openhands.automation.factory.router import authorize_factory_change
 from openhands.automation.filter_eval import FilterFunctions
 from openhands.automation.providers import builtin_sources
 from openhands.automation.scheduler import POLL_INTERVAL_SECONDS
 from openhands.automation.schemas import (
     CapabilitiesResponse,
-    CreateAutomationRequest,
     CronCapabilities,
     CronTrigger,
     DraftValidationError,
     EventCapabilities,
+    EventOption,
     EventTrigger,
     TriggerCapabilities,
     ValidateDraftRequest,
@@ -53,6 +56,8 @@ from openhands.automation.utils.model_profiles import (
     validate_agent_profile_combination,
     validate_model_profile_for_user,
 )
+from openhands.automation.utils.timeout import get_max_automation_timeout_seconds
+from openhands.automation.webhook_policy import trigger_webhook_validation_errors
 from openhands.workspace import GitProvider
 
 
@@ -67,15 +72,24 @@ _require_view_automations = require_permission("view_automations")
 _STATIC_FEATURES = (
     "automationDescription",
     "automationDrafts",
+    # An automation that runs as a person can be private, and its visibility
+    # is reported.
+    "automationVisibility",
     "conversationDispatch",
     # Can run a client-supplied tarball, so an entry may ship a script bundle.
     "customTarball",
+    # Factories can be created, and automations created in or moved into one.
+    "factories",
     "mcpTools",
     "presetPlugin",
     "presetPrompt",
     "repoClone",
     # A preset's repositories can be changed with PATCH after creation.
     "repoUpdate",
+    "pluginConfigUpdate",
+    # An automation can run as a service account, and its run-as kind is
+    # reported; admins may edit and enable those.
+    "serviceAccountRunAs",
 )
 
 # Tags Pydantic inserts into an error location for the trigger union.
@@ -100,10 +114,11 @@ async def get_capabilities(
     if not (config.service.is_local_mode or config.service.service_key):
         return CapabilitiesResponse(
             ready=False,
-            max_automation_timeout_seconds=config.sandbox.max_run_duration,
+            max_automation_timeout_seconds=get_max_automation_timeout_seconds(),
             trigger_kinds=[],
             event_sources=[],
             event_types=[],
+            event_types_by_source={},
             triggers=TriggerCapabilities(),
             features=[],
             repo_providers=[],
@@ -119,20 +134,41 @@ async def get_capabilities(
     # conversation server resolves it - the Agent Server locally, the OpenHands
     # app server in cloud, which has to be a version that serves
     # /api/agent-profiles.
-    features = [*_STATIC_FEATURES, "agentProfiles"]
+    features = [
+        *_STATIC_FEATURES,
+        "agentProfiles",
+        "pluginSpecAgentProfiles",
+        "presetAgentProfiles",
+    ]
     if webhook_sources:
         features.append("webhookDelivery")
     if config.kv.enabled:
-        features.append("kvStore")
+        features.extend(["kvStore", "outcomes"])
+    # Runs with max_budget_per_run fail closed unless their agent server
+    # advertises the conversation budget contract. Prompt presets pass it to
+    # the conversation they start; custom SDK code receives it in the run env.
+    features.append("maxBudgetPerRun")
 
     return CapabilitiesResponse(
         ready=True,
-        max_automation_timeout_seconds=config.sandbox.max_run_duration,
+        max_automation_timeout_seconds=get_max_automation_timeout_seconds(),
         trigger_kinds=["cron", "event"] if event_sources else ["cron"],
         event_sources=event_sources,
         event_types=(
-            get_supported_event_patterns() if "github" in event_sources else []
+            supported_event_patterns("github") or []
+            if "github" in event_sources
+            else []
         ),
+        event_types_by_source={
+            source: patterns
+            for source in event_sources
+            if (patterns := supported_event_patterns(source)) is not None
+        },
+        event_options_by_source={
+            source: [EventOption.model_validate(option) for option in options]
+            for source in event_sources
+            if (options := event_options(source)) is not None
+        },
         triggers=TriggerCapabilities(
             cron=CronCapabilities(
                 min_interval_seconds=_cron_interval_floor(),
@@ -170,14 +206,8 @@ async def validate_draft(
         "Validating draft for %s (automation_id=%s)", body.endpoint, body.automation_id
     )
 
-    # A saved draft has no agent profile, so the draft shape does not know the
-    # field. Creation does, and preflight answers for creation: the profile
-    # skips the shape and is checked by the model creation itself uses.
-    shape = {k: v for k, v in body.draft.items() if k != "agent_profile_id"}
     try:
-        normalized_draft = normalize_draft_body(body.endpoint, shape)
-        if "agent_profile_id" in body.draft:
-            normalized_draft["agent_profile_id"] = body.draft["agent_profile_id"]
+        normalized_draft = normalize_draft_body(body.endpoint, body.draft)
         draft = FINAL_DRAFT_MODELS[body.endpoint].model_validate(normalized_draft)
     except ValidationError as e:
         return ValidateDraftResponse(valid=False, errors=_schema_errors(e))
@@ -186,14 +216,18 @@ async def validate_draft(
     # A failure to ask must not cost the caller the verdicts below: preflight is
     # advisory and creation repeats the check, so the profile is left unjudged.
     profile_error: DraftValidationError | None = None
-    if isinstance(draft, CreateAutomationRequest):
-        try:
-            await ensure_agent_profile_exists(draft.agent_profile_id, request, user)
-        except HTTPException as e:
-            if e.status_code == 422:
-                profile_error = _agent_profile_error(e)
-            else:
-                logger.warning("Preflight could not check the agent profile: %s", e)
+    try:
+        await ensure_agent_profile_exists(
+            draft.agent_profile_id,
+            request,
+            user,
+            runs_as_user_id=draft.run_as_user_id,
+        )
+    except HTTPException as e:
+        if e.status_code == 422:
+            profile_error = _agent_profile_error(e)
+        else:
+            logger.warning("Preflight could not check the agent profile: %s", e)
 
     errors: list[DraftValidationError] = []
     sample_event_matched: bool | None = None
@@ -209,16 +243,22 @@ async def validate_draft(
             )
         )
 
-    if isinstance(draft, CreateAutomationRequest):
-        try:
-            validate_agent_profile_combination(draft.agent_profile_id, draft.model)
-        except HTTPException as e:
-            errors.append(_agent_profile_error(e))
+    try:
+        validate_agent_profile_combination(draft.agent_profile_id, draft.model)
+    except HTTPException as e:
+        errors.append(_agent_profile_error(e))
+
+    errors.extend(await factory_id_errors(draft.factory_id, user, session))
 
     trigger = draft.trigger
     if isinstance(trigger, CronTrigger):
         errors.extend(_cron_errors(trigger))
     elif isinstance(trigger, EventTrigger):
+        errors.extend(
+            await trigger_webhook_validation_errors(
+                user.org_id, trigger.model_dump(), session
+            )
+        )
         delivery = await get_event_source_delivery(trigger.source, user.org_id, session)
         if delivery is None:
             errors.append(
@@ -263,6 +303,26 @@ async def validate_draft(
     )
 
 
+async def factory_id_errors(
+    factory_id: uuid.UUID | None, user: AuthenticatedUser, session: AsyncSession
+) -> list[DraftValidationError]:
+    """The problems creating the draft in ``factory_id`` would hit: the same
+    checks the create endpoints make, reported before the real create fails."""
+    if factory_id is None:
+        return []
+    try:
+        await authorize_factory_change(session, user, factory_id)
+    except HTTPException as e:
+        return [
+            DraftValidationError(
+                field="factory_id",
+                code=f"factory_id_{e.status_code}",
+                message=str(e.detail),
+            )
+        ]
+    return []
+
+
 def _agent_profile_error(error: HTTPException) -> DraftValidationError:
     return DraftValidationError(
         field="agent_profile_id",
@@ -299,23 +359,15 @@ def _event_type_errors(trigger: EventTrigger) -> list[DraftValidationError]:
     Only sources publishing a known catalog can be checked. A custom webhook's
     event keys are whatever its own expression extracts, so anything matches.
     """
-    if trigger.source != "github":
-        return []
-
-    supported = get_supported_event_types()
+    label = SOURCE_LABELS.get(trigger.source, trigger.source)
     return [
         DraftValidationError(
             field="trigger.on",
             code="event_type_not_delivered",
-            message=f"This deployment cannot parse '{pattern}' events from GitHub.",
+            message=f"This deployment cannot parse '{pattern}' events from {label}.",
         )
         for pattern in trigger.event_patterns
-        if not any(
-            # Compare event types with the pattern's own wildcards, the way the
-            # trigger matcher compares a delivered event key.
-            fnmatch.fnmatch(event_type, pattern.split(".", 1)[0])
-            for event_type in supported
-        )
+        if pattern_can_match(trigger.source, pattern) is False
     ]
 
 

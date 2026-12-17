@@ -3051,6 +3051,10 @@ def validate_command(command: str) -> str | None:
     return None
 
 
+# `--check FIELD OP`, not `--check-header`; quoted fields are rare enough to skip.
+CHECK_CLAUSE_RE = re.compile(r"--check\s+([^\s'\"]+)\s+([^\s'\"]+)")
+
+
 def check_family(path: Path, routes: Sequence[dict[str, Any]] | None) -> list[str]:
     problems: list[str] = []
     text = path.read_text()
@@ -3109,6 +3113,13 @@ def check_family(path: Path, routes: Sequence[dict[str, Any]] | None) -> list[st
         if FENCE_RE.match(line):
             in_fence = not in_fence
             continue
+        if in_fence:
+            for match in CHECK_CLAUSE_RE.finditer(line):
+                if match.group(2) not in CHECK_OPS:
+                    problems.append(
+                        f"line {number}: --check {match.group(1)} {match.group(2)}: "
+                        f"unknown OP; use {', '.join(CHECK_OPS)}"
+                    )
         if in_fence and line.strip().startswith("! "):
             problems.append(
                 f"line {number}: `! cmd` never fails under set -e; use "

@@ -9,10 +9,13 @@ import uuid
 from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from sqlalchemy import select
 
-from openhands.automation.config import Settings, clear_config_cache
+from openhands.automation import runtime_policy
+from openhands.automation.backends.cloud import CloudSandboxBackend
+from openhands.automation.config import Settings, clear_config_cache, get_config
 from openhands.automation.models import (
     Automation,
     AutomationRun,
@@ -20,7 +23,12 @@ from openhands.automation.models import (
     IntegrationEvent,
 )
 from openhands.automation.utils import utcnow
-from openhands.automation.utils.agent_server import VerificationResult
+from openhands.automation.utils.agent_server import (
+    BashCommandResult,
+    VerificationResult,
+)
+from openhands.automation.utils.api_key import APIKeyError
+from openhands.automation.utils.timeout import resolve_automation_timeout_seconds
 from openhands.automation.watchdog import (
     PRUNE_BATCH_SIZE,
     _should_cleanup_after_terminal,
@@ -379,6 +387,121 @@ class TestVerifyAndMarkRunFirstRunOutcome:
             assert first_run["failure_stage"] == "watchdog"
 
 
+class _FakeTelemetryResponse:
+    def raise_for_status(self) -> None:
+        return None
+
+
+class _FakeTelemetryClient:
+    """Stand-in for the external PostHog HTTP transport only."""
+
+    def __init__(self) -> None:
+        self.posts: list[tuple[str, dict]] = []
+
+    async def post(self, url: str, json: dict) -> _FakeTelemetryResponse:
+        self.posts.append((url, json))
+        return _FakeTelemetryResponse()
+
+
+class TestVerifyAndMarkRunTelemetry:
+    """Terminal watchdog failures emit bounded, categorized telemetry."""
+
+    @pytest.mark.parametrize(
+        ("exit_code", "expected_kind"),
+        [(1, "execution_error"), (-1, "timeout")],
+    )
+    @pytest.mark.asyncio
+    async def test_verified_failure_emits_categorized_telemetry(
+        self, monkeypatch, mock_settings, exit_code, expected_kind
+    ):
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        from sqlalchemy.orm import selectinload
+
+        from openhands.automation import telemetry
+        from openhands.automation.models import Base
+
+        monkeypatch.setenv("AUTOMATION_POSTHOG_API_KEY", "ph_test")
+        monkeypatch.delenv("AUTOMATION_AGENT_SERVER_URL", raising=False)
+        clear_config_cache()
+        fake_client = _FakeTelemetryClient()
+        monkeypatch.setattr(telemetry, "_telemetry_http_client", fake_client)
+
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            session_factory = async_sessionmaker(engine, expire_on_commit=False)
+            async with session_factory() as session:
+                automation = Automation(
+                    user_id=TEST_USER_ID,
+                    org_id=TEST_ORG_ID,
+                    name="Telemetry Automation",
+                    trigger={"type": "cron", "schedule": "* * * * *"},
+                    tarball_path="s3://bucket/code.tar.gz",
+                    entrypoint="uv run main.py",
+                    enabled=True,
+                    timeout=60,
+                )
+                session.add(automation)
+                await session.commit()
+                now = utcnow()
+                run = AutomationRun(
+                    automation_id=automation.id,
+                    status=AutomationRunStatus.RUNNING,
+                    sandbox_id="test-sandbox-123",
+                    started_at=now - timedelta(minutes=5),
+                    timeout_at=now - timedelta(minutes=1),
+                )
+                session.add(run)
+                await session.commit()
+                run_id = run.id
+
+            verification = VerificationResult(
+                verified=True,
+                success=False,
+                exit_code=exit_code,
+                stdout="",
+                stderr="boom token=sekrit",
+            )
+            mock_backend = _create_mock_backend(verification)
+            with patch(
+                "openhands.automation.watchdog.get_backend",
+                return_value=mock_backend,
+            ):
+                async with session_factory() as session:
+                    run = (
+                        (
+                            await session.execute(
+                                select(AutomationRun)
+                                .options(selectinload(AutomationRun.automation))
+                                .where(AutomationRun.id == run_id)
+                            )
+                        )
+                        .scalars()
+                        .first()
+                    )
+                    assert run is not None
+                    result = await _verify_and_mark_run(session, run, mock_settings)
+                    await session.commit()
+
+            assert result is True
+            assert len(fake_client.posts) == 1
+            _, payload = fake_client.posts[0]
+            assert payload["event"] == "automation_run_failed"
+            assert payload["distinct_id"] == str(TEST_USER_ID)
+            properties = payload["properties"]
+            assert properties["failure_kind"] == expected_kind
+            assert properties["failure_stage"] == "watchdog"
+            assert properties["trigger_source"] == "watchdog"
+            assert properties["trigger_type"] == "cron"
+            assert properties["run_status"] == "FAILED"
+            assert properties["deployment_mode"] == "cloud"
+            assert "sekrit" not in str(properties)
+        finally:
+            await engine.dispose()
+            clear_config_cache()
+
+
 class TestVerifyAndMarkRunVerificationFailed:
     """Tests for _verify_and_mark_run when verification fails."""
 
@@ -508,6 +631,122 @@ class TestVerifyAndMarkRunVerificationFailed:
         mock_backend.cleanup_after_verification.assert_not_called()
 
 
+class TestVerifyAndMarkRunTransientKeyMint:
+    """A transient failure minting the verification API key is not terminal.
+
+    Runs the real watchdog scan and ``CloudSandboxBackend.verify_run``; only
+    the key mint and the sandbox/agent-server HTTP calls are stubbed.
+    """
+
+    @pytest.fixture
+    def cloud_verification(self, monkeypatch):
+        mint_errors: list[Exception] = []
+        mint_calls: list[uuid.UUID] = []
+
+        async def mint(run):
+            mint_calls.append(run.id)
+            if mint_errors:
+                raise mint_errors.pop(0)
+            return "sk-user"
+
+        async def agent_url(client, api_url, api_key, sandbox_id):
+            return ("http://agent.test", "sess")
+
+        async def bash_result(agent_url, session_key, command_id=None):
+            return BashCommandResult(found=True, exit_code=0)
+
+        monkeypatch.setattr(
+            "openhands.automation.backends.cloud.get_api_key_for_automation_run", mint
+        )
+        monkeypatch.setattr(
+            "openhands.automation.utils.sandbox.get_sandbox_agent_url", agent_url
+        )
+        monkeypatch.setattr(
+            "openhands.automation.utils.sandbox.get_last_bash_command_result",
+            bash_result,
+        )
+        monkeypatch.setattr(
+            "openhands.automation.backends.cloud.cleanup_sandbox", AsyncMock()
+        )
+        monkeypatch.setattr(
+            "openhands.automation.watchdog.get_backend",
+            lambda run: CloudSandboxBackend(api_url="https://api.test", run=run),
+        )
+        return mint_errors, mint_calls
+
+    @staticmethod
+    def _network_error() -> APIKeyError:
+        error = APIKeyError("Request failed: connection reset")
+        error.__cause__ = httpx.ConnectError("connection reset")
+        return error
+
+    @staticmethod
+    def _forbidden() -> APIKeyError:
+        request = httpx.Request("POST", "https://api.test/api/service/keys")
+        error = APIKeyError("HTTP 403: not a member", status_code=403)
+        error.__cause__ = httpx.HTTPStatusError(
+            "forbidden", request=request, response=httpx.Response(403)
+        )
+        return error
+
+    async def test_one_failed_key_mint_does_not_fail_a_finished_run(
+        self,
+        async_session_factory,
+        automation_with_run,
+        mock_settings,
+        cloud_verification,
+    ):
+        mint_errors, mint_calls = cloud_verification
+        mint_errors.append(self._network_error())
+        run_id = automation_with_run["run_id"]
+
+        marked = await mark_stale_runs(async_session_factory, mock_settings)
+
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            assert run.status == AutomationRunStatus.RUNNING, run.error_detail
+            assert marked == 0
+            assert run.status_detail["phase"] == "verification"
+            assert run.status_detail["transient"] is True
+            assert run.status_detail["kind"] == "transport"
+            assert run.status_detail["source"] == "openhands_api"
+            assert "connection reset" in run.status_detail["detail"]
+
+        marked = await mark_stale_runs(async_session_factory, mock_settings)
+
+        assert marked == 1
+        assert len(mint_calls) == 2
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            assert run.status == AutomationRunStatus.COMPLETED
+
+    @pytest.mark.parametrize("error_kind", ["forbidden", "bad_response"])
+    async def test_permanent_key_mint_failure_still_fails_the_run(
+        self,
+        error_kind,
+        async_session_factory,
+        automation_with_run,
+        mock_settings,
+        cloud_verification,
+    ):
+        mint_errors, _ = cloud_verification
+        mint_errors.append(
+            self._forbidden()
+            if error_kind == "forbidden"
+            else APIKeyError("API key not found in response: []")
+        )
+        run_id = automation_with_run["run_id"]
+
+        marked = await mark_stale_runs(async_session_factory, mock_settings)
+
+        assert marked == 1
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            assert run.status == AutomationRunStatus.FAILED
+            assert "verification failed" in run.error_detail
+            assert run.status_detail["transient"] is False
+
+
 class TestVerifyAndMarkRunStillRunning:
     """Tests for the bounded deferral when the bash command may still be running."""
 
@@ -550,6 +789,75 @@ class TestVerifyAndMarkRunStillRunning:
             # Deadline pushed up to one watchdog interval into the future.
             deferred_for = (run.timeout_at - utcnow()).total_seconds()
             assert 0 < deferred_for <= mock_settings.watchdog_interval_seconds
+
+    @pytest.mark.parametrize(
+        ("stored_timeout", "legacy_budget"), [(None, 600), (3600, 1800)]
+    )
+    async def test_unstamped_run_keeps_watchdog_grace_after_policy_refresh(
+        self,
+        async_session_factory,
+        automation_with_run,
+        monkeypatch,
+        stored_timeout,
+        legacy_budget,
+    ):
+        config = get_config()
+        monkeypatch.setattr(config.service, "service_key", "synthetic-key")
+        monkeypatch.setattr(config.sandbox, "default_run_duration", 600)
+        monkeypatch.setattr(config.sandbox, "max_run_duration", 1800)
+        monkeypatch.setattr(
+            runtime_policy, "_policy", runtime_policy.AutomationRuntimePolicy()
+        )
+
+        started_at = utcnow()
+        original_deadline = started_at + timedelta(
+            seconds=legacy_budget + config.sandbox.run_timeout_margin
+        )
+        hard_deadline = started_at + timedelta(
+            seconds=legacy_budget
+            + config.sandbox.sandbox_ready_timeout
+            + config.sandbox.run_timeout_hard_grace
+        )
+        run_id = automation_with_run["run_id"]
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            automation = await session.get(Automation, run.automation_id)
+            automation.timeout = stored_timeout
+            run.started_at = started_at
+            run.timeout_at = original_deadline
+            run.run_metadata = None
+            await session.commit()
+
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"max_run_duration": 60})
+        )
+        async with httpx.AsyncClient(transport=transport) as client:
+            await runtime_policy.refresh_policy(client, config.service)
+        assert resolve_automation_timeout_seconds(stored_timeout) == 60
+
+        backend = _create_mock_backend(
+            VerificationResult(verified=False, error="Command still running")
+        )
+        with patch("openhands.automation.watchdog.get_backend", return_value=backend):
+            with patch(
+                "openhands.automation.watchdog.utcnow",
+                return_value=original_deadline + timedelta(seconds=300),
+            ):
+                assert await mark_stale_runs(async_session_factory, config.service) == 0
+            backend.cleanup_after_verification.assert_not_awaited()
+            async with async_session_factory() as session:
+                run = await session.get(AutomationRun, run_id)
+                assert run.status == AutomationRunStatus.RUNNING
+
+            with patch(
+                "openhands.automation.watchdog.utcnow",
+                return_value=hard_deadline + timedelta(seconds=1),
+            ):
+                assert await mark_stale_runs(async_session_factory, config.service) == 1
+            backend.cleanup_after_verification.assert_awaited_once()
+            async with async_session_factory() as session:
+                run = await session.get(AutomationRun, run_id)
+                assert run.status == AutomationRunStatus.FAILED
 
     @pytest.mark.asyncio
     async def test_still_running_past_hard_cap_marks_timed_out(
@@ -686,6 +994,41 @@ class TestPruneIntegrationEvents:
         assert await prune_integration_events(async_session_factory, settings) == 1
         assert await prune_integration_events(async_session_factory, settings) == 0
 
+    @pytest.mark.asyncio
+    # A row held in share mode blocks the DELETE too, so the prune must skip it.
+    @pytest.mark.parametrize(
+        "other_lock", [{}, {"read": True}], ids=["for_update", "for_share"]
+    )
+    async def test_skips_rows_another_prune_holds(
+        self, async_session_factory, other_lock
+    ):
+        """A prune skips rows another prune holds instead of waiting on them."""
+        settings = Settings(integration_event_retention_days=1)
+
+        async with async_session_factory() as session:
+            session.add(_make_event(timedelta(days=2), index=1))
+            session.add(_make_event(timedelta(days=2), index=2))
+            await session.commit()
+
+        async with async_session_factory() as other_prune:
+            locked_id = (
+                await other_prune.execute(
+                    select(IntegrationEvent.id)
+                    .where(IntegrationEvent.provider_event_id == "delivery-1")
+                    .with_for_update(**other_lock)
+                )
+            ).scalar_one()
+
+            pruned = await asyncio.wait_for(
+                prune_integration_events(async_session_factory, settings), timeout=5
+            )
+            await other_prune.rollback()
+
+        assert pruned == 1
+        async with async_session_factory() as session:
+            surviving = (await session.execute(select(IntegrationEvent.id))).scalars()
+            assert list(surviving) == [locked_id]
+
     def test_batch_size_is_bounded(self):
         """An unbounded default is the bug this guards."""
         assert 0 < PRUNE_BATCH_SIZE <= 10_000
@@ -771,6 +1114,50 @@ class TestDeferredSandboxCleanup:
             run = await session.get(AutomationRun, run_id)
             assert run.status == AutomationRunStatus.FAILED
             assert run.sandbox_cleanup_due_at is not None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "verification",
+        [
+            VerificationResult(
+                verified=True, success=True, exit_code=0, stdout="ok", stderr=""
+            ),
+            VerificationResult(verified=False, error="Sandbox not available"),
+        ],
+        ids=["verified-exit", "timed-out"],
+    )
+    async def test_a_shared_sandbox_is_neither_paused_nor_booked_for_deletion(
+        self, async_session_factory, automation_with_run, mock_settings, verification
+    ):
+        """Other conversations use it: the backend stops the run's work instead."""
+        run_id = automation_with_run["run_id"]
+        settings = mock_settings.model_copy(
+            update={"sandbox_cleanup_delay_seconds": 600}
+        )
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            run.sandbox_shared = True
+            await session.commit()
+
+        mock_backend = _create_mock_backend(verification)
+        with (
+            patch(
+                "openhands.automation.watchdog.get_backend", return_value=mock_backend
+            ),
+            patch(
+                "openhands.automation.watchdog.pause_sandbox", new_callable=AsyncMock
+            ) as mock_pause,
+        ):
+            async with async_session_factory() as session:
+                run = await session.get(AutomationRun, run_id)
+                await _verify_and_mark_run(session, run, settings)
+                await session.commit()
+
+        mock_pause.assert_not_awaited()
+        mock_backend.cleanup_after_verification.assert_awaited_once_with(str(run_id))
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            assert run.sandbox_cleanup_due_at is None
 
     @pytest.mark.asyncio
     async def test_sweep_deletes_only_due_sandboxes_and_clears_their_stamp(

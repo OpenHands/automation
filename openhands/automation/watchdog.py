@@ -43,9 +43,15 @@ from openhands.automation.models import (
     AutomationRunStatus,
     IntegrationEvent,
 )
+from openhands.automation.runtime_policy import RUN_TIMEOUT_METADATA_KEY
 from openhands.automation.telemetry import capture_automation_event
 from openhands.automation.utils import log_extra
-from openhands.automation.utils.agent_server import VerificationOutcome
+from openhands.automation.utils.agent_server import (
+    VerificationOutcome,
+    VerificationResult,
+)
+from openhands.automation.utils.api_key import APIKeyError
+from openhands.automation.utils.change_events import SYSTEM_ACTOR, set_audit_actor
 from openhands.automation.utils.run import record_first_run_outcome
 from openhands.automation.utils.run_status_detail import (
     RunStatusDetailKind,
@@ -56,7 +62,8 @@ from openhands.automation.utils.run_status_detail import (
 )
 from openhands.automation.utils.sandbox import pause_sandbox
 from openhands.automation.utils.time import ensure_utc, utcnow
-from openhands.automation.utils.timeout import resolve_automation_timeout_seconds
+from openhands.automation.utils.timeout import resolve_deployment_timeout_seconds
+from openhands.automation.utils.transient import classify_httpx_transient_error
 from openhands.automation.utils.unhealthy import (
     maybe_disable_unhealthy_automation_after_run,
 )
@@ -128,9 +135,14 @@ async def _defer_still_running(
     """
     extra = log_extra(run_id=str(run.id), sandbox_id=run.sandbox_id)
     sandbox_cfg = get_config().sandbox
-    effective_timeout = resolve_automation_timeout_seconds(
-        await _get_automation_timeout(session, run)
-    )
+    effective_timeout = (run.run_metadata or {}).get(RUN_TIMEOUT_METADATA_KEY)
+    if effective_timeout is None:
+        # Older dispatchers and dispatchers with policy disabled kept the
+        # deployment budget without stamping it. A policy learned later must
+        # not retroactively change their watchdog grace period.
+        effective_timeout = resolve_deployment_timeout_seconds(
+            await _get_automation_timeout(session, run)
+        )
     anchor = ensure_utc(run.started_at or run.created_at)
     hard_deadline = anchor + timedelta(
         seconds=sandbox_cfg.sandbox_ready_timeout
@@ -185,6 +197,19 @@ def _should_cleanup_after_terminal(
     return bool(run.sandbox_id) or backend.is_local_mode
 
 
+def _defers_sandbox_cleanup(run: AutomationRun, settings: Settings) -> bool:
+    """Whether the run's sandbox is paused now and deleted after the delay.
+
+    Never one shared with other conversations: the backend stops the run's
+    own work in it instead.
+    """
+    return bool(
+        settings.sandbox_cleanup_delay_seconds > 0
+        and run.sandbox_id
+        and run.sandbox_shared is not True
+    )
+
+
 async def _defer_sandbox_cleanup(
     session: AsyncSession,
     run: AutomationRun,
@@ -222,6 +247,35 @@ async def _defer_sandbox_cleanup(
         logger.warning("Pause after terminal verification failed: %s", e, extra=extra)
 
 
+async def _verify_run(backend: ExecutionBackend, run_id: str) -> VerificationResult:
+    """Verify a run, turning a transient error into a TRANSIENT_ERROR result.
+
+    The cloud backend mints a fresh API key before it reads the sandbox, so
+    one failed mint must not fail a run that may have finished.
+    """
+    try:
+        return await backend.verify_run(run_id)
+    except Exception as e:
+        cause = e.__cause__ if isinstance(e, APIKeyError) else e
+        if cause is None:
+            raise
+        source, operation = (
+            ("openhands_api", "create_api_key")
+            if isinstance(e, APIKeyError)
+            else ("automation_service", "verify_run")
+        )
+        error_info = classify_httpx_transient_error(
+            cause, source=source, operation=operation
+        )
+        if error_info is None:
+            raise
+        return VerificationResult(
+            outcome=VerificationOutcome.TRANSIENT_ERROR,
+            detail=error_info.detail,
+            error_info=error_info,
+        )
+
+
 async def _verify_and_mark_run(
     session: AsyncSession,
     run: AutomationRun,
@@ -244,9 +298,10 @@ async def _verify_and_mark_run(
     # Verify run status via backend
     try:
         logger.info("Verifying run status via backend", extra=extra)
-        verification = await backend.verify_run(run_id)
+        verification = await _verify_run(backend, run_id)
     except Exception as e:
         logger.warning("Failed to verify run: %s", e, extra=extra)
+        error_detail = f"Timed out: verification failed: {e}"
         stmt = (
             update(AutomationRun)
             .where(
@@ -256,7 +311,7 @@ async def _verify_and_mark_run(
             .values(
                 status=AutomationRunStatus.FAILED,
                 completed_at=now,
-                error_detail=f"Timed out: verification failed: {e}",
+                error_detail=error_detail,
                 status_detail=run_status_detail_from_exception(
                     e,
                     phase=RunStatusPhase.VERIFICATION,
@@ -268,6 +323,10 @@ async def _verify_and_mark_run(
         )
         result: CursorResult = await session.execute(stmt)  # type: ignore[assignment]
         if result.rowcount > 0:
+            # The UPDATE above bypasses the ORM object; sync it so telemetry
+            # derives run_status/failure_kind from the persisted values.
+            run.status = AutomationRunStatus.FAILED
+            run.error_detail = error_detail
             await capture_automation_event(
                 "automation_run_failed",
                 automation=_loaded_automation(run),
@@ -288,6 +347,7 @@ async def _verify_and_mark_run(
         VerificationOutcome.FAILED,
     ):
         exit_code = verification.exit_code
+        error_detail: str | None = None
 
         # Command completed successfully; the callback was missed.
         if verification.outcome == VerificationOutcome.COMPLETED:
@@ -385,6 +445,13 @@ async def _verify_and_mark_run(
 
         result = await session.execute(stmt)  # type: ignore[assignment]
         if result.rowcount > 0:
+            run.status = (
+                AutomationRunStatus.COMPLETED
+                if exit_code == 0
+                else AutomationRunStatus.FAILED
+            )
+            if exit_code != 0:
+                run.error_detail = error_detail
             await capture_automation_event(
                 "automation_run_completed"
                 if exit_code == 0
@@ -408,7 +475,7 @@ async def _verify_and_mark_run(
         if result.rowcount > 0:
             keep_alive = await _get_automation_keep_alive(session, run)
             if _should_cleanup_after_terminal(run, keep_alive, backend):
-                if settings.sandbox_cleanup_delay_seconds > 0 and run.sandbox_id:
+                if _defers_sandbox_cleanup(run, settings):
                     await _defer_sandbox_cleanup(session, run, backend, settings, now)
                 else:
                     try:
@@ -484,7 +551,7 @@ async def _verify_and_mark_run(
     if not skip_local_cleanup and _should_cleanup_after_terminal(
         run, keep_alive, backend
     ):
-        if settings.sandbox_cleanup_delay_seconds > 0 and run.sandbox_id:
+        if _defers_sandbox_cleanup(run, settings):
             await _defer_sandbox_cleanup(session, run, backend, settings, now)
         else:
             try:
@@ -538,6 +605,8 @@ async def _verify_and_mark_run(
     )
     result = await session.execute(stmt)  # type: ignore[assignment]
     if result.rowcount > 0:
+        run.status = AutomationRunStatus.FAILED
+        run.error_detail = f"Timed out: {error_msg}"
         await capture_automation_event(
             "automation_run_failed",
             automation=_loaded_automation(run),
@@ -574,6 +643,7 @@ async def mark_stale_runs(
     marked = 0
 
     async with session_factory() as session:
+        set_audit_actor(session, SYSTEM_ACTOR)
         # Fetch stale run IDs only — close this session before doing any
         # per-run work so we don't hold locks across slow verify calls.
         result = await session.execute(
@@ -587,6 +657,7 @@ async def mark_stale_runs(
 
     for run_id in stale_run_ids:
         async with session_factory() as session:
+            set_audit_actor(session, SYSTEM_ACTOR)
             # Re-fetch with automation relationship inside a fresh session.
             result = await session.execute(
                 select(AutomationRun)
@@ -778,6 +849,7 @@ async def purge_terminal_workspaces(
         # The single query is safe because the candidate list is bounded by
         # the classification window (150 entries with the default settings).
         async with session_factory() as session:
+            set_audit_actor(session, SYSTEM_ACTOR)
             stmt = select(
                 AutomationRun.id,
                 AutomationRun.status,
@@ -888,12 +960,15 @@ async def prune_integration_events(
     cutoff = utcnow() - timedelta(days=settings.integration_event_retention_days)
 
     async with session_factory() as session:
+        set_audit_actor(session, SYSTEM_ACTOR)
         result: CursorResult = await session.execute(  # type: ignore[assignment]
             delete(IntegrationEvent).where(
                 IntegrationEvent.id.in_(
                     select(IntegrationEvent.id)
                     .where(IntegrationEvent.received_at < cutoff)
                     .limit(PRUNE_BATCH_SIZE)
+                    # Overlapping prunes that wait on each other's rows deadlock.
+                    .with_for_update(skip_locked=True)
                 )
             )
         )
@@ -916,6 +991,7 @@ async def cleanup_due_sandboxes(
     """
     now = utcnow()
     async with session_factory() as session:
+        set_audit_actor(session, SYSTEM_ACTOR)
         result = await session.execute(
             select(AutomationRun.id)
             .where(
@@ -930,6 +1006,7 @@ async def cleanup_due_sandboxes(
     cleaned = 0
     for run_id in due_run_ids:
         async with session_factory() as session:
+            set_audit_actor(session, SYSTEM_ACTOR)
             # Re-fetch with the automation relationship so the backend can
             # mint the per-user API key it deletes with.
             result = await session.execute(

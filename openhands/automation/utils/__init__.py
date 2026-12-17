@@ -13,7 +13,13 @@ from openhands.automation.utils.cron import (
     validate_timezone_name,
 )
 from openhands.automation.utils.log_context import log_extra
-from openhands.automation.utils.time import UtcDatetime, ensure_utc, utcnow
+from openhands.automation.utils.time import (
+    UtcDatetime,
+    UtcInstant,
+    ensure_utc,
+    to_utc,
+    utcnow,
+)
 
 
 __all__ = [
@@ -27,6 +33,8 @@ __all__ = [
     "validate_timezone_name",
     "log_extra",
     "UtcDatetime",
+    "UtcInstant",
     "ensure_utc",
+    "to_utc",
     "utcnow",
 ]

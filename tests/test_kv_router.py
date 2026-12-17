@@ -188,6 +188,37 @@ class TestKVTokenAuth:
 
         result = verify_kv_token(TEST_KV_SECRET, token)
         assert result.automation_id == TEST_AUTOMATION_ID
+        assert result.run_id == TEST_RUN_ID
+        assert result.scope is None
+
+    def test_token_without_run_id_remains_valid(self):
+        """Legacy KV tokens without run scope can still access KV state."""
+        from openhands.automation.utils.kv import create_kv_token, verify_kv_token
+
+        token = create_kv_token(
+            secret=TEST_KV_SECRET,
+            automation_id=TEST_AUTOMATION_ID,
+        )
+
+        result = verify_kv_token(TEST_KV_SECRET, token)
+        assert result.automation_id == TEST_AUTOMATION_ID
+        assert result.run_id is None
+
+    def test_scoped_token_verifies_scope(self):
+        """Scoped tokens preserve their scope claim."""
+        from openhands.automation.utils.kv import create_kv_token, verify_kv_token
+
+        token = create_kv_token(
+            secret=TEST_KV_SECRET,
+            automation_id=TEST_AUTOMATION_ID,
+            run_id=TEST_RUN_ID,
+            scope="outcomes",
+        )
+
+        result = verify_kv_token(TEST_KV_SECRET, token)
+        assert result.automation_id == TEST_AUTOMATION_ID
+        assert result.run_id == TEST_RUN_ID
+        assert result.scope == "outcomes"
 
     def test_invalid_token_raises_error(self):
         """Invalid token raises KVTokenError."""
@@ -287,6 +318,16 @@ class TestGetValue:
         assert data["key"] == "config"
         assert data["path"] == "database.host"
         assert data["value"] == "localhost"
+
+    async def test_get_value_with_malformed_path_is_400(self, kv_client, async_session):
+        """An unclosed bracket is a client error, as on PATCH (not a 500)."""
+        await create_test_state(async_session, TEST_AUTOMATION_ID, {"cfg": {"a": 1}})
+        await async_session.commit()
+
+        response = await kv_client.get("/api/automation/v1/kv/cfg?path=a[b")
+
+        assert response.status_code == 400
+        assert response.json()["detail"].startswith("invalid_path: ")
 
     async def test_get_value_with_meta(self, kv_client, async_session):
         """Get with meta=true returns timestamps."""
@@ -407,6 +448,23 @@ class TestPatchValue:
         data = response.json()
         assert data["path"] == "database.host"
         assert data["value"] == "new"
+
+    @pytest.mark.parametrize("path", ["", ".", "a[b"])
+    async def test_patch_empty_or_malformed_path_is_400(
+        self, kv_client, async_session, path
+    ):
+        """A path naming no field or with bad syntax is 400 and changes nothing."""
+        await create_test_state(async_session, TEST_AUTOMATION_ID, {"cfg": {"a": 1}})
+        await async_session.commit()
+
+        response = await kv_client.patch(
+            "/api/automation/v1/kv/cfg", json={"path": path, "value": 2}
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"].startswith("invalid_path: ")
+        response = await kv_client.get("/api/automation/v1/kv/cfg")
+        assert response.json()["value"] == {"a": 1}
 
     async def test_patch_not_found(self, kv_client):
         """Patch returns 404 for non-existent key."""

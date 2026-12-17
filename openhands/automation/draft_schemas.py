@@ -1,5 +1,6 @@
 """Endpoint-specific schemas for saved automation draft bodies."""
 
+import uuid
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -14,18 +15,27 @@ from pydantic import (
 )
 
 from openhands.automation.constants import MODEL_PROFILE_PATTERN
+from openhands.automation.models import AutomationVisibility
 from openhands.automation.preset_router import (
     MAX_VARIANTS,
     CreatePluginAutomationRequest,
     CreatePromptAutomationRequest,
 )
 from openhands.automation.schemas import (
+    FACTORY_ID_DESCRIPTION,
+    RUN_AS_USER_ID_DESCRIPTION,
+    TAGS_DESCRIPTION,
+    VISIBILITY_DESCRIPTION,
     AutomationState,
     CreateAutomationRequest,
     DraftEndpoint,
     TemplateProvenance,
     normalize_automation_state_enabled,
     validate_command_string,
+)
+from openhands.automation.tags import normalize_tags
+from openhands.automation.utils.conversation_budget import (
+    max_budget_per_run_field,
 )
 from openhands.automation.utils.timeout import validate_automation_timeout
 from openhands.sdk.plugin import PluginSource
@@ -96,7 +106,17 @@ DraftTrigger = Annotated[
 class _BaseDraftBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    run_as_user_id: uuid.UUID | None = Field(
+        default=None, description=RUN_AS_USER_ID_DESCRIPTION
+    )
+    visibility: AutomationVisibility | None = Field(
+        default=None, description=VISIBILITY_DESCRIPTION
+    )
+    agent_profile_id: uuid.UUID | None = None
     name: str | None = Field(default=None, min_length=1, max_length=500)
+    factory_id: uuid.UUID | None = Field(
+        default=None, description=FACTORY_ID_DESCRIPTION
+    )
     description: str | None = Field(default=None, max_length=2000)
     model: str | None = Field(
         default=None,
@@ -138,9 +158,15 @@ def _normalize_list_field(data: dict[str, Any], field: str) -> None:
 class RawAutomationDraftBody(_BaseDraftBody):
     """Partial body for the raw `/v1` automation creation endpoint."""
 
+    tags: list[str] = Field(default_factory=list, description=TAGS_DESCRIPTION)
     tarball_path: str | None = None
     setup_script_path: str | None = None
     entrypoint: str | None = None
+
+    @field_validator("tags")
+    @classmethod
+    def validate_tags(cls, v: list[str]) -> list[str]:
+        return normalize_tags(v)
 
     @field_validator("tarball_path")
     @classmethod
@@ -170,6 +196,7 @@ class PromptAutomationDraftBody(_BaseDraftBody):
 
     prompt: str | None = Field(default=None, min_length=1, max_length=50000)
     repos: list[RepoSource] | None = None
+    max_budget_per_run: float | None = max_budget_per_run_field()
 
     @model_validator(mode="before")
     @classmethod
@@ -258,4 +285,7 @@ def normalize_draft_body(
     endpoint: DraftEndpoint, draft_body: dict[str, Any]
 ) -> dict[str, Any]:
     """Return the canonical JSON body stored for a structurally valid draft."""
-    return parse_draft_body_shape(endpoint, draft_body).model_dump(exclude_none=True)
+    # JSON mode: the body is stored in a JSON column and run_as_user_id is a UUID.
+    return parse_draft_body_shape(endpoint, draft_body).model_dump(
+        mode="json", exclude_none=True
+    )

@@ -28,40 +28,85 @@ from fastapi import (
     Response,
     status,
 )
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import select
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.auth import (
     AuthenticatedUser,
-    require_permission,
+    get_http_client,
 )
+from openhands.automation.config import get_config
 from openhands.automation.constants import MODEL_PROFILE_PATTERN
 from openhands.automation.db import get_session
+from openhands.automation.factory.router import (
+    authorize_factory_for_create,
+    lock_factory_for_assignment,
+    reject_factory_conflict,
+)
 from openhands.automation.git_sync import mark_git_sync_dirty
 from openhands.automation.models import (
     Automation,
+    AutomationRunAsKind,
+    AutomationVisibility,
     TarballUpload,
     UploadStatus,
 )
 from openhands.automation.observability_associations import (
     validate_observability_associations as validate_observability_association_exprs,
 )
+from openhands.automation.outcome_parser_registry import validate_parser_registry
+from openhands.automation.outcome_parsers import (
+    OutcomeParserDefinition,
+    validate_outcome_parsers,
+)
+from openhands.automation.plugin_secrets import preflight_secret_lookup
+from openhands.automation.plugin_specs import (
+    PluginSecretLookup,
+    PluginSpecError,
+    no_plugin_secrets,
+    pin_plugin_refs,
+)
 from openhands.automation.schemas import (
+    FACTORY_ID_DESCRIPTION,
+    RUN_AS_USER_ID_DESCRIPTION,
+    VISIBILITY_DESCRIPTION,
     AutomationResponse,
     PublicAutomationState,
     TemplateProvenance,
     Trigger,
+    continue_conversation_keep_alive,
     normalize_automation_state_enabled,
+    reject_private_service_account,
     reject_public_draft_state,
 )
 from openhands.automation.storage import FileStore, ObjectNotFoundError, get_file_store
 from openhands.automation.telemetry import (
+    automation_created_event,
+    automation_created_properties,
     capture_automation_event,
     get_request_telemetry_context,
 )
 from openhands.automation.utils import utcnow
-from openhands.automation.utils.model_profiles import resolve_model_profile_for_user
+from openhands.automation.utils.conversation_budget import (
+    max_budget_per_run_conflict,
+    max_budget_per_run_field,
+)
+from openhands.automation.utils.model_profiles import (
+    ensure_agent_profile_exists,
+    resolve_model_profile_for_user,
+    validate_agent_profile_combination,
+)
+from openhands.automation.utils.run_as import (
+    require_automation_creator,
+    resolve_run_as,
+)
 from openhands.automation.utils.state import (
     automation_state_enabled,
     model_automation_state,
@@ -69,17 +114,20 @@ from openhands.automation.utils.state import (
 from openhands.automation.utils.tarball_validation import (
     build_internal_url,
     build_upload_storage_path,
+    get_org_upload,
     parse_internal_upload_id,
 )
 from openhands.automation.utils.templates import (
     TEMPLATE_EXISTS_RESPONSE,
     find_existing_template_automation,
+    reject_template_install_conflict,
 )
 from openhands.automation.utils.timeout import (
     build_automation_timeout_description,
     default_automation_timeout,
     validate_automation_timeout,
 )
+from openhands.automation.webhook_policy import require_compatible_trigger
 from openhands.sdk.plugin import PluginSource
 from openhands.workspace import RepoSource
 
@@ -88,11 +136,10 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1/preset", tags=["Presets"])
 
-_require_view_automations = require_permission("view_automations")
-
 # Preset files directories
 PRESETS_DIR = Path(__file__).parent / "presets"
 SHARED_FINISH_TOOL_HOOK = PRESETS_DIR / "finish_tool_hook.py"
+SHARED_SETUP_PY = PRESETS_DIR / "setup.py"
 PROMPT_PRESET_DIR = PRESETS_DIR / "prompt"
 PLUGIN_PRESET_DIR = PRESETS_DIR / "plugin"
 
@@ -123,7 +170,9 @@ def _load_prompt_preset_files() -> dict[str, str]:
         _PROMPT_PRESET_CACHE = {
             "main.py": (PROMPT_PRESET_DIR / "sdk_main.py").read_text(),
             "setup.sh": (PROMPT_PRESET_DIR / "setup.sh").read_text(),
+            "setup.py": SHARED_SETUP_PY.read_text(),
             "finish_tool_hook.py": SHARED_FINISH_TOOL_HOOK.read_text(),
+            "outcome_prompt.py": (PRESETS_DIR / "outcome_prompt.py").read_text(),
         }
     return _PROMPT_PRESET_CACHE
 
@@ -138,7 +187,9 @@ def _load_plugin_preset_files() -> dict[str, str]:
         _PLUGIN_PRESET_CACHE = {
             "main.py": (PLUGIN_PRESET_DIR / "sdk_main.py").read_text(),
             "setup.sh": (PLUGIN_PRESET_DIR / "setup.sh").read_text(),
+            "setup.py": SHARED_SETUP_PY.read_text(),
             "finish_tool_hook.py": SHARED_FINISH_TOOL_HOOK.read_text(),
+            "outcome_prompt.py": (PRESETS_DIR / "outcome_prompt.py").read_text(),
         }
     return _PLUGIN_PRESET_CACHE
 
@@ -159,7 +210,24 @@ class CreatePromptAutomationRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    run_as_user_id: uuid.UUID | None = Field(
+        default=None, description=RUN_AS_USER_ID_DESCRIPTION
+    )
+    visibility: AutomationVisibility = Field(
+        default=AutomationVisibility.ORGANIZATION, description=VISIBILITY_DESCRIPTION
+    )
+    agent_profile_id: uuid.UUID | None = Field(
+        default=None,
+        description=(
+            "Agent profile the runs launch from. It owns the model, so it "
+            "cannot be combined with 'model'."
+        ),
+    )
+
     name: str = Field(..., min_length=1, max_length=500)
+    factory_id: uuid.UUID | None = Field(
+        default=None, description=FACTORY_ID_DESCRIPTION
+    )
     description: str | None = Field(default=None, max_length=2000)
     prompt: str = Field(
         ...,
@@ -167,6 +235,7 @@ class CreatePromptAutomationRequest(BaseModel):
         max_length=50000,
         description="The prompt to execute in the automation",
     )
+    max_budget_per_run: float | None = max_budget_per_run_field()
     model: str | None = Field(
         default=None,
         min_length=1,
@@ -192,6 +261,7 @@ class CreatePromptAutomationRequest(BaseModel):
             "evaluated against the incoming event payload."
         ),
     )
+    outcome_parsers: list[OutcomeParserDefinition] | None = None
     timeout: int | None = Field(
         default=None,
         description=build_automation_timeout_description(include_default=True),
@@ -240,6 +310,13 @@ class CreatePromptAutomationRequest(BaseModel):
     ) -> dict[str, str] | None:
         return validate_observability_association_exprs(v)
 
+    @field_validator("outcome_parsers")
+    @classmethod
+    def validate_parser_definitions(
+        cls, value: list[OutcomeParserDefinition] | None
+    ) -> list[OutcomeParserDefinition] | None:
+        return validate_outcome_parsers(value)
+
     @field_validator("timeout")
     @classmethod
     def validate_timeout(cls, v: int | None) -> int | None:
@@ -249,6 +326,13 @@ class CreatePromptAutomationRequest(BaseModel):
     @classmethod
     def validate_public_state(cls, v: Any) -> Any:
         return reject_public_draft_state(v)
+
+    @field_validator("visibility")
+    @classmethod
+    def validate_visibility(
+        cls, v: AutomationVisibility, info: ValidationInfo
+    ) -> AutomationVisibility:
+        return reject_private_service_account(v, info)
 
     @model_validator(mode="before")
     @classmethod
@@ -261,6 +345,19 @@ class CreatePromptAutomationRequest(BaseModel):
                 data["repos"] = [repos]
         return data
 
+    @model_validator(mode="after")
+    def keep_alive_for_continued_conversations(
+        self,
+    ) -> "CreatePromptAutomationRequest":
+        self.keep_alive = continue_conversation_keep_alive(
+            self.trigger, self.keep_alive
+        )
+        if conflict := max_budget_per_run_conflict(
+            self.max_budget_per_run, trigger=self.trigger
+        ):
+            raise ValueError(conflict)
+        return self
+
 
 def _add_file_to_tar(
     tar: tarfile.TarFile, name: str, content: str, mode: int = 0o644
@@ -271,6 +368,18 @@ def _add_file_to_tar(
     info.size = len(content_bytes)
     info.mode = mode
     tar.addfile(info, io.BytesIO(content_bytes))
+
+
+def _add_setup_scripts(tar: tarfile.TarFile, preset_files: dict[str, str]) -> None:
+    """Add the preset setup scripts to *tar*.
+
+    A Windows agent server runs commands with cmd.exe and has no POSIX shell
+    for ``setup.sh``, so tarballs created on Windows also carry ``setup.py``,
+    which the Windows runner prefers.
+    """
+    _add_file_to_tar(tar, "setup.sh", preset_files["setup.sh"], mode=0o755)
+    if os.name == "nt":
+        _add_file_to_tar(tar, "setup.py", preset_files["setup.py"])
 
 
 def _generate_tarball(prompt: str, repos: list[RepoSource] | None = None) -> bytes:
@@ -298,11 +407,12 @@ def _generate_tarball(prompt: str, repos: list[RepoSource] | None = None) -> byt
 
     with tarfile.open(fileobj=tarball_buffer, mode="w:gz") as tar:
         _add_file_to_tar(tar, "main.py", preset_files["main.py"])
+        _add_file_to_tar(tar, "outcome_prompt.py", preset_files["outcome_prompt.py"])
         _add_file_to_tar(
             tar, "finish_tool_hook.py", preset_files["finish_tool_hook.py"]
         )
         _add_file_to_tar(tar, "prompt.txt", prompt)
-        _add_file_to_tar(tar, "setup.sh", preset_files["setup.sh"], mode=0o755)
+        _add_setup_scripts(tar, preset_files)
 
         # Add repos config if repos specified (SDK workspace handles cloning)
         if repos:
@@ -379,6 +489,62 @@ def _replace_files_in_tarball(
     return out_buffer.read()
 
 
+# Every preset runner, back to the first release, opens with one of these lines.
+_PRESET_RUNNER_KINDS = (
+    (b'"""Prompt-based automation script', "prompt"),
+    (b'"""Plugin-based automation script', "plugin"),
+)
+
+
+def is_stock_preset_invocation(
+    entrypoint: str | None, setup_script_path: str | None
+) -> bool:
+    return entrypoint == _get_preset_entrypoint() and setup_script_path == "setup.sh"
+
+
+def preset_runner_kind(tarball_bytes: bytes) -> str | None:
+    """Return the preset runner kind in a tarball, if it has one."""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tarball_bytes), mode="r:gz") as tar:
+            names = set(tar.getnames())
+            if "prompt.txt" not in names or "main.py" not in names:
+                return None
+            member = tar.extractfile("main.py")
+            head = member.read(64) if member is not None else b""
+    except (tarfile.TarError, OSError, EOFError):
+        return None
+    return next(
+        (kind for prefix, kind in _PRESET_RUNNER_KINDS if head.startswith(prefix)),
+        None,
+    )
+
+
+def with_current_preset_runner(tarball_bytes: bytes) -> bytes:
+    """Return a preset tarball with the current runner, else the tarball unchanged.
+
+    A preset tarball bakes the service's runner (``main.py``, ``setup.sh`` and
+    ``finish_tool_hook.py``) next to the user's content (``prompt.txt`` and the
+    repository or plugin configuration) when the automation is created. The
+    runner has to match the service that dispatches it, so every run gets the
+    current one; the stored tarball is not rewritten. A tarball that is not a
+    preset (no ``prompt.txt``, or a ``main.py`` that is not a preset runner) is
+    returned as is.
+
+    On Windows the run also gets ``setup.py`` (see ``_add_setup_scripts``), so
+    a preset created before the service shipped it still runs there.
+    """
+    kind = preset_runner_kind(tarball_bytes)
+    if kind is None:
+        return tarball_bytes
+    files = dict(
+        _load_prompt_preset_files() if kind == "prompt" else _load_plugin_preset_files()
+    )
+    if os.name != "nt":
+        # A missing file is added, and only a Windows agent server uses setup.py.
+        del files["setup.py"]
+    return _replace_files_in_tarball(tarball_bytes, files) or tarball_bytes
+
+
 def _delete_storage_object_best_effort(
     file_store: FileStore, storage_path: str
 ) -> None:
@@ -417,18 +583,16 @@ async def regenerate_preset_tarball(
 
     Returns ``None`` — leaving the tarball unchanged — when the automation is not a
     regenerable preset: its ``tarball_path`` is an external URL, the referenced upload
-    is missing, or the archive contains no ``prompt.txt``. The file store is resolved
-    lazily so that updates to non-preset automations never construct one.
+    is missing or outside the automation's org, or the archive contains no
+    ``prompt.txt``. The file store is resolved lazily so that updates to non-preset
+    automations never construct one.
     """
     upload_id = parse_internal_upload_id(automation.tarball_path)
     if upload_id is None:
         return None
 
     file_store = get_file_store()
-    result = await session.execute(
-        select(TarballUpload).where(TarballUpload.id == upload_id)
-    )
-    source_upload = result.scalars().first()
+    source_upload = await get_org_upload(session, upload_id, automation.org_id)
     if source_upload is None:
         return None
 
@@ -524,7 +688,7 @@ async def create_automation_from_prompt(
     body: CreatePromptAutomationRequest,
     request: Request,
     response: Response,
-    user: AuthenticatedUser = Depends(_require_view_automations),
+    user: AuthenticatedUser = Depends(require_automation_creator),
     session: AsyncSession = Depends(get_session, scope="function"),
     file_store: FileStore = Depends(get_file_store),
 ) -> AutomationResponse:
@@ -542,17 +706,35 @@ async def create_automation_from_prompt(
     5. Execute the provided prompt
     6. Report completion status back to the automation service
     """
+    validate_agent_profile_combination(body.agent_profile_id, body.model)
+    await authorize_factory_for_create(session, user, body.factory_id)
+    await validate_parser_registry(
+        session, user.org_id, body.factory_id, body.outcome_parsers
+    )
+
     # Idempotent creation: enabling the same extension template twice returns
     # the existing automation unchanged instead of creating a duplicate.
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user.org_id, body.template.id
+            session, user, body.template.id
         )
         if existing is not None:
+            reject_factory_conflict(existing, body.factory_id)
+            reject_template_install_conflict(existing, user, body)
             response.status_code = status.HTTP_200_OK
             return AutomationResponse.model_validate(existing)
 
-    model = resolve_model_profile_for_user(body.model, user)
+    await require_compatible_trigger(user.org_id, body.trigger.model_dump(), session)
+
+    await ensure_agent_profile_exists(
+        body.agent_profile_id, request, user, runs_as_user_id=body.run_as_user_id
+    )
+    run_as = await resolve_run_as(body.run_as_user_id, user, get_http_client(request))
+    model = (
+        None
+        if body.agent_profile_id
+        else resolve_model_profile_for_user(body.model, user)
+    )
     state = model_automation_state(body.state, body.enabled)
 
     # 1. Generate tarball with SDK code, prompt, and optional repos config
@@ -560,13 +742,13 @@ async def create_automation_from_prompt(
 
     # 2. Upload tarball to storage
     upload_id = uuid.uuid4()
-    storage_path = _build_storage_path(user.org_id, user.user_id, upload_id)
+    storage_path = _build_storage_path(user.org_id, run_as.user_id, upload_id)
 
     # Create upload record with safe UTF-8 truncation
     truncated_prompt = _safe_truncate(body.prompt, 100)
     upload = TarballUpload(
         id=upload_id,
-        user_id=user.user_id,
+        user_id=run_as.user_id,
         org_id=user.org_id,
         name=f"prompt-automation-{_safe_truncate(body.name, 50)}",
         description=f"Auto-generated from prompt: {truncated_prompt}...",
@@ -610,16 +792,26 @@ async def create_automation_from_prompt(
         preset_metadata["template"] = body.template.model_dump(exclude_none=True)
 
     try:
+        await lock_factory_for_assignment(session, user.org_id, body.factory_id)
         automation = Automation(
-            user_id=user.user_id,
+            user_id=run_as.user_id,
+            run_as_kind=run_as.kind,
+            created_by_user_id=user.user_id,
+            visibility=body.visibility,
             org_id=user.org_id,
             name=body.name,
             description=body.description,
             prompt=body.prompt,
+            factory_id=body.factory_id,
             preset_metadata=preset_metadata,
             model=model,
+            agent_profile_id=body.agent_profile_id,
+            max_budget_per_run=body.max_budget_per_run,
             trigger=body.trigger.model_dump(),
             observability_associations=body.observability_associations,
+            outcome_parsers=[parser.model_dump() for parser in body.outcome_parsers]
+            if body.outcome_parsers is not None
+            else None,
             tarball_path=tarball_path,
             setup_script_path="setup.sh",
             entrypoint=_get_preset_entrypoint(),
@@ -635,12 +827,11 @@ async def create_automation_from_prompt(
         await session.flush()
         await session.refresh(automation)
         await mark_git_sync_dirty(session, automation)
+    except HTTPException:
+        _delete_storage_object_best_effort(file_store, storage_path)
+        raise
     except Exception as e:
-        # Clean up orphaned upload on automation creation failure
-        try:
-            file_store.delete(storage_path)
-        except Exception:
-            logger.exception("Failed to clean up orphaned upload at %s", storage_path)
+        _delete_storage_object_best_effort(file_store, storage_path)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to create automation: {e!s}",
@@ -658,8 +849,9 @@ async def create_automation_from_prompt(
     if body.template is not None:
         creation_properties["template_id"] = body.template.id
         creation_properties["template_version"] = body.template.version
+    creation_properties.update(await automation_created_properties(session, automation))
     await capture_automation_event(
-        "automation_created",
+        automation_created_event(),
         request=request,
         user=user,
         automation=automation,
@@ -703,7 +895,24 @@ class CreatePluginAutomationRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    run_as_user_id: uuid.UUID | None = Field(
+        default=None, description=RUN_AS_USER_ID_DESCRIPTION
+    )
+    visibility: AutomationVisibility = Field(
+        default=AutomationVisibility.ORGANIZATION, description=VISIBILITY_DESCRIPTION
+    )
+    agent_profile_id: uuid.UUID | None = Field(
+        default=None,
+        description=(
+            "Agent profile the runs launch from. It owns the model, so it "
+            "cannot be combined with 'model'."
+        ),
+    )
+
     name: str = Field(..., min_length=1, max_length=500)
+    factory_id: uuid.UUID | None = Field(
+        default=None, description=FACTORY_ID_DESCRIPTION
+    )
     description: str | None = Field(default=None, max_length=2000)
     plugins: list[PluginSource] | None = Field(
         default=None,
@@ -757,6 +966,7 @@ class CreatePluginAutomationRequest(BaseModel):
             "evaluated against the incoming event payload."
         ),
     )
+    outcome_parsers: list[OutcomeParserDefinition] | None = None
     timeout: int | None = Field(
         default=None,
         description=build_automation_timeout_description(include_default=True),
@@ -805,6 +1015,13 @@ class CreatePluginAutomationRequest(BaseModel):
     ) -> dict[str, str] | None:
         return validate_observability_association_exprs(v)
 
+    @field_validator("outcome_parsers")
+    @classmethod
+    def validate_parser_definitions(
+        cls, value: list[OutcomeParserDefinition] | None
+    ) -> list[OutcomeParserDefinition] | None:
+        return validate_outcome_parsers(value)
+
     @field_validator("timeout")
     @classmethod
     def validate_timeout(cls, v: int | None) -> int | None:
@@ -814,6 +1031,13 @@ class CreatePluginAutomationRequest(BaseModel):
     @classmethod
     def validate_public_state(cls, v: Any) -> Any:
         return reject_public_draft_state(v)
+
+    @field_validator("visibility")
+    @classmethod
+    def validate_visibility(
+        cls, v: AutomationVisibility, info: ValidationInfo
+    ) -> AutomationVisibility:
+        return reject_private_service_account(v, info)
 
     @model_validator(mode="before")
     @classmethod
@@ -840,6 +1064,8 @@ class CreatePluginAutomationRequest(BaseModel):
         """Enforce mutual exclusivity between plugins and variants."""
         if (self.plugins is None) == (self.variants is None):
             raise ValueError("Exactly one of 'plugins' or 'variants' must be provided.")
+        if self.variants is not None and self.agent_profile_id is not None:
+            raise ValueError("'agent_profile_id' cannot be used with 'variants'.")
 
         if self.variants is not None:
             if self.experiment_id is None:
@@ -857,6 +1083,15 @@ class CreatePluginAutomationRequest(BaseModel):
                     "'experiment_id' can only be used with 'variants', not 'plugins'."
                 )
 
+        return self
+
+    @model_validator(mode="after")
+    def keep_alive_for_continued_conversations(
+        self,
+    ) -> "CreatePluginAutomationRequest":
+        self.keep_alive = continue_conversation_keep_alive(
+            self.trigger, self.keep_alive
+        )
         return self
 
 
@@ -888,6 +1123,49 @@ def _resolve_experiment_variant_models(
     ]
 
 
+async def _pin_preset_plugin_refs(
+    body: CreatePluginAutomationRequest,
+    secrets: PluginSecretLookup = no_plugin_secrets,
+) -> CreatePluginAutomationRequest:
+    """Return ``body`` with every plugin ref (variants too) pinned to its commit.
+
+    The generated tarball stores the refs as given, so an automation that runs
+    as a service account stores SHAs (see ``pin_plugin_refs``). A private
+    source is read with ``secrets``, those of the service account.
+
+    Raises:
+        HTTPException: 422 when a ref cannot be resolved to a commit SHA.
+    """
+    allow_local_sources = get_config().service.is_local_mode
+
+    async def pin(plugins: list[PluginSource]) -> list[PluginSource]:
+        pinned = await pin_plugin_refs(
+            [p.model_dump(exclude_none=True) for p in plugins],
+            allow_local_sources=allow_local_sources,
+            secrets=secrets,
+        )
+        return [PluginSource.model_validate(item) for item in pinned]
+
+    try:
+        return body.model_copy(
+            update={
+                "plugins": await pin(body.plugins)
+                if body.plugins is not None
+                else None,
+                "variants": [
+                    v.model_copy(update={"plugins": await pin(v.plugins)})
+                    for v in body.variants
+                ]
+                if body.variants is not None
+                else None,
+            }
+        )
+    except PluginSpecError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+        ) from exc
+
+
 def _generate_plugin_tarball(
     plugins: list[PluginSource] | None,
     prompt: str,
@@ -907,11 +1185,12 @@ def _generate_plugin_tarball(
 
     with tarfile.open(fileobj=tarball_buffer, mode="w:gz") as tar:
         _add_file_to_tar(tar, "main.py", preset_files["main.py"])
+        _add_file_to_tar(tar, "outcome_prompt.py", preset_files["outcome_prompt.py"])
         _add_file_to_tar(
             tar, "finish_tool_hook.py", preset_files["finish_tool_hook.py"]
         )
         _add_file_to_tar(tar, "prompt.txt", prompt)
-        _add_file_to_tar(tar, "setup.sh", preset_files["setup.sh"], mode=0o755)
+        _add_setup_scripts(tar, preset_files)
 
         if variants is not None:
             experiment_config = {
@@ -959,7 +1238,7 @@ async def create_automation_from_plugin(
     body: CreatePluginAutomationRequest,
     request: Request,
     response: Response,
-    user: AuthenticatedUser = Depends(_require_view_automations),
+    user: AuthenticatedUser = Depends(require_automation_creator),
     session: AsyncSession = Depends(get_session, scope="function"),
     file_store: FileStore = Depends(get_file_store),
 ) -> AutomationResponse:
@@ -984,17 +1263,42 @@ async def create_automation_from_plugin(
     - With ref: branch, tag, or commit SHA
     - With repo_path: subdirectory for monorepos
     """
+    validate_agent_profile_combination(body.agent_profile_id, body.model)
+    await authorize_factory_for_create(session, user, body.factory_id)
+    await validate_parser_registry(
+        session, user.org_id, body.factory_id, body.outcome_parsers
+    )
+
     # Idempotent creation: enabling the same extension template twice returns
     # the existing automation unchanged instead of creating a duplicate.
     if body.template is not None:
         existing = await find_existing_template_automation(
-            session, user.org_id, body.template.id
+            session, user, body.template.id
         )
         if existing is not None:
+            reject_factory_conflict(existing, body.factory_id)
+            reject_template_install_conflict(existing, user, body)
             response.status_code = status.HTTP_200_OK
             return AutomationResponse.model_validate(existing)
 
-    model = resolve_model_profile_for_user(body.model, user)
+    await require_compatible_trigger(user.org_id, body.trigger.model_dump(), session)
+
+    await ensure_agent_profile_exists(
+        body.agent_profile_id, request, user, runs_as_user_id=body.run_as_user_id
+    )
+    run_as = await resolve_run_as(body.run_as_user_id, user, get_http_client(request))
+    if run_as.kind == AutomationRunAsKind.SERVICE:
+        body = await _pin_preset_plugin_refs(
+            body,
+            preflight_secret_lookup(
+                get_http_client(request), user_id=run_as.user_id, org_id=user.org_id
+            ),
+        )
+    model = (
+        None
+        if body.agent_profile_id
+        else resolve_model_profile_for_user(body.model, user)
+    )
     state = model_automation_state(body.state, body.enabled)
     variants = _resolve_experiment_variant_models(
         body.variants, user, default_model=model
@@ -1011,7 +1315,7 @@ async def create_automation_from_plugin(
 
     # 2. Upload tarball to storage
     upload_id = uuid.uuid4()
-    storage_path = _build_storage_path(user.org_id, user.user_id, upload_id)
+    storage_path = _build_storage_path(user.org_id, run_as.user_id, upload_id)
 
     # Create upload record
     if body.variants is not None:
@@ -1027,7 +1331,7 @@ async def create_automation_from_plugin(
 
     upload = TarballUpload(
         id=upload_id,
-        user_id=user.user_id,
+        user_id=run_as.user_id,
         org_id=user.org_id,
         name=f"plugin-automation-{_safe_truncate(body.name, 50)}",
         description=description,
@@ -1075,16 +1379,25 @@ async def create_automation_from_plugin(
         preset_metadata["template"] = body.template.model_dump(exclude_none=True)
 
     try:
+        await lock_factory_for_assignment(session, user.org_id, body.factory_id)
         automation = Automation(
-            user_id=user.user_id,
+            user_id=run_as.user_id,
+            run_as_kind=run_as.kind,
+            created_by_user_id=user.user_id,
+            visibility=body.visibility,
             org_id=user.org_id,
             name=body.name,
             description=body.description,
             prompt=body.prompt,
+            factory_id=body.factory_id,
             preset_metadata=preset_metadata,
             model=model,
+            agent_profile_id=body.agent_profile_id,
             trigger=body.trigger.model_dump(),
             observability_associations=body.observability_associations,
+            outcome_parsers=[parser.model_dump() for parser in body.outcome_parsers]
+            if body.outcome_parsers is not None
+            else None,
             tarball_path=tarball_path,
             setup_script_path="setup.sh",
             entrypoint=_get_preset_entrypoint(),
@@ -1100,12 +1413,11 @@ async def create_automation_from_plugin(
         await session.flush()
         await session.refresh(automation)
         await mark_git_sync_dirty(session, automation)
+    except HTTPException:
+        _delete_storage_object_best_effort(file_store, storage_path)
+        raise
     except Exception as e:
-        # Clean up orphaned upload on automation creation failure
-        try:
-            file_store.delete(storage_path)
-        except Exception:
-            logger.exception("Failed to clean up orphaned upload at %s", storage_path)
+        _delete_storage_object_best_effort(file_store, storage_path)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to create automation: {e!s}",
@@ -1130,8 +1442,9 @@ async def create_automation_from_plugin(
     if body.template is not None:
         creation_properties["template_id"] = body.template.id
         creation_properties["template_version"] = body.template.version
+    creation_properties.update(await automation_created_properties(session, automation))
     await capture_automation_event(
-        "automation_created",
+        automation_created_event(),
         request=request,
         user=user,
         automation=automation,
