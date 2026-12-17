@@ -1646,12 +1646,98 @@ class FactoryMetricCardResponse(BaseModel):
     )
 
 
+class FactorySpecPluginMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: str
+    repo_path: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    requested_ref: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    resolved_ref: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class FactorySpecAutomationPluginMetadata(FactorySpecPluginMetadata):
+    same_repository: bool = False
+
+
+class FactorySpecAutomationMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    factory_automation_key: str
+    automation_id: uuid.UUID
+    plugin: FactorySpecAutomationPluginMetadata
+    config_template: dict[str, Any] = Field(default_factory=dict)
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class FactorySpecMetricCardQueryMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str
+    stream_name: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    operation: OutcomeAggregation
+
+
+class FactorySpecMetricCardMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(
+        ..., min_length=1, max_length=64, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
+    )
+    type: Literal["metric"]
+    title: str = Field(..., min_length=1, max_length=120)
+    description: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    query: FactorySpecMetricCardQueryMetadata
+    display: FactoryMetricCardDisplay | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    default_view: FactoryMetricCardDefaultView | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    def to_response(self) -> FactoryMetricCardResponse:
+        return FactoryMetricCardResponse(
+            id=self.id,
+            type=self.type,
+            title=self.title,
+            display=self.display,
+            default_view=self.default_view,
+        )
+
+
+class FactorySpecMetricsMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cards: list[FactorySpecMetricCardMetadata] = Field(default_factory=list)
+
+
+class FactorySpecMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["factory_spec"]
+    identifier: str
+    factory_plugin: FactorySpecPluginMetadata
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    manifest: dict[str, Any]
+    automations: list[FactorySpecAutomationMetadata] = Field(default_factory=list)
+    metrics: FactorySpecMetricsMetadata | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
 class FactoryResponse(BaseModel):
     id: uuid.UUID
     name: str
     description: str | None = None
     spec_identifier: str | None = None
-    spec_metadata: dict[str, Any] | None = None
+    spec_metadata: FactorySpecMetadata | None = None
     spec_managed: bool = False
     outcome_keys: dict[str, OutcomeKeyDefinition] = Field(default_factory=dict)
     unsupported_outcome_keys: list[UnsupportedOutcomeKey] = Field(

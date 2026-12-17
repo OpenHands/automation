@@ -10,7 +10,6 @@ from typing import Any, Literal
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
-from pydantic import ValidationError
 from sqlalchemy import delete, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -36,6 +35,7 @@ from openhands.automation.schemas import (
     FactoryListResponse,
     FactoryMetricCardResponse,
     FactoryResponse,
+    FactorySpecMetadata,
     FactoryUpdate,
     OutcomeKeyDefinition,
 )
@@ -68,39 +68,29 @@ async def _count_live(session: AsyncSession, factory_id: uuid.UUID) -> int:
     )
 
 
+def _factory_spec_metadata(factory: Factory) -> FactorySpecMetadata | None:
+    if factory.spec_metadata is None:
+        return None
+    return FactorySpecMetadata.model_validate(factory.spec_metadata)
+
+
 def _factory_metric_cards(factory: Factory) -> list[FactoryMetricCardResponse]:
-    metadata = factory.spec_metadata or {}
-    metrics = metadata.get("metrics")
-    if not isinstance(metrics, dict):
+    metadata = _factory_spec_metadata(factory)
+    if metadata is None or metadata.metrics is None:
         return []
-    cards = metrics.get("cards")
-    if not isinstance(cards, list):
-        return []
-    descriptors: list[FactoryMetricCardResponse] = []
-    for card in cards:
-        if not isinstance(card, dict):
-            continue
-        descriptor = {
-            key: card[key]
-            for key in ("id", "type", "title", "display", "default_view")
-            if key in card
-        }
-        try:
-            descriptors.append(FactoryMetricCardResponse.model_validate(descriptor))
-        except ValidationError:
-            continue
-    return descriptors
+    return [card.to_response() for card in metadata.metrics.cards]
 
 
 def factory_response(factory: Factory, automation_count: int) -> FactoryResponse:
     outcome_keys = OutcomeKeys.read(factory.outcome_keys)
+    spec_metadata = _factory_spec_metadata(factory)
     return FactoryResponse(
         id=factory.id,
         name=factory.name,
         description=factory.description,
         spec_identifier=factory.spec_identifier,
-        spec_metadata=factory.spec_metadata,
-        spec_managed=factory.spec_metadata is not None,
+        spec_metadata=spec_metadata,
+        spec_managed=spec_metadata is not None,
         outcome_keys=outcome_keys.supported,
         unsupported_outcome_keys=outcome_keys.unsupported,
         metric_cards=_factory_metric_cards(factory),

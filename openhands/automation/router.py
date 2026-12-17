@@ -24,6 +24,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel
 from sqlalchemy import case, delete, func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -125,6 +126,11 @@ from openhands.automation.schemas import (
     ChangeRunAsRequest,
     CreateAutomationRequest,
     EventTrigger,
+    FactorySpecAutomationMetadata,
+    FactorySpecAutomationPluginMetadata,
+    FactorySpecMetadata,
+    FactorySpecMetricsMetadata,
+    FactorySpecPluginMetadata,
     RunCompleteRequest,
     RunPhaseRequest,
     UpdateAutomationRequest,
@@ -654,11 +660,25 @@ async def _factory_spec_install_response(
 
 def _factory_plugin_provenance(
     preflight: FactorySpecPreflightResponse,
-) -> dict[str, Any]:
+) -> FactorySpecPluginMetadata:
     assert preflight.factory is not None
-    return preflight.factory.model_dump(
-        include={"source", "repo_path", "requested_ref", "resolved_ref"}
+    return FactorySpecPluginMetadata.model_validate(
+        preflight.factory.model_dump(
+            include={"source", "repo_path", "requested_ref", "resolved_ref"}
+        )
     )
+
+
+def _factory_automation_plugin_metadata(
+    member: FactoryAutomationPreview,
+) -> FactorySpecAutomationPluginMetadata:
+    return FactorySpecAutomationPluginMetadata.model_validate(
+        member.plugin.model_dump()
+    )
+
+
+def _model_json_dump(model: BaseModel) -> dict[str, Any]:
+    return model.model_dump(mode="json", exclude_none=True)
 
 
 def _factory_automation_provenance(
@@ -666,20 +686,36 @@ def _factory_automation_provenance(
 ) -> dict[str, Any]:
     """Factory provenance recorded on the factory and automation row."""
     return {
-        "plugin": member.plugin.model_dump(),
+        "plugin": _model_json_dump(_factory_automation_plugin_metadata(member)),
         "config_template": config_template,
         "config": member.config,
     }
 
 
+def _factory_automation_metadata(
+    member: FactoryAutomationPreview,
+    automation_id: uuid.UUID,
+    config_template: Any,
+) -> FactorySpecAutomationMetadata:
+    return FactorySpecAutomationMetadata(
+        factory_automation_key=member.id,
+        automation_id=automation_id,
+        plugin=_factory_automation_plugin_metadata(member),
+        config_template=config_template,
+        config=member.config,
+    )
+
+
 def _factory_metrics_metadata(
     preflight: FactorySpecPreflightResponse,
-) -> dict[str, Any] | None:
+) -> FactorySpecMetricsMetadata | None:
     assert preflight.factory is not None
     metrics = preflight.factory.manifest.metrics
     if metrics is None:
         return None
-    return metrics.model_dump(mode="json", exclude_none=True)
+    return FactorySpecMetricsMetadata.model_validate(
+        metrics.model_dump(mode="json", exclude_none=True)
+    )
 
 
 async def _apply_factory_spec_outcome_keys(
@@ -707,7 +743,7 @@ def _factory_spec_automation_metadata(
     *,
     factory_id: uuid.UUID,
     identifier: str,
-    factory_plugin: dict[str, Any],
+    factory_plugin: FactorySpecPluginMetadata,
     member: FactoryAutomationPreview,
     provenance: dict[str, Any],
     trigger: Any,
@@ -717,7 +753,7 @@ def _factory_spec_automation_metadata(
         "identifier": identifier,
         "factory_automation_key": member.id,
         "factory_id": str(factory_id),
-        "factory_plugin": factory_plugin,
+        "factory_plugin": _model_json_dump(factory_plugin),
         **provenance,
         "trigger": trigger.model_dump(),
         "manifest": member.manifest.model_dump(mode="json"),
@@ -1235,7 +1271,7 @@ async def update_factory_spec_instance(
     }
     target_by_id = {automation.id: automation for automation in preflight.automations}
     touched: list[Automation] = []
-    factory_automations: list[dict[str, Any]] = []
+    factory_automations: list[FactorySpecAutomationMetadata] = []
     for change in preview.changes:
         automation = current_by_id.get(change.factory_automation_key)
         if automation is not None and (
@@ -1280,11 +1316,7 @@ async def update_factory_spec_instance(
             automation.factory_spec_metadata = metadata
         touched.append(automation)
         factory_automations.append(
-            {
-                "factory_automation_key": target.id,
-                "automation_id": str(automation.id),
-                **provenance,
-            }
+            _factory_automation_metadata(target, automation.id, templates[target.id])
         )
 
     factory.description = preflight.factory.description
@@ -1292,18 +1324,16 @@ async def update_factory_spec_instance(
         session, factory, collect_factory_outcome_keys(preflight.automations)
     )
     metrics = _factory_metrics_metadata(preflight)
-    spec_metadata = {
-        **(factory.spec_metadata or {}),
-        "factory_plugin": factory_plugin,
-        "inputs": preflight.inputs,
-        "manifest": preflight.factory.manifest.model_dump(mode="json"),
-        "automations": factory_automations,
-    }
-    if metrics is None:
-        spec_metadata.pop("metrics", None)
-    else:
-        spec_metadata["metrics"] = metrics
-    factory.spec_metadata = spec_metadata
+    spec_metadata = FactorySpecMetadata(
+        kind="factory_spec",
+        identifier=identifier,
+        factory_plugin=factory_plugin,
+        inputs=preflight.inputs,
+        manifest=preflight.factory.manifest.model_dump(mode="json"),
+        automations=factory_automations,
+        metrics=metrics,
+    )
+    factory.spec_metadata = _model_json_dump(spec_metadata)
     await session.flush()
     for automation in touched:
         await mark_git_sync_dirty(session, automation)
@@ -1402,7 +1432,7 @@ async def install_factory_spec(
     }
     factory_id = uuid.uuid4()
     automations: list[Automation] = []
-    factory_automations: list[dict[str, Any]] = []
+    factory_automations: list[FactorySpecAutomationMetadata] = []
     for factory_automation in preflight.automations:
         (
             runtime_fields,
@@ -1436,14 +1466,21 @@ async def install_factory_spec(
         )
         automations.append(automation)
         factory_automations.append(
-            {
-                "factory_automation_key": factory_automation.id,
-                "automation_id": str(automation.id),
-                **provenance,
-            }
+            _factory_automation_metadata(
+                factory_automation, automation.id, templates[factory_automation.id]
+            )
         )
 
     metrics = _factory_metrics_metadata(preflight)
+    spec_metadata = FactorySpecMetadata(
+        kind="factory_spec",
+        identifier=body.identifier,
+        factory_plugin=factory_plugin,
+        inputs=preflight.inputs,
+        manifest=plugin.manifest.model_dump(mode="json"),
+        automations=factory_automations,
+        metrics=metrics,
+    )
     factory = Factory(
         id=factory_id,
         org_id=user.org_id,
@@ -1451,15 +1488,7 @@ async def install_factory_spec(
         description=preflight.factory.description,
         spec_identifier=body.identifier,
         outcome_keys=collect_factory_outcome_keys(preflight.automations),
-        spec_metadata={
-            "kind": "factory_spec",
-            "identifier": body.identifier,
-            "factory_plugin": factory_plugin,
-            "inputs": preflight.inputs,
-            "manifest": plugin.manifest.model_dump(mode="json"),
-            "automations": factory_automations,
-            **({"metrics": metrics} if metrics is not None else {}),
-        },
+        spec_metadata=_model_json_dump(spec_metadata),
     )
     session.add(factory)
     try:
