@@ -1008,6 +1008,22 @@ class TestKVSecretRotation:
         yield
         clear_config_cache()
 
+    async def test_run_token_signed_before_rotation(
+        self, kv_client, fallbacks, monkeypatch
+    ):
+        from openhands.automation.kv_router import _try_resolve_user
+        from openhands.automation.utils.kv import create_kv_token
+
+        monkeypatch.setitem(app.dependency_overrides, _try_resolve_user, lambda: None)
+        monkeypatch.delitem(app.dependency_overrides, get_kv_auth_context)
+        token = create_kv_token(self.OLD_SECRET, TEST_AUTOMATION_ID, TEST_RUN_ID)
+        response = await kv_client.put(
+            "/api/automation/v1/kv/config",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"mode": "new"},
+        )
+        assert response.status_code == 201
+
     async def test_row_under_old_secret_reads_with_fallback(
         self, kv_client, async_session, fallbacks
     ):

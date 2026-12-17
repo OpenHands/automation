@@ -1,5 +1,6 @@
 import uuid
 
+import jwt
 import pytest
 
 from openhands.automation.config import KVSettings, split_secret_list
@@ -19,6 +20,10 @@ AUTOMATION_ID = uuid.UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 
 
 class TestDecryptFallbacks:
+    def test_value_reads_with_second_fallback(self):
+        token = encrypt_value(OLD, {"a": 1})
+        assert decrypt_value(NEW, token, fallbacks=("other", OLD)) == {"a": 1}
+
     def test_value_made_under_old_secret_reads_with_fallback(self):
         token = encrypt_value(OLD, {"a": 1})
         assert decrypt_value(NEW, token, fallbacks=(OLD,)) == {"a": 1}
@@ -41,6 +46,20 @@ class TestDecryptFallbacks:
 
 
 class TestTokenFallbacks:
+    def test_signing_keys_follow_configured_order(self, monkeypatch):
+        token = create_kv_token(OLD, AUTOMATION_ID)
+        attempts = []
+        decode = jwt.decode
+
+        def record_attempt(token, key, **kwargs):
+            attempts.append(key)
+            return decode(token, key, **kwargs)
+
+        monkeypatch.setattr(jwt, "decode", record_attempt)
+        claims = verify_kv_token(NEW, token, fallbacks=("other", OLD))
+        assert claims.automation_id == AUTOMATION_ID
+        assert attempts == [NEW, "other", OLD]
+
     def test_token_signed_with_old_secret_verifies_with_fallback(self):
         token = create_kv_token(OLD, AUTOMATION_ID)
         assert verify_kv_token(NEW, token, fallbacks=(OLD,)).automation_id == (
