@@ -150,7 +150,7 @@ def verify_kv_token(
 
 
 def _decode_kv_token(token: str, secrets: Sequence[str]) -> dict[str, Any]:
-    """Decode with each secret in turn; only a signature mismatch tries the next."""
+    # A matching signature makes an expired token final.
     for secret in secrets[:-1]:
         try:
             return jwt.decode(token, secret, algorithms=["HS256"])

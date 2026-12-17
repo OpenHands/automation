@@ -1,5 +1,3 @@
-"""KV secret rotation: values and tokens made under a previous secret stay valid."""
-
 import uuid
 
 import pytest

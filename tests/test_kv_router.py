@@ -997,8 +997,6 @@ class TestIfVersionOnIndividualEndpoints:
 
 
 class TestKVSecretRotation:
-    """Rows written under a previous kv_secret stay readable through the API."""
-
     OLD_SECRET = "previous-kv-secret-for-testing-only"
 
     @pytest.fixture

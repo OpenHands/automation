@@ -262,7 +262,6 @@ class SandboxSettings(BaseSettings):
 
 
 def split_secret_list(raw: str, exclude: str = "") -> tuple[str, ...]:
-    """Split a comma-separated list of secrets, dropping blanks and `exclude`."""
     return tuple(
         key
         for key in (part.strip() for part in raw.split(","))
@@ -289,9 +288,6 @@ class KVSettings(BaseSettings):
     # Must be set to enable the KV store feature.
     kv_secret: str = ""
 
-    # Comma-separated previous values of kv_secret. Values and tokens made under
-    # one of them stay readable, so kv_secret can be rotated without losing
-    # stored state. New values are always written under kv_secret.
     kv_secret_fallbacks: str = ""
 
     # Row-lock timeout in milliseconds for KV operations.
@@ -332,7 +328,6 @@ class KVSettings(BaseSettings):
 
     @property
     def kv_secret_fallback_keys(self) -> tuple[str, ...]:
-        """kv_secret_fallbacks as a tuple, without blanks or the current secret."""
         return split_secret_list(self.kv_secret_fallbacks, exclude=self.kv_secret)
 
 
