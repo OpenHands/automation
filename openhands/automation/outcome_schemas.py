@@ -32,20 +32,20 @@ class SubmitOutcomeRequest(BaseModel):
     values: list[TypedOutcomeValue] | None = None
     run_id: uuid.UUID | None = None
     # These four apply to every fact in the submission. Each key accepts the
-    # ones that fit its semantics.
+    # ones that fit how it is reported.
     period: str | None = Field(
         default=None,
         description=(
-            "The period a total covers: 2026-11-24T14 (hour), 2026-11-24 (day), "
-            "2026-W48 (ISO week) or 2026-11 (month), in UTC. The format must "
-            "match the grain of the key."
+            "The period a key reported by period covers: 2026-11-24T14 (hour), "
+            "2026-11-24 (day), 2026-W48 (ISO week) or 2026-11 (month), in UTC. "
+            "The format must match the grain of the key."
         ),
     )
     effective_at: UtcDatetime | None = Field(
         default=None,
         description=(
-            "The time an increment counts at, usually when it happened. "
-            "Defaults to now. A total takes its time from period."
+            "The time a fact counts at, usually when it happened. Defaults to now. "
+            "A key reported by period takes its time from period."
         ),
     )
     dedupe_key: str | None = Field(
@@ -53,7 +53,7 @@ class SubmitOutcomeRequest(BaseModel):
         min_length=1,
         max_length=MAX_OUTCOME_DEDUPE_KEY_LENGTH,
         description=(
-            "Names the event an increment reports. A second submission of the "
+            "Names the event a fact reports. A second submission of the "
             "same key and dedupe_key is ignored."
         ),
     )

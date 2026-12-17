@@ -21,11 +21,6 @@ SNAPSHOT = Path(__file__).parent / "fixtures" / "outcome_key_schema.json"
 # A shape that stops reading must move to UNSUPPORTED, not disappear.
 STORED_SHAPES = {
     "bare type (#807)": {"type": "number"},
-    "semantics and grain (#818)": {
-        "type": "number",
-        "semantics": "total",
-        "grain": "day",
-    },
     "table shape (#834)": {
         "type": "json",
         "shape": "table.v1",
@@ -34,11 +29,15 @@ STORED_SHAPES = {
 }
 # Each entry: the stored key, and the contract it is reported with.
 UNSUPPORTED = {
-    "a field this release does not know": ({"type": "number", "kind": "level"}, 0),
-    "a later contract": ({"type": "number", "contract": 1}, 1),
+    "semantics and grain (#818), replaced in contract 1": (
+        {"type": "number", "semantics": "total", "grain": "day"},
+        0,
+    ),
+    "a field this release does not know": ({"type": "number", "unit": "prs"}, 0),
+    "a later contract": ({"type": "number", "contract": 2}, 2),
     "a contract that is not an integer": ({"type": "number", "contract": "v2"}, None),
     "a contract that is a fraction": ({"type": "number", "contract": 1.5}, None),
-    "a contract written as a string": ({"type": "number", "contract": "0"}, None),
+    "a contract written as a string": ({"type": "number", "contract": "1"}, None),
     "a contract that is a boolean": ({"type": "number", "contract": True}, None),
     "a type this release does not know": ({"type": "money"}, 0),
 }
@@ -112,8 +111,8 @@ async def world(async_session, mock_authenticated_user, outcome_auth):  # noqa: 
         name="Contract factory",
         outcome_keys={
             "lines": {"type": "number"},
-            "future": {"type": "number", "contract": 1},
-            "odd": {"type": "number", "kind": "level"},
+            "future": {"type": "number", "contract": 2},
+            "odd": {"type": "number", "semantics": "total", "grain": "day"},
         },
     )
     async_session.add(factory)
@@ -134,7 +133,7 @@ async def test_one_unreadable_key_does_not_break_factory_reads(async_client, wor
     assert {
         item["key"]: item["contract"] for item in body["unsupported_outcome_keys"]
     } == {
-        "future": 1,
+        "future": 2,
         "odd": 0,
     }
     assert all(item["reason"] for item in body["unsupported_outcome_keys"])
@@ -204,26 +203,27 @@ async def test_the_facts_of_an_unsupported_key_stay_listable(
     assert [row["value"] for row in listed.json()["values"]] == [7]
 
 
-async def test_a_request_may_set_only_contract_0(async_client, async_session, world):
+async def test_a_request_may_send_contract_0_or_1(async_client, async_session, world):
     factory, _ = world
-    for value in (-1, 1, 2, "0", 0.0, True):
+    for value in (-1, 2, "1", 1.0, True):
         response = await async_client.put(
             f"{FACTORIES}/{factory.id}/outcome-keys/new",
             json={"type": "number", "contract": value},
         )
         assert response.status_code == 422, (value, response.text)
-    accepted = await async_client.put(
-        f"{FACTORIES}/{factory.id}/outcome-keys/new",
-        json={"type": "number", "contract": 0},
-    )
-    assert accepted.status_code == 200, accepted.text
-    assert accepted.json()["outcome_keys"]["new"]["contract"] == 0
+    for value in (0, 1):
+        accepted = await async_client.put(
+            f"{FACTORIES}/{factory.id}/outcome-keys/new-{value}",
+            json={"type": "number", "contract": value},
+        )
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json()["outcome_keys"][f"new-{value}"]["contract"] == 1
     stored = (
         await async_session.execute(
             select(Factory.outcome_keys).where(Factory.id == factory.id)
         )
     ).scalar_one()
-    assert stored["new"] == {"type": "number"}
+    assert stored["new-0"] == stored["new-1"] == {"type": "number", "contract": 1}
 
 
 async def test_a_contract_that_is_not_an_integer_does_not_break_factory_reads(
@@ -287,7 +287,7 @@ async def test_put_on_an_unsupported_key_is_a_conflict_only_when_it_is_in_use(
             select(Factory.outcome_keys).where(Factory.id == factory.id)
         )
     ).scalar_one()
-    assert stored["future"] == {"type": "number", "contract": 1}
+    assert stored["future"] == {"type": "number", "contract": 2}
 
 
 @pytest.mark.usefixtures("local_file_store")

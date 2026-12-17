@@ -37,6 +37,7 @@ from openhands.automation.outcome_values import (
     MAX_OUTCOME_STREAM_NAME_LENGTH,
     OUTCOME_STREAM_NAME_PATTERN,
     OutcomeAggregation,
+    check_aggregation,
     extract_outcome_value_columns,
     normalize_outcome_values,
 )
@@ -145,10 +146,10 @@ async def submit_outcome(
                 validate_shape_value(
                     shape, shape_columns, columns["json_value"], columns["key"]
                 )
-            semantics, grain = factory.outcome_semantics(columns["key"])
+            _, reporting, grain = factory.outcome_contract(columns["key"])
             columns["effective_at"] = resolve_effective_at(
                 columns["key"],
-                semantics,
+                reporting,
                 grain,
                 period=body.period,
                 effective_at=body.effective_at,
@@ -344,7 +345,13 @@ async def aggregate_factory_outcome_values(
     factory = await get_org_factory(session, user.org_id, factory_id)
     if reason := unsupported_outcome_key_reason(factory, key):
         raise HTTPException(422, f"Outcome key {key!r} is not supported: {reason}")
-    semantics, _ = factory.outcome_semantics(key)
+    kind, reporting, _ = factory.outcome_contract(key)
+    value_type = factory.outcome_key_types.get(key)
+    if value_type is not None:
+        try:
+            check_aggregation(key, value_type, kind, reporting, operation)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     conditions = _fact_conditions(
         user,
@@ -358,7 +365,7 @@ async def aggregate_factory_outcome_values(
     )
     if group_by == "none":
         total = await aggregate_total(
-            read_session, conditions, operation, semantics, stream_name
+            read_session, conditions, operation, reporting, stream_name
         )
         return OutcomeAggregateResponse(
             key=key,
@@ -369,7 +376,7 @@ async def aggregate_factory_outcome_values(
             until=until,
         )
     buckets = await aggregate_buckets(
-        read_session, conditions, operation, group_by, semantics, stream_name
+        read_session, conditions, operation, group_by, reporting, stream_name
     )
     return OutcomeAggregateResponse(
         key=key,

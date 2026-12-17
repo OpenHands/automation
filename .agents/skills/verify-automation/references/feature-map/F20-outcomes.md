@@ -18,8 +18,8 @@ Routes: `POST /api/automation/v1/outcomes`,
 - `F20.run-scope`: run tokens derive `source=agent` and the run claim; user credentials require `automation_id` and record `source=user`. An automation without a factory answers 409.
 - `F20.list-values`: factory-scoped newest-first rows, filtered by key, automation, run, source or time. Other organizations cannot read them, and a member who cannot see a private automation gets none of its rows (a hidden `automation_id` reads as no rows).
 - `F20.aggregate-values`: per-factory count, numeric and boolean aggregates, optionally grouped by day, week or month; the same filters apply.
-- `F20.totals`: a key registered with `semantics: total` and a `grain` holds one number per period. Submit it with `period`; a later report for the same automation, dimensions and period replaces the earlier one in every read.
-- `F20.increments`: a key with the default `semantics: increment` counts every fact. `effective_at` says when it counts (default now), and `dedupe_key` makes a repeated submission count once (`duplicates` in the answer).
+- `F20.totals`: a key registered with `reporting: periods` and a `grain` holds one number per period. Submit it with `period`; a later report for the same automation, dimensions and period replaces the earlier one in every read.
+- `F20.increments`: a key with the default `reporting: events` counts every fact. `effective_at` says when it counts (default now), and `dedupe_key` makes a repeated submission count once (`duplicates` in the answer).
 - `F20.shapes`: a `json` key can declare `shape: "table.v1"` with `columns`. Every write to it is checked against the columns, and the key routes return the contract.
 
 ## How to get to it (agent POV)
@@ -57,7 +57,7 @@ Preconditions:
 - **Totals and increments (`F20.totals`, `F20.increments`).** A total keeps the latest report for a period. An increment counts once per `dedupe_key`.
   Requires: `F20.submit-flat`
   ```sh
-  control-automation api PUT "/v1/factories/$FID/outcome-keys/merged" --json '{"type":"number","semantics":"total","grain":"week"}' --expect 200
+  control-automation api PUT "/v1/factories/$FID/outcome-keys/merged" --json '{"type":"number","reporting":"periods","grain":"week"}' --expect 200
   control-automation api PUT "/v1/factories/$FID/outcome-keys/lines" --json '{"type":"number"}' --expect 200
   control-automation api POST "/v1/outcomes?automation_id=$OID" --json '{"payload":{"merged":3},"period":"2025-W48"}' --expect 201 --save F20.totals/first
   control-automation api POST "/v1/outcomes?automation_id=$OID" --json '{"payload":{"merged":7},"period":"2025-W48"}' --expect 201 --save F20.totals/replace
@@ -79,10 +79,12 @@ Preconditions:
 
 - `since` is inclusive and `until` is exclusive on both read routes, so adjacent windows (`[a, b)` then `[b, c)`) never count a row twice.
 - `since`, `until` and the day, week and month buckets use the time a fact counts at (`effective_at`): the start of its period, the `effective_at` the submission sent, or the time it was received. Rows from before `effective_at` existed count when they were received.
-- A total needs `period` in the format of its grain: `2026-11-24T14` (hour), `2026-11-24` (day), `2026-W48` (ISO week) or `2026-11` (month), in UTC. Digits must be ASCII 0-9. A wrong format, a period that has not begun, or `effective_at` or `dedupe_key` on a total answer 422. An increment refuses `period`. A time more than five minutes ahead answers 422.
-- `PUT /outcome-keys/{key}` with a different type, `semantics` or `grain` answers 409 once the key has facts. A total must be a number and must have a grain.
+- A key reported by period needs `period` in the format of its grain: `2026-11-24T14` (hour), `2026-11-24` (day), `2026-W48` (ISO week) or `2026-11` (month), in UTC. Digits must be ASCII 0-9. A wrong format, a period that has not begun, or `effective_at` or `dedupe_key` on a key reported by period answer 422. A key reported for each event refuses `period`. A time more than five minutes ahead answers 422.
+- `PUT /outcome-keys/{key}` with a different type, `reporting`, `kind` or `grain` answers 409 once the key has facts. A key reported by period must be a number and must have a grain.
+- `kind: level` marks a reading of how much exists, such as open PRs. A level may be read with `last`, `min`, `max`, `count` and, when reported by period, `avg`. `sum` on a level and `last` on a flow answer 422. `last` is the latest fact of each automation and set of dimensions, added together, and the latest of each bucket with `group_by`. A series with no fact in a bucket is left out of that bucket, so a bucket can read lower than the headline `last` when an automation is quiet.
+- The service writes `contract: 1` on every key. A stored key that this release cannot read, such as one with `semantics`, is listed under `unsupported_outcome_keys`. A submit, aggregate or parser that names it answers 422. Its facts stay listable.
 - The history stays: `GET .../outcomes/values` lists every report, including replaced totals. Aggregates count only the latest report for each automation, dimensions and period.
 - Outcome tokens are intentionally the same scoped token family as KV tokens, so a run gets one secret with an automation and run claim rather than a second auth system.
 - Typed items use `type`, not the storage column `value_type`. Source is derived from authentication, never the request body. Use typed values for datetime or JSON; parser-based nested payloads are a separate layer.
 - A plugin-spec automation takes no `outcome_parsers`: the create request rejects the field (422), `PATCH` rejects it, and git sync refuses a `plugin_spec` directory that carries it. Outcome declarations for plugin-spec automations belong in the plugin manifest. It can still report with typed `values` or a flat `payload`.
-- A shape applies only to a `json` key with `increment` semantics. A `table.v1` key needs `columns`, and `columns` need a shape. The shape and columns are fixed once the key has facts (409). A table has at most 8 columns and 20 rows, so it stays readable as Markdown. A table value is `{"rows": [...], "total_rows"?: int}` with one cell per column. A cell is a plain value or `{"v", "f"?, "href"?}`. An `href` is an `https://` URL or a path starting `/`. The columns follow the Frictionless Table Schema `fields`, and the `{v, f}` cell follows the Google Charts `DataTable` JSON.
+- A shape applies only to a `json` key that is a flow reported for each event. A `table.v1` key needs `columns`, and `columns` need a shape. The shape and columns are fixed once the key has facts (409). A table has at most 8 columns and 20 rows, so it stays readable as Markdown. A table value is `{"rows": [...], "total_rows"?: int}` with one cell per column. A cell is a plain value or `{"v", "f"?, "href"?}`. An `href` is an `https://` URL or a path starting `/`. The columns follow the Frictionless Table Schema `fields`, and the `{v, f}` cell follows the Google Charts `DataTable` JSON.

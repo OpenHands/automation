@@ -93,11 +93,19 @@
       ],
       "default": null
     },
-    "semantics": {
-      "default": "increment",
+    "kind": {
+      "default": "flow",
       "enum": [
-        "increment",
-        "total"
+        "flow",
+        "level"
+      ],
+      "type": "string"
+    },
+    "reporting": {
+      "default": "events",
+      "enum": [
+        "events",
+        "periods"
       ],
       "type": "string"
     },

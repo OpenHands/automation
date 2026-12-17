@@ -26,7 +26,8 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from openhands.automation.outcome_values import (
     OutcomeGrain,
-    OutcomeSemantics,
+    OutcomeKind,
+    OutcomeReporting,
     OutcomeShape,
 )
 from openhands.automation.providers import DEFAULT_VERIFIER as DEFAULT_SIGNATURE_SCHEME
@@ -130,12 +131,16 @@ class Factory(Base):
             if isinstance(spec, dict) and "type" in spec
         }
 
-    def outcome_semantics(
+    def outcome_contract(
         self, key: str
-    ) -> tuple[OutcomeSemantics, OutcomeGrain | None]:
-        """How the key's facts combine, and the period grain of a total."""
+    ) -> tuple[OutcomeKind, OutcomeReporting, OutcomeGrain | None]:
+        """What the key's number means, how it is reported, and its period grain."""
         spec = (self.outcome_keys or {}).get(key, {})
-        return spec.get("semantics", "increment"), spec.get("grain")
+        return (
+            spec.get("kind", "flow"),
+            spec.get("reporting", "events"),
+            spec.get("grain"),
+        )
 
     def outcome_shape(
         self, key: str
