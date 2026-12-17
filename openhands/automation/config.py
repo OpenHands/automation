@@ -606,6 +606,8 @@ class ServiceSettings(BaseSettings):
             can be resumed (default: 0 — delete immediately).
 
         # API pagination
+        AUTOMATION_EXPENSIVE_READS_ENABLED: Enable expensive read APIs such as
+            installed factory metric card reads (default: true).
         AUTOMATION_API_DEFAULT_PAGE_SIZE: Default page size (default: 50)
         AUTOMATION_API_MAX_PAGE_SIZE: Max page size (default: 100)
 
@@ -770,7 +772,8 @@ class ServiceSettings(BaseSettings):
     # Well past any provider's own retry horizon -- GitHub gives up after ~3 days.
     integration_event_retention_days: int = 14
 
-    # API pagination
+    # API pagination and read-heavy endpoints
+    expensive_reads_enabled: bool = True
     api_default_page_size: int = 50
     api_max_page_size: int = 100
 

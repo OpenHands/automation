@@ -1,0 +1,301 @@
+"""Factory metric card JSON and SSE reads."""
+
+import asyncio
+import uuid
+from collections.abc import AsyncGenerator
+
+import pytest
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+from openhands.automation.db import set_sqlite_mode, using_sqlite
+from openhands.automation.factory import metrics as factory_metrics
+from openhands.automation.models import (
+    AutomationRun,
+    AutomationRunStatus,
+    Base,
+    Factory,
+)
+from openhands.automation.utils.kv import create_kv_token
+from tests.test_outcome_api import make_automation, outcome_auth  # noqa: F401
+
+
+SUBMIT = "/api/automation/v1/outcomes"
+
+
+@pytest.fixture
+async def async_engine(tmp_path) -> AsyncGenerator[AsyncEngine, None]:
+    previous_sqlite_mode = using_sqlite()
+    set_sqlite_mode(True)
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/test.db")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        yield engine
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.drop_all)
+    finally:
+        await engine.dispose()
+        set_sqlite_mode(previous_sqlite_mode)
+
+
+@pytest.fixture
+async def metric_world(async_session, mock_authenticated_user, outcome_auth):  # noqa: F811
+    factory = Factory(
+        org_id=mock_authenticated_user.org_id,
+        name="Metrics factory",
+        outcome_keys={
+            "merged_prs": {"type": "number"},
+            "reviewed_prs": {"type": "number"},
+        },
+        spec_metadata={
+            "kind": "factory_spec",
+            "metrics": {
+                "cards": [
+                    {
+                        "id": "merged-prs",
+                        "type": "metric",
+                        "title": "Merged PRs",
+                        "query": {
+                            "key": "merged_prs",
+                            "stream_name": "code-review",
+                            "operation": "sum",
+                        },
+                        "display": {"format": "number", "unit": "PRs"},
+                        "default_view": {"headline": "window_total"},
+                    },
+                    {
+                        "id": "reviewed-prs",
+                        "type": "metric",
+                        "title": "Reviewed PRs",
+                        "query": {
+                            "key": "reviewed_prs",
+                            "stream_name": "code-review",
+                            "operation": "sum",
+                        },
+                        "display": {"format": "number", "unit": "reviews"},
+                        "default_view": {"headline": "window_total"},
+                    },
+                ]
+            },
+        },
+    )
+    async_session.add(factory)
+    await async_session.commit()
+    automation = await make_automation(
+        async_session,
+        mock_authenticated_user,
+        factory=factory,
+        outcome_stream_name="code-review",
+    )
+    run = AutomationRun(automation_id=automation.id, status=AutomationRunStatus.RUNNING)
+    async_session.add(run)
+    await async_session.commit()
+    token = create_kv_token(
+        "outcome-test-secret-at-least-32-bytes", automation.id, run.id
+    )
+    return factory, automation, run, token
+
+
+def reads_url(factory) -> str:
+    return f"/api/automation/v1/factories/{factory.id}/pages/default/reads"
+
+
+async def submit(
+    client,
+    session,
+    token: str,
+    dedupe_key: str,
+    value: int = 1,
+    key: str = "merged_prs",
+):
+    response = await client.post(
+        SUBMIT,
+        json={"payload": {key: value}, "dedupe_key": dedupe_key},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 201, response.text
+    await session.commit()
+    return response.json()
+
+
+async def read_card(client, factory, card_id: str = "merged-prs"):
+    response = await client.post(
+        reads_url(factory),
+        json={"window": "7d", "cards": [{"card_id": card_id}]},
+    )
+    assert response.status_code == 200, response.text
+    [entry] = response.json()["cards"]
+    return entry
+
+
+async def test_factory_detail_exposes_ordered_metric_card_descriptors(
+    async_client, metric_world
+):
+    factory, _automation, _run, _token = metric_world
+
+    response = await async_client.get(f"/api/automation/v1/factories/{factory.id}")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["metric_cards"] == [
+        {
+            "id": "merged-prs",
+            "type": "metric",
+            "title": "Merged PRs",
+            "display": {"format": "number", "unit": "PRs"},
+            "default_view": {"headline": "window_total"},
+        },
+        {
+            "id": "reviewed-prs",
+            "type": "metric",
+            "title": "Reviewed PRs",
+            "display": {"format": "number", "unit": "reviews"},
+            "default_view": {"headline": "window_total"},
+        },
+    ]
+
+
+async def test_factory_page_reads_respects_expensive_reads_flag(
+    async_client, metric_world, monkeypatch
+):
+    factory, *_ = metric_world
+    monkeypatch.setattr(
+        factory_metrics.get_config().service, "expensive_reads_enabled", False
+    )
+
+    response = await async_client.post(
+        f"/api/automation/v1/factories/{factory.id}/pages/default/reads",
+        json={"window": "7d", "cards": [{"card_id": "merged-prs"}]},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Factory page reads are disabled"
+
+
+async def test_factory_page_reads_second_arbitrary_scalar_card(
+    async_client, async_session, metric_world
+):
+    factory, _automation, _run, token = metric_world
+
+    await submit(
+        async_client, async_session, token, "review-1", value=3, key="reviewed_prs"
+    )
+    entry = await read_card(async_client, factory, "reviewed-prs")
+
+    assert entry["card_id"] == "reviewed-prs"
+    assert entry["result"]["type"] == "scalar"
+    assert entry["result"]["value"] == 3
+    assert entry["result"]["count"] == 1
+
+
+async def test_factory_page_reads_scalar_card_and_deduped_replay(
+    async_client, async_session, metric_world
+):
+    factory, _automation, _run, token = metric_world
+
+    await submit(async_client, async_session, token, "pr-1")
+    first = await read_card(async_client, factory)
+    assert first["card_id"] == "merged-prs"
+    assert first["result"]["type"] == "scalar"
+    assert first["result"]["value"] == 1
+    assert first["result"]["count"] == 1
+    assert first["result"]["window"]["label"] == "7d"
+
+    await submit(async_client, async_session, token, "pr-2")
+    second = await read_card(async_client, factory)
+    assert second["result"]["value"] == 2
+    assert second["result"]["count"] == 2
+
+    duplicate = await submit(async_client, async_session, token, "pr-2")
+    assert duplicate == {"stored": 0, "duplicates": 1}
+    replay = await read_card(async_client, factory)
+    assert replay["result"]["value"] == 2
+    assert replay["result"]["count"] == 2
+
+
+async def test_factory_page_read_preserves_private_automation_visibility(
+    async_client, async_session, mock_authenticated_user, metric_world
+):
+    from openhands.automation.models import AutomationOutcomeValue, AutomationVisibility
+    from openhands.automation.utils import utcnow
+
+    factory, _automation, _run, token = metric_world
+    await submit(async_client, async_session, token, "visible-pr")
+    hidden = await make_automation(
+        async_session,
+        mock_authenticated_user,
+        factory=factory,
+        outcome_stream_name="code-review",
+    )
+    hidden.user_id = uuid.uuid4()
+    hidden.created_by_user_id = hidden.user_id
+    hidden.visibility = AutomationVisibility.PRIVATE
+    now = utcnow()
+    async_session.add(
+        AutomationOutcomeValue(
+            org_id=factory.org_id,
+            factory_id=factory.id,
+            automation_id=hidden.id,
+            source="agent",
+            key="merged_prs",
+            stream_name="code-review",
+            value_type="number",
+            numeric_value=100,
+            created_at=now,
+            effective_at=now,
+        )
+    )
+    mock_authenticated_user.permissions = ["view_org_settings", "view_automations"]
+    await async_session.commit()
+
+    entry = await read_card(async_client, factory)
+    assert entry["result"]["value"] == 1
+    assert entry["result"]["count"] == 1
+
+
+async def test_factory_page_read_sse_sends_initial_and_changed_card(
+    async_client,
+    async_session,
+    async_session_factory,
+    mock_authenticated_user,
+    metric_world,
+    monkeypatch,
+):
+    factory, _automation, _run, token = metric_world
+    monkeypatch.setattr(factory_metrics, "METRIC_CARD_STREAM_POLL_SECONDS", 0.05)
+    await submit(async_client, async_session, token, "pr-1")
+    body = factory_metrics.FactoryPageReadsRequest.model_validate(
+        {"window": "7d", "cards": [{"card_id": "merged-prs"}]}
+    )
+
+    async def connected():
+        return False
+
+    stream = factory_metrics.stream_factory_page_card_reads(
+        session_factory=async_session_factory,
+        read_session_factory=async_session_factory,
+        user=mock_authenticated_user,
+        factory_id=factory.id,
+        body=body,
+        is_disconnected=connected,
+    )
+    try:
+        initial = await asyncio.wait_for(stream.__anext__(), timeout=2)
+        assert initial.startswith("event: card\n")
+        assert '"value":1' in initial
+
+        await submit(async_client, async_session, token, "pr-2")
+        changed = await asyncio.wait_for(stream.__anext__(), timeout=2)
+        assert changed.startswith("event: card\n")
+        assert '"value":2' in changed
+    finally:
+        await stream.aclose()
+
+
+async def test_factory_page_read_returns_card_scoped_error(async_client, metric_world):
+    factory, _automation, _run, _token = metric_world
+    response = await async_client.post(
+        reads_url(factory),
+        json={"window": "7d", "cards": [{"card_id": "missing-card"}]},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["cards"][0]["error"]["code"] == "card_not_found"
