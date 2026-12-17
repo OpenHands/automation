@@ -36,6 +36,7 @@ from openhands.automation.outcome_parsers import (
 from openhands.automation.outcome_shapes import TableColumn, check_table_columns
 from openhands.automation.outcome_values import (
     MAX_OUTCOME_KEYS,
+    OutcomeAggregation,
     OutcomeGrain,
     OutcomeKind,
     OutcomeReporting,
@@ -1589,6 +1590,62 @@ class FactoryUpdate(BaseModel):
         return stripped
 
 
+class FactoryMetricCardDisplay(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    format: Literal["number", "currency", "percent", "duration"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    unit: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    precision: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    currency: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class FactoryMetricCardDefaultView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    size: Literal["small", "medium", "large", "full"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    chart: Literal["none", "sparkline"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    window: Literal["24h", "7d", "30d", "all"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    group_by: Literal["none", "hour", "day", "week"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    headline: Literal["window_total", "rate", "last"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    per: Literal["hour", "day", "week"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    rate_of: OutcomeAggregation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    compare: Literal["previous_window"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class FactoryMetricCardResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(
+        ..., min_length=1, max_length=64, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
+    )
+    type: Literal["metric"]
+    title: str = Field(..., min_length=1, max_length=120)
+    display: FactoryMetricCardDisplay | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    default_view: FactoryMetricCardDefaultView | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
 class FactoryResponse(BaseModel):
     id: uuid.UUID
     name: str
@@ -1602,6 +1659,12 @@ class FactoryResponse(BaseModel):
         description=(
             "Stored keys this release cannot read. Their facts stay listable. "
             "Submits and aggregate reads on them are refused."
+        ),
+    )
+    metric_cards: list[FactoryMetricCardResponse] = Field(
+        default_factory=list,
+        description=(
+            "Installed factory metric card descriptors ordered by manifest order."
         ),
     )
     automation_count: int = Field(

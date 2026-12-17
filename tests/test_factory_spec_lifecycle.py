@@ -459,6 +459,40 @@ async def test_update_apply_requires_destructive_confirmation_and_then_applies(
 
 
 @pytest.mark.asyncio
+async def test_update_removes_stale_metric_metadata_when_manifest_omits_metrics(
+    async_client, async_session, monkeypatch
+):
+    factory, _automations = await _seed_factory(async_session, {"keep": {}})
+    factory.spec_metadata = {
+        **(factory.spec_metadata or {}),
+        "metrics": {
+            "cards": [
+                {
+                    "id": "merged-prs",
+                    "type": "metric",
+                    "title": "Merged PRs",
+                    "query": {"key": "merged_prs", "operation": "sum"},
+                }
+            ]
+        },
+    }
+    await async_session.commit()
+    _install_fake_preflight(
+        monkeypatch, _preflight_response([_factory_automation_preview("keep")])
+    )
+    _install_fake_runtime(monkeypatch)
+
+    response = await _update(async_client, factory.id)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert "metrics" not in body["factory"]["spec_metadata"]
+    assert body["factory"]["metric_cards"] == []
+    await async_session.refresh(factory)
+    assert "metrics" not in (factory.spec_metadata or {})
+
+
+@pytest.mark.asyncio
 async def test_update_apply_refreshes_stream_names_and_preserves_historic_facts(
     async_client, async_session, monkeypatch
 ):

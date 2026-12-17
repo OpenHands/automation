@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from pydantic import ValidationError
 from sqlalchemy import delete, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -33,6 +34,7 @@ from openhands.automation.outcome_values import (
 from openhands.automation.schemas import (
     FactoryCreate,
     FactoryListResponse,
+    FactoryMetricCardResponse,
     FactoryResponse,
     FactoryUpdate,
     OutcomeKeyDefinition,
@@ -66,6 +68,30 @@ async def _count_live(session: AsyncSession, factory_id: uuid.UUID) -> int:
     )
 
 
+def _factory_metric_cards(factory: Factory) -> list[FactoryMetricCardResponse]:
+    metadata = factory.spec_metadata or {}
+    metrics = metadata.get("metrics")
+    if not isinstance(metrics, dict):
+        return []
+    cards = metrics.get("cards")
+    if not isinstance(cards, list):
+        return []
+    descriptors: list[FactoryMetricCardResponse] = []
+    for card in cards:
+        if not isinstance(card, dict):
+            continue
+        descriptor = {
+            key: card[key]
+            for key in ("id", "type", "title", "display", "default_view")
+            if key in card
+        }
+        try:
+            descriptors.append(FactoryMetricCardResponse.model_validate(descriptor))
+        except ValidationError:
+            continue
+    return descriptors
+
+
 def factory_response(factory: Factory, automation_count: int) -> FactoryResponse:
     outcome_keys = OutcomeKeys.read(factory.outcome_keys)
     return FactoryResponse(
@@ -77,6 +103,7 @@ def factory_response(factory: Factory, automation_count: int) -> FactoryResponse
         spec_managed=factory.spec_metadata is not None,
         outcome_keys=outcome_keys.supported,
         unsupported_outcome_keys=outcome_keys.unsupported,
+        metric_cards=_factory_metric_cards(factory),
         automation_count=automation_count,
         created_at=factory.created_at,
         updated_at=factory.updated_at,

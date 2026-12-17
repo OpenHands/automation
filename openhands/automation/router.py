@@ -38,9 +38,11 @@ from openhands.automation.auth import (
 from openhands.automation.backends import get_backend
 from openhands.automation.config import get_config
 from openhands.automation.db import get_session, using_sqlite
+from openhands.automation.factory.metrics import collect_factory_outcome_keys
 from openhands.automation.factory.router import (
     authorize_factory_change,
     authorize_factory_for_create,
+    factory_outcome_key_in_use,
     factory_response,
     get_org_factory,
     lock_factory_for_assignment,
@@ -670,6 +672,37 @@ def _factory_automation_provenance(
     }
 
 
+def _factory_metrics_metadata(
+    preflight: FactorySpecPreflightResponse,
+) -> dict[str, Any] | None:
+    assert preflight.factory is not None
+    metrics = preflight.factory.manifest.metrics
+    if metrics is None:
+        return None
+    return metrics.model_dump(mode="json", exclude_none=True)
+
+
+async def _apply_factory_spec_outcome_keys(
+    session: AsyncSession,
+    factory: Factory,
+    outcome_keys: dict[str, dict[str, Any]],
+) -> None:
+    current = dict(factory.outcome_keys or {})
+    for key, definition in outcome_keys.items():
+        if current.get(key) == definition:
+            continue
+        key_changed_after_use = key in current and await factory_outcome_key_in_use(
+            session, factory.id, key
+        )
+        if key_changed_after_use:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                detail=f"Outcome key {key!r} is already in use",
+            )
+        current[key] = definition
+    factory.outcome_keys = current
+
+
 def _factory_spec_automation_metadata(
     *,
     factory_id: uuid.UUID,
@@ -1255,13 +1288,22 @@ async def update_factory_spec_instance(
         )
 
     factory.description = preflight.factory.description
-    factory.spec_metadata = {
+    await _apply_factory_spec_outcome_keys(
+        session, factory, collect_factory_outcome_keys(preflight.automations)
+    )
+    metrics = _factory_metrics_metadata(preflight)
+    spec_metadata = {
         **(factory.spec_metadata or {}),
         "factory_plugin": factory_plugin,
         "inputs": preflight.inputs,
         "manifest": preflight.factory.manifest.model_dump(mode="json"),
         "automations": factory_automations,
     }
+    if metrics is None:
+        spec_metadata.pop("metrics", None)
+    else:
+        spec_metadata["metrics"] = metrics
+    factory.spec_metadata = spec_metadata
     await session.flush()
     for automation in touched:
         await mark_git_sync_dirty(session, automation)
@@ -1401,12 +1443,14 @@ async def install_factory_spec(
             }
         )
 
+    metrics = _factory_metrics_metadata(preflight)
     factory = Factory(
         id=factory_id,
         org_id=user.org_id,
         name=body.name,
         description=preflight.factory.description,
         spec_identifier=body.identifier,
+        outcome_keys=collect_factory_outcome_keys(preflight.automations),
         spec_metadata={
             "kind": "factory_spec",
             "identifier": body.identifier,
@@ -1414,6 +1458,7 @@ async def install_factory_spec(
             "inputs": preflight.inputs,
             "manifest": plugin.manifest.model_dump(mode="json"),
             "automations": factory_automations,
+            **({"metrics": metrics} if metrics is not None else {}),
         },
     )
     session.add(factory)
