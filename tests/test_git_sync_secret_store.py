@@ -38,6 +38,26 @@ def _wrap_under(monkeypatch, **env: str) -> str:
 
 
 class TestGitSyncSecretFallbacks:
+    def test_read_tries_the_current_key_then_each_fallback(self, monkeypatch):
+        from unittest.mock import patch
+
+        from openhands.automation.git_sync import secret_store
+
+        token = _wrap_under(monkeypatch, GIT_SYNC_SECRET=OLD)
+        _configure(
+            monkeypatch, GIT_SYNC_SECRET=NEW, GIT_SYNC_SECRET_FALLBACKS=f"other,{OLD}"
+        )
+        with patch.object(secret_store, "Cipher", wraps=secret_store.Cipher) as cipher:
+            assert FIELD in decrypt_secret_fields({FIELD: token})
+        cipher.assert_called_once_with(NEW, previous_keys=("other", OLD))
+
+    def test_dedicated_key_excludes_kv_fallbacks(self, monkeypatch):
+        token = _wrap_under(monkeypatch, KV_SECRET=OLD)
+        _configure(
+            monkeypatch, GIT_SYNC_SECRET=NEW, KV_SECRET="other", KV_SECRET_FALLBACKS=OLD
+        )
+        assert FIELD not in decrypt_secret_fields({FIELD: token})
+
     def test_value_wrapped_under_old_secret_reads_with_fallback(self, monkeypatch):
         token = _wrap_under(monkeypatch, GIT_SYNC_SECRET=OLD)
         _configure(monkeypatch, GIT_SYNC_SECRET=NEW, GIT_SYNC_SECRET_FALLBACKS=OLD)
