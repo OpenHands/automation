@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.factory.router import get_org_factory
+from openhands.automation.outcome_key_registry import unsupported_outcome_key_reason
 from openhands.automation.outcome_parsers import OutcomeParserDefinition
 
 
@@ -24,6 +25,11 @@ async def validate_parser_registry(
     factory = await get_org_factory(session, org_id, factory_id)
     for raw in parsers:
         parser = OutcomeParserDefinition.model_validate(raw)
+        if reason := unsupported_outcome_key_reason(factory, parser.key):
+            raise HTTPException(
+                422,
+                f"Outcome parser key {parser.key!r} is not supported: {reason}",
+            )
         if factory.outcome_key_types.get(parser.key) != parser.value_type:
             raise HTTPException(
                 422,

@@ -1114,6 +1114,7 @@ async def test_platform_prefix_and_invalid_keys_are_rejected_with_422(async_clie
 
 NUMBER_KEY = {
     "type": "number",
+    "contract": 0,
     "semantics": "increment",
     "grain": None,
     "shape": None,
