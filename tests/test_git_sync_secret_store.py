@@ -1,5 +1,3 @@
-"""Git-sync secret wrapping: rotating the wrapping key keeps stored secrets readable."""
-
 import pytest
 
 from openhands.automation.config import GitSyncSettings, clear_config_cache
@@ -71,8 +69,6 @@ class TestGitSyncSecretFallbacks:
 
 
 class TestKVSecretAsWrappingKey:
-    """With no git-sync secret, the KV secret wraps, and its fallbacks apply."""
-
     def test_value_wrapped_under_old_kv_secret_reads_with_kv_fallback(
         self, monkeypatch
     ):

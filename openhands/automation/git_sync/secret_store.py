@@ -55,7 +55,7 @@ def _key_file_path() -> Path:
 
 
 def _previous_keys() -> tuple[str, ...]:
-    """Earlier wrapping keys that can still be read, for the key in use now."""
+    # Keep the key source in sync with _load_or_create_key to isolate KV secrets.
     config = get_config()
     if config.git_sync.git_sync_secret:
         return config.git_sync.git_sync_secret_fallback_keys
