@@ -33,6 +33,7 @@ from openhands.automation.auth import (  # noqa: E402
 from openhands.automation.config import Settings  # noqa: E402
 from openhands.automation.db import (  # noqa: E402
     _create_sqlite_engine,
+    get_read_session,
     get_session,
     set_sqlite_mode,
     using_sqlite,
@@ -221,6 +222,7 @@ async def async_client(
         return mock_authenticated_user
 
     app.dependency_overrides[get_session] = override_get_session
+    app.dependency_overrides[get_read_session] = override_get_session
     app.dependency_overrides[authenticate_request] = override_authenticate
 
     # Set app.state for endpoints that access it directly (e.g., /ready)

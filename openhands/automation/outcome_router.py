@@ -11,7 +11,7 @@ from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.auth import AuthenticatedUser, require_permission
-from openhands.automation.db import get_session
+from openhands.automation.db import get_read_session, get_session
 from openhands.automation.factory.router import get_org_factory
 from openhands.automation.kv_router import KVAuthContext, get_kv_auth_context
 from openhands.automation.models import (
@@ -269,6 +269,7 @@ async def list_factory_outcome_values(
     offset: int = Query(default=0, ge=0),
     user: AuthenticatedUser = Depends(_require_view_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
+    read_session: AsyncSession = Depends(get_read_session),
 ) -> OutcomeValuesResponse:
     await get_org_factory(session, user.org_id, factory_id)
 
@@ -285,11 +286,11 @@ async def list_factory_outcome_values(
     if stream_name is not None:
         conditions.append(AutomationOutcomeValue.stream_name == stream_name)
 
-    total_result = await session.execute(
+    total_result = await read_session.execute(
         select(func.count()).select_from(AutomationOutcomeValue).where(*conditions)
     )
     total = total_result.scalar_one()
-    result = await session.execute(
+    result = await read_session.execute(
         select(AutomationOutcomeValue)
         .where(*conditions)
         .order_by(
@@ -333,6 +334,7 @@ async def aggregate_factory_outcome_values(
     group_by: Literal["none", "day", "week", "month"] = "none",
     user: AuthenticatedUser = Depends(_require_view_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
+    read_session: AsyncSession = Depends(get_read_session),
 ) -> OutcomeAggregateResponse:
     factory = await get_org_factory(session, user.org_id, factory_id)
     semantics, _ = factory.outcome_semantics(key)
@@ -349,7 +351,7 @@ async def aggregate_factory_outcome_values(
     )
     if group_by == "none":
         total = await aggregate_total(
-            session, conditions, operation, semantics, stream_name
+            read_session, conditions, operation, semantics, stream_name
         )
         return OutcomeAggregateResponse(
             key=key,
@@ -360,7 +362,7 @@ async def aggregate_factory_outcome_values(
             until=until,
         )
     buckets = await aggregate_buckets(
-        session, conditions, operation, group_by, semantics, stream_name
+        read_session, conditions, operation, group_by, semantics, stream_name
     )
     return OutcomeAggregateResponse(
         key=key,

@@ -538,10 +538,23 @@ class ServiceSettings(BaseSettings):
         # Database URL (alternative to host/port config, supports SQLite for local mode)
         AUTOMATION_DB_URL: Full database URL (e.g., sqlite+aiosqlite:////data/automations.db)
 
+        # Optional read-only/read-replica database. When unset, read-only
+        # dependencies use the primary database connection.
+        AUTOMATION_READ_DB_URL: Full database URL for heavy read-only queries
+        AUTOMATION_READ_DB_HOST: Read database host
+        AUTOMATION_READ_DB_PORT: Read database port
+        AUTOMATION_READ_DB_NAME: Read database name
+        AUTOMATION_READ_DB_USER: Read database user
+        AUTOMATION_READ_DB_PASS: Read database password
+        AUTOMATION_READ_DB_SSL_MODE: Read database SSL mode
+
         # GCP Cloud SQL
         AUTOMATION_GCP_DB_INSTANCE: Cloud SQL instance (optional)
         AUTOMATION_GCP_PROJECT: GCP project (optional)
         AUTOMATION_GCP_REGION: GCP region (optional)
+        AUTOMATION_GCP_READ_DB_INSTANCE: Cloud SQL read replica instance (optional)
+        AUTOMATION_GCP_READ_PROJECT: Cloud SQL read replica project (optional)
+        AUTOMATION_GCP_READ_REGION: Cloud SQL read replica region (optional)
 
         # Local agent-server mode (self-hosted deployments)
         AUTOMATION_AGENT_SERVER_URL: Local agent server URL (e.g., localhost:3000)
@@ -642,10 +655,26 @@ class ServiceSettings(BaseSettings):
     #   - postgresql+asyncpg://user:pass@host/db (PostgreSQL)
     db_url: str = ""
 
+    # Optional read-only/read-replica database. When no read target is set,
+    # read-only session dependencies use the primary session factory. Read
+    # credentials fall back to the primary credentials, which lets deployments
+    # opt in with only AUTOMATION_GCP_READ_DB_INSTANCE when the replica shares
+    # the primary Cloud SQL users.
+    read_db_url: str = ""
+    read_db_host: str = ""
+    read_db_port: int | None = None
+    read_db_name: str = ""
+    read_db_user: str = ""
+    read_db_pass: str = ""
+    read_db_ssl_mode: str = ""
+
     # GCP Cloud SQL (if set, takes precedence over host/port)
     gcp_db_instance: str | None = None
     gcp_project: str | None = None
     gcp_region: str | None = None
+    gcp_read_db_instance: str | None = None
+    gcp_read_project: str | None = None
+    gcp_read_region: str | None = None
 
     # Maximum seconds to wait for a connection from the pool.
     # Prevents indefinite hangs when pool is exhausted due to slow operations.
@@ -807,7 +836,31 @@ class ServiceSettings(BaseSettings):
         """Match migration env fallback for standard Postgres SSL variables."""
         if "db_ssl_mode" not in self.model_fields_set:
             self.db_ssl_mode = os.getenv("DB_SSL_MODE", os.getenv("PGSSLMODE", ""))
+        if "read_db_ssl_mode" not in self.model_fields_set:
+            self.read_db_ssl_mode = self.db_ssl_mode
         return self
+
+    @property
+    def read_database_configured(self) -> bool:
+        """Whether a separate read-only database target is configured."""
+        return bool(self.read_db_url or self.gcp_read_db_instance or self.read_db_host)
+
+    def read_database_settings(self) -> "ServiceSettings":
+        """Return settings for the optional read-only database connection."""
+        return self.model_copy(
+            update={
+                "db_url": self.read_db_url,
+                "db_host": self.read_db_host or self.db_host,
+                "db_port": self.read_db_port or self.db_port,
+                "db_name": self.read_db_name or self.db_name,
+                "db_user": self.read_db_user or self.db_user,
+                "db_pass": self.read_db_pass or self.db_pass,
+                "db_ssl_mode": self.read_db_ssl_mode or self.db_ssl_mode,
+                "gcp_db_instance": self.gcp_read_db_instance,
+                "gcp_project": self.gcp_read_project or self.gcp_project,
+                "gcp_region": self.gcp_read_region or self.gcp_region,
+            }
+        )
 
     @property
     def is_local_mode(self) -> bool:

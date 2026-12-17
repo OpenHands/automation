@@ -262,6 +262,25 @@ async def _create_gcp_engine(settings: ServiceSettings) -> EngineResult:
     return EngineResult(engine=engine, connector=connector)
 
 
+async def create_read_engine(
+    settings: ServiceSettings | None = None,
+) -> EngineResult | None:
+    """Create the optional read-only database engine.
+
+    Returns None when no separate read database target is configured. Callers can
+    then use the primary session factory, preserving the current single-database
+    behavior for local/self-hosted deployments and environments that have not
+    opted into a read replica.
+    """
+    if settings is None:
+        settings = get_config().service
+
+    if not settings.read_database_configured:
+        return None
+
+    return await create_engine(settings.read_database_settings())
+
+
 def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
     """Create a session factory for the given engine."""
     return async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
@@ -315,3 +334,23 @@ async def get_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
         except Exception:
             await session.rollback()
             raise
+
+
+async def get_read_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
+    """Yield a session for heavy read-only queries.
+
+    Deployments can configure a separate read replica. When they do not, or when
+    tests construct app.state without the optional read factory, this falls back
+    to the original primary database session factory. The dependency never
+    commits; it rolls back to close the implicit transaction.
+    """
+    session_factory: async_sessionmaker[AsyncSession] = getattr(
+        request.app.state,
+        "read_session_factory",
+        request.app.state.session_factory,
+    )
+    async with session_factory() as session:
+        try:
+            yield session
+        finally:
+            await session.rollback()

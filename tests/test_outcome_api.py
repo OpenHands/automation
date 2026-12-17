@@ -3,19 +3,27 @@
 import uuid
 
 import pytest
+from fastapi import Request
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from openhands.automation.app import app
+from openhands.automation.auth import authenticate_request, create_http_client
 from openhands.automation.config import clear_config_cache
+from openhands.automation.db import get_session
 from openhands.automation.kv_router import _try_resolve_user
 from openhands.automation.models import (
     Automation,
     AutomationOutcomeValue,
     AutomationRun,
     AutomationRunStatus,
+    Base,
     Factory,
 )
 from openhands.automation.outcome_router import MAX_OUTCOME_ROWS_PER_RUN
+from openhands.automation.utils import utcnow
+from openhands.automation.utils.change_events import bind_request
 from openhands.automation.utils.kv import create_kv_token
 
 
@@ -115,6 +123,111 @@ async def test_factory_writes_validate_registry_and_keep_history(
 
     mock_authenticated_user.org_id = uuid.uuid4()
     assert (await async_client.get(f"{reads}/values")).status_code == 404
+
+
+async def test_factory_outcome_reads_use_read_session(
+    mock_authenticated_user, tmp_path
+):
+    primary_engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'primary.db'}"
+    )
+    read_engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'read.db'}")
+    missing = object()
+    previous_overrides = app.dependency_overrides.copy()
+    previous_http_client = getattr(app.state, "http_client", missing)
+    previous_session_factory = getattr(app.state, "session_factory", missing)
+    previous_read_session_factory = getattr(app.state, "read_session_factory", missing)
+    http_client = create_http_client()
+    app.state.http_client = http_client
+    try:
+        for engine in (primary_engine, read_engine):
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.create_all)
+        primary_factory = async_sessionmaker(
+            primary_engine, class_=AsyncSession, expire_on_commit=False
+        )
+        read_factory = async_sessionmaker(
+            read_engine, class_=AsyncSession, expire_on_commit=False
+        )
+        app.state.session_factory = primary_factory
+        app.state.read_session_factory = read_factory
+
+        async def override_get_session(request: Request):
+            async with primary_factory() as session:
+                bind_request(session, request)
+                try:
+                    yield session
+                    await session.commit()
+                except Exception:
+                    await session.rollback()
+                    raise
+
+        async def override_authenticate():
+            return mock_authenticated_user
+
+        app.dependency_overrides[get_session] = override_get_session
+        app.dependency_overrides[authenticate_request] = override_authenticate
+
+        factory = Factory(
+            org_id=mock_authenticated_user.org_id,
+            name="Read replica factory",
+            outcome_keys={"score": {"type": "number"}},
+        )
+        async with primary_factory() as primary_session:
+            primary_session.add(factory)
+            await primary_session.commit()
+
+        now = utcnow()
+        async with read_factory() as read_session:
+            read_session.add(
+                AutomationOutcomeValue(
+                    org_id=mock_authenticated_user.org_id,
+                    factory_id=factory.id,
+                    source="user",
+                    key="score",
+                    value_type="number",
+                    numeric_value=7,
+                    created_at=now,
+                    effective_at=now,
+                )
+            )
+            await read_session.commit()
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            reads = f"/api/automation/v1/factories/{factory.id}/outcomes"
+            values = await client.get(f"{reads}/values", params={"key": "score"})
+            assert values.status_code == 200, values.text
+            assert values.json()["total"] == 1
+            assert values.json()["values"][0]["numeric_value"] == 7
+
+            aggregate = await client.get(
+                f"{reads}/aggregate", params={"key": "score", "operation": "sum"}
+            )
+            assert aggregate.status_code == 200, aggregate.text
+            assert aggregate.json()["value"] == 7
+    finally:
+        await http_client.aclose()
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous_overrides)
+        for name, value in (
+            ("http_client", previous_http_client),
+            ("session_factory", previous_session_factory),
+            ("read_session_factory", previous_read_session_factory),
+        ):
+            if value is missing:
+                try:
+                    delattr(app.state, name)
+                except AttributeError:
+                    pass
+            else:
+                setattr(app.state, name, value)
+        for engine in (read_engine, primary_engine):
+            async with engine.begin() as connection:
+                await connection.run_sync(Base.metadata.drop_all)
+            await engine.dispose()
 
 
 async def test_outcome_stream_names_are_attached_filtered_and_historical(
