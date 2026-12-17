@@ -1,4 +1,4 @@
-"""Service-to-service routes for services that store a factory id.
+"""Service-to-service routes for Enterprise and other trusted callers.
 
 The OpenHands server is the first caller.
 
@@ -11,18 +11,35 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from openhands.automation.config import get_config
 from openhands.automation.db import get_session
 from openhands.automation.models import Factory
 from openhands.automation.schemas import FactoryLookupItem, FactoryLookupResponse
 from openhands.automation.usage_router import require_service_key
+from openhands.automation.utils.timeout import resolve_deployment_timeout_seconds
 
 
 MAX_LOOKUP_FACTORY_IDS = 100
 
 router = APIRouter(prefix="/v1/service", tags=["Service"])
+
+
+class DeploymentTimeouts(BaseModel):
+    default_run_duration: int
+    max_run_duration: int
+
+
+@router.get("/deployment-timeouts", dependencies=[Depends(require_service_key)])
+async def get_deployment_timeouts() -> DeploymentTimeouts:
+    """Report the inherited run times when no Super Admin overrides are set."""
+    return DeploymentTimeouts(
+        default_run_duration=resolve_deployment_timeout_seconds(None),
+        max_run_duration=get_config().sandbox.max_run_duration,
+    )
 
 
 @router.get("/factories", dependencies=[Depends(require_service_key)])
