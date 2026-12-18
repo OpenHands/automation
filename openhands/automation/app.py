@@ -6,8 +6,9 @@ from contextlib import asynccontextmanager
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from openhands.automation.auth import create_http_client
 from openhands.automation.capabilities_router import router as capabilities_router
@@ -46,7 +47,11 @@ from openhands.automation.telemetry import (
 )
 from openhands.automation.telemetry_router import router as telemetry_router
 from openhands.automation.uploads import router as uploads_router
-from openhands.automation.usage_router import router as usage_router
+from openhands.automation.usage_router import (
+    require_service_key,
+    router as usage_router,
+)
+from openhands.automation.utils.timeout import resolve_deployment_timeout_seconds
 from openhands.automation.utils.version import get_sdk_version, get_server_version_info
 from openhands.automation.watchdog import watchdog_loop
 from openhands.automation.webhook_router import router as webhook_router
@@ -403,3 +408,21 @@ async def server_info():
             status_code=503,
             content={"error": "openhands-sdk package not found"},
         )
+
+
+class DeploymentTimeouts(BaseModel):
+    default_run_duration: int
+    max_run_duration: int
+
+
+@app.get(
+    f"{_base_path}/v1/service/deployment-timeouts",
+    tags=["Service"],
+    dependencies=[Depends(require_service_key)],
+)
+async def get_deployment_timeouts() -> DeploymentTimeouts:
+    """Report the inherited run times when no Super Admin overrides are set."""
+    return DeploymentTimeouts(
+        default_run_duration=resolve_deployment_timeout_seconds(None),
+        max_run_duration=get_config().sandbox.max_run_duration,
+    )

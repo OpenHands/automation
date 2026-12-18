@@ -1,9 +1,8 @@
 import httpx
 import pytest
-from fastapi import FastAPI
 
+from openhands.automation.app import app
 from openhands.automation.config import get_config
-from openhands.automation.service_router import router
 
 
 @pytest.mark.asyncio
@@ -17,9 +16,7 @@ async def test_service_reports_inherited_run_times(
     monkeypatch.setattr(config.service, "service_key", "synthetic-key")
     monkeypatch.setattr(config.sandbox, "default_run_duration", configured_default)
     monkeypatch.setattr(config.sandbox, "max_run_duration", 1500)
-    app = FastAPI()
-    app.include_router(router)
-    path = "/v1/service/deployment-timeouts"
+    path = f"{config.service.base_path}/v1/service/deployment-timeouts"
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"

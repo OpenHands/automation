@@ -10,7 +10,7 @@ recipe.
 
 Maintenance baseline: `6fd57ca10fe086892049482fae0b6aa7701e18d3` (1.39.0, pass of 2026-12-06).
 
-The map has **290 sub-features**.
+The map has **291 sub-features**.
 
 ## Baseline preconditions
 
@@ -76,7 +76,7 @@ them honest: [../maintenance.md](../maintenance.md).
 
 | ID | Family | What it covers | Entry points | Needs | Sub-features |
 |---|---|---|---|---|---|
-| F01 | [Service status, version and API contract](F01-service-status.md) | liveness, readiness, SDK and service versions, OpenAPI document, router order, base path | `GET /health`, `/ready`, `/sdk-version`, `/server_info`, `/api/automation/openapi.json` | baseline | 7 |
+| F01 | [Service status, version and API contract](F01-service-status.md) | liveness, readiness, SDK and service versions, deployment timeouts, OpenAPI document, router order, base path | `GET /health`, `/ready`, `/sdk-version`, `/server_info`, `/api/automation/openapi.json`, `/v1/service/deployment-timeouts` | baseline | 8 |
 | F02 | [Authentication and CORS](F02-auth-and-cors.md) | local key in header and bearer forms, session-key rotation, public routes, org scoping, permissions, auth cache, upstream errors, CORS | every `/v1` route | baseline | 18 |
 | F03 | [Capabilities and preflight validation](F03-capabilities-and-validate.md) | capabilities by configuration and readiness, schedule, trigger, sample-event and profile validation | `GET /v1/capabilities`, `POST /v1/validate` | baseline | 17 |
 | F04 | [Tarball uploads](F04-uploads.md) | upload, size and type limits, list, get, delete, use by an automation | `/v1/uploads` | baseline | 13 |
