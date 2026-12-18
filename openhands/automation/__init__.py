@@ -1,3 +1,3 @@
 """OpenHands automation service."""
 
-__version__ = "1.43.1"  # x-release-please-version
+__version__ = "2.0.0"  # x-release-please-version
