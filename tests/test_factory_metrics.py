@@ -68,7 +68,7 @@ async def metric_world(async_session, mock_authenticated_user, outcome_auth):  #
                             "operation": "sum",
                         },
                         "display": {"format": "number", "unit": "PRs"},
-                        "default_view": {"headline": "window_total"},
+                        "default_view": {"headline": "window_total", "window": "7d"},
                     },
                     {
                         "id": "reviewed-prs",
@@ -115,10 +115,13 @@ async def submit(
     value: int = 1,
     key: str = "merged_prs",
     period: str | None = None,
+    effective_at: str | None = None,
 ):
     body = {"payload": {key: value}, "dedupe_key": dedupe_key}
     if period is not None:
         body["period"] = period
+    if effective_at is not None:
+        body["effective_at"] = effective_at
     response = await client.post(
         SUBMIT,
         json=body,
@@ -129,10 +132,10 @@ async def submit(
     return response.json()
 
 
-async def read_card(client, factory, card_id: str = "merged-prs"):
+async def read_card(client, factory, card_id: str = "merged-prs", window: str = "7d"):
     response = await client.post(
         reads_url(factory),
-        json={"window": "7d", "cards": [{"card_id": card_id}]},
+        json={"window": window, "cards": [{"card_id": card_id}]},
     )
     assert response.status_code == 200, response.text
     [entry] = response.json()["cards"]
@@ -158,7 +161,7 @@ async def test_factory_detail_exposes_ordered_metric_card_descriptors(
                 "operation": "sum",
             },
             "display": {"format": "number", "unit": "PRs"},
-            "default_view": {"headline": "window_total"},
+            "default_view": {"headline": "window_total", "window": "7d"},
         },
         {
             "id": "reviewed-prs",
@@ -231,6 +234,77 @@ async def test_factory_page_reads_scalar_card_and_deduped_replay(
     replay = await read_card(async_client, factory)
     assert replay["result"]["value"] == 2
     assert replay["result"]["count"] == 2
+
+
+async def test_factory_metric_view_overrides_are_stored_and_applied(
+    async_client, async_session, metric_world
+):
+    factory, _automation, _run, token = metric_world
+    now = factory_metrics.utcnow()
+    await submit(
+        async_client,
+        async_session,
+        token,
+        "old-pr",
+        value=10,
+        effective_at=(now - timedelta(days=2)).isoformat(),
+    )
+    await submit(
+        async_client,
+        async_session,
+        token,
+        "recent-pr",
+        value=1,
+        effective_at=(now - timedelta(hours=1)).isoformat(),
+    )
+
+    default = await read_card(async_client, factory, window="30d")
+    assert default["result"]["value"] == 11
+    assert default["result"]["window"]["label"] == "7d"
+
+    response = await async_client.put(
+        f"/api/automation/v1/factories/{factory.id}/metrics/merged-prs/view-overrides",
+        json={"window": "24h"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"window": "24h"}
+    await async_session.commit()
+    await async_session.refresh(factory)
+    assert factory.spec_metadata["metric_view_overrides"] == {
+        "cards": {"merged-prs": {"window": "24h"}}
+    }
+
+    overridden = await read_card(async_client, factory)
+    assert overridden["result"]["value"] == 1
+    assert overridden["result"]["window"]["label"] == "24h"
+
+    response = await async_client.put(
+        f"/api/automation/v1/factories/{factory.id}/metrics/merged-prs/view-overrides",
+        json={},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {}
+    await async_session.commit()
+    cleared = await read_card(async_client, factory, window="30d")
+    assert cleared["result"]["value"] == 11
+    assert cleared["result"]["window"]["label"] == "7d"
+
+
+async def test_factory_metric_view_overrides_reject_unknown_metric(
+    async_client, metric_world
+):
+    factory, *_ = metric_world
+
+    response = await async_client.put(
+        f"/api/automation/v1/factories/{factory.id}"
+        "/metrics/missing-card/view-overrides",
+        json={"window": "24h"},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Metric card 'missing-card' is not declared"
 
 
 async def test_factory_page_reads_period_key_uses_latest_period_report(

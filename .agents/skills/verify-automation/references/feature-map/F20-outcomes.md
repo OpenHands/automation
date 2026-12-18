@@ -10,7 +10,8 @@ Source: `openhands/automation/outcome_router.py`, `openhands/automation/outcome_
 Routes: `POST /api/automation/v1/outcomes`,
 `GET /api/automation/v1/factories/{factory_id}/outcomes/values`,
 `GET /api/automation/v1/factories/{factory_id}/outcomes/aggregate`,
-`POST /api/automation/v1/factories/{factory_id}/pages/default/reads`
+`POST /api/automation/v1/factories/{factory_id}/pages/default/reads`,
+`PUT /api/automation/v1/factories/{factory_id}/metrics/{metric_id}/view-overrides`
 
 ## Sub-features
 
@@ -20,6 +21,7 @@ Routes: `POST /api/automation/v1/outcomes`,
 - `F20.list-values`: factory-scoped newest-first rows, filtered by key, automation, run, source or time. Other organizations cannot read them, and a member who cannot see a private automation gets none of its rows (a hidden `automation_id` reads as no rows).
 - `F20.aggregate-values`: per-factory count, numeric and boolean aggregates, optionally grouped by day, week or month; the same filters apply.
 - `F20.metric-card-reads`: installed factory metric-card declarations read scalar aggregates by explicit card id, either as a JSON snapshot or an SSE stream of changed card replacements.
+- `F20.metric-view-overrides`: users with `manage_automations` can store per-card view overrides such as `window`; later reads apply the stored overrides for that factory and metric card.
 - `F20.totals`: a key registered with `reporting: periods` and a `grain` holds one number per period. Submit it with `period`; a later report for the same automation, dimensions and period replaces the earlier one in every read.
 - `F20.increments`: a key with the default `reporting: events` counts every fact. `effective_at` says when it counts (default now), and `dedupe_key` makes a repeated submission count once (`duplicates` in the answer).
 - `F20.shapes`: a `json` key can declare `shape: "table.v1"` with `columns`. Every write to it is checked against the columns, and the key routes return the contract.
@@ -56,10 +58,12 @@ Preconditions:
   control-automation api GET "/v1/factories/$FID/outcomes/aggregate" --query key=score --query operation=sum --expect 200 --check value eq 2 --save F20.aggregate-values/sum
   control-automation api GET "/v1/factories/$FID/outcomes/aggregate" --query key=passed --query operation=count_true --expect 200 --check value eq 1
   ```
-- **Metric card reads (`F20.metric-card-reads`).** Read an installed card by id; the route uses the factory's declarations, not client-supplied expressions.
+- **Metric card reads and overrides (`F20.metric-card-reads`, `F20.metric-view-overrides`).** Read an installed card by id; the route uses the factory's declarations, not client-supplied expressions.
   Requires: `F20.submit-flat` and a factory-spec install whose `factory.metrics.cards` contains `merged-prs` for a declared numeric event key.
   ```sh
   control-automation api POST "/v1/factories/$FID/pages/default/reads" --json '{"window":"7d","cards":[{"card_id":"merged-prs"}]}' --expect 200 --check cards.0.card_id eq merged-prs --check cards.0.result.type eq scalar --save F20.metric-card-reads/snapshot
+  control-automation api PUT "/v1/factories/$FID/metrics/merged-prs/view-overrides" --json '{"window":"24h"}' --expect 200 --check window eq 24h --save F20.metric-view-overrides/put
+  control-automation api POST "/v1/factories/$FID/pages/default/reads" --json '{"window":"7d","cards":[{"card_id":"merged-prs"}]}' --expect 200 --check cards.0.result.window.label eq 24h --save F20.metric-view-overrides/read
   control-automation api POST "/v1/factories/$FID/pages/default/reads" --header Accept:text/event-stream --json '{"window":"7d","cards":[{"card_id":"merged-prs"}]}' --expect 200 --save F20.metric-card-reads/stream
   ```
 - **Totals and increments (`F20.totals`, `F20.increments`).** A total keeps the latest report for a period. An increment counts once per `dedupe_key`.

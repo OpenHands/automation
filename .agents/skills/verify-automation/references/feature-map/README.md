@@ -10,7 +10,7 @@ recipe.
 
 Maintenance baseline: `6fd57ca10fe086892049482fae0b6aa7701e18d3` (1.39.0, pass of 2026-12-06).
 
-The map has **291 sub-features**.
+The map has **292 sub-features**.
 
 ## Baseline preconditions
 
@@ -95,7 +95,7 @@ them honest: [../maintenance.md](../maintenance.md).
 | F17 | [Stream sources (Slack Socket Mode)](F17-stream-sources.md) | stream supervisor, config parsing, retries, kill switch, Socket Mode delivery | the stream supervisor (no route) | baseline; a real Slack app for two blocked bullets | 7 |
 | F18 | [Usage totals for the OpenHands server](F18-usage-report.md) | instance-wide automation count behind the service key, unconfigured and wrong-key refusals | `GET /v1/usage` | baseline | 3 |
 | F19 | [Factories](F19-factories.md) | factory create, rename, outcome-key registry, create or assign an automation, list filters (`factory_id`, `in_factory`), delete, factory lookup, change audit | `/v1/factories`, `/v1/factories/{factory_id}/outcome-keys`, `factory_id` and `in_factory` on `GET /v1`, `factory_id` on `/v1/{id}`, `GET /v1/service/factories` | baseline | 9 |
-| F20 | [Outcome values](F20-outcomes.md) | factory-scoped typed submissions, provenance, values and aggregates | `POST /v1/outcomes`, `GET /v1/factories/{factory_id}/outcomes/values`, `GET /v1/factories/{factory_id}/outcomes/aggregate`, `POST /v1/factories/{factory_id}/pages/default/reads` | baseline | 9 |
+| F20 | [Outcome values](F20-outcomes.md) | factory-scoped typed submissions, provenance, values, aggregates, metric card reads and view overrides | `POST /v1/outcomes`, `GET /v1/factories/{factory_id}/outcomes/values`, `GET /v1/factories/{factory_id}/outcomes/aggregate`, `POST /v1/factories/{factory_id}/pages/default/reads`, `PUT /v1/factories/{factory_id}/metrics/{metric_id}/view-overrides` | baseline | 10 |
 
 ## Not mapped
 
