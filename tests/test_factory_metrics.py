@@ -285,6 +285,191 @@ async def test_factory_page_reads_period_key_uses_latest_period_report(
     assert entry["result"]["count"] == 1
 
 
+def _add_time_series_card(
+    factory,
+    *,
+    card_id: str,
+    key: str,
+    operation: str = "sum",
+    group_by: str = "day",
+) -> None:
+    metadata = dict(factory.spec_metadata or {})
+    metrics = dict(metadata["metrics"])
+    metrics["cards"] = [
+        *metrics["cards"],
+        {
+            "id": card_id,
+            "type": "metric",
+            "title": card_id,
+            "query": {
+                "key": key,
+                "stream_name": "code-review",
+                "operation": operation,
+            },
+            "default_view": {"group_by": group_by},
+        },
+    ]
+    metadata["metrics"] = metrics
+    factory.spec_metadata = metadata
+
+
+async def read_card_with_window(client, factory, card_id: str, window: str = "7d"):
+    response = await client.post(
+        reads_url(factory),
+        json={"window": window, "cards": [{"card_id": card_id}]},
+    )
+    assert response.status_code == 200, response.text
+    [entry] = response.json()["cards"]
+    return entry
+
+
+async def test_time_series_card_zero_fills_events_key_buckets(
+    async_client, async_session, metric_world
+):
+    """A quiet day for an events key is a reported zero, not a missing bucket."""
+    from openhands.automation.models import AutomationOutcomeValue
+
+    factory, automation, _run, token = metric_world
+    _add_time_series_card(
+        factory, card_id="merged-over-time", key="merged_prs", group_by="day"
+    )
+    await async_session.commit()
+
+    now = factory_metrics.utcnow()
+    two_days_ago = (now - timedelta(days=2)).replace(
+        hour=12, minute=0, second=0, microsecond=0
+    )
+    await submit(async_client, async_session, token, "pr-1", value=1, key="merged_prs")
+    async_session.add(
+        AutomationOutcomeValue(
+            org_id=factory.org_id,
+            factory_id=factory.id,
+            automation_id=automation.id,
+            source="agent",
+            key="merged_prs",
+            stream_name="code-review",
+            value_type="number",
+            numeric_value=5,
+            created_at=two_days_ago,
+            effective_at=two_days_ago,
+        )
+    )
+    await async_session.commit()
+
+    entry = await read_card_with_window(async_client, factory, "merged-over-time")
+    result = entry["result"]
+    assert result["type"] == "time_series"
+    assert result["group_by"] == "day"
+
+    by_date = {point["time"][:10]: point for point in result["points"]}
+    older_day = two_days_ago.date().isoformat()
+    today = now.date().isoformat()
+    assert by_date[older_day]["value"] == 5
+    assert by_date[older_day]["state"] == "complete"
+    assert by_date[today]["state"] == "partial"
+
+    # Every other day in the window is a real, reported zero, not missing.
+    for day, point in by_date.items():
+        if day not in (older_day, today):
+            assert point["value"] == 0
+            assert point["state"] == "complete"
+            assert point["reported"] is None
+            assert point["expected"] is None
+
+
+async def test_time_series_card_distinguishes_missing_from_zero_for_periods_key(
+    async_client, async_session, metric_world
+):
+    """A periods key's unreported day is `missing`; a reported zero is `complete`."""
+    factory, _automation, _run, token = metric_world
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "daily_prs": {"type": "number", "reporting": "periods", "grain": "day"},
+    }
+    _add_time_series_card(
+        factory, card_id="daily-over-time", key="daily_prs", group_by="day"
+    )
+    await async_session.commit()
+
+    now = factory_metrics.utcnow()
+    yesterday = (now - timedelta(days=1)).date().isoformat()
+    await submit(
+        async_client,
+        async_session,
+        token,
+        None,
+        value=0,
+        key="daily_prs",
+        period=yesterday,
+    )
+
+    entry = await read_card_with_window(async_client, factory, "daily-over-time")
+    result = entry["result"]
+    assert result["type"] == "time_series"
+
+    by_date = {point["time"][:10]: point for point in result["points"]}
+    assert by_date[yesterday]["state"] == "complete"
+    assert by_date[yesterday]["value"] == 0
+    assert by_date[yesterday]["reported"] == 1
+    assert by_date[yesterday]["expected"] == 1
+
+    two_days_ago = (now - timedelta(days=2)).date().isoformat()
+    assert by_date[two_days_ago]["state"] == "missing"
+    assert by_date[two_days_ago]["value"] is None
+    assert by_date[two_days_ago]["reported"] == 0
+    assert by_date[two_days_ago]["expected"] == 1
+
+    today = now.date().isoformat()
+    assert by_date[today]["state"] == "partial"
+
+
+async def test_time_series_card_rejects_group_by_finer_than_grain(
+    async_client, async_session, metric_world
+):
+    factory, _automation, _run, _token = metric_world
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "weekly_prs": {"type": "number", "reporting": "periods", "grain": "week"},
+    }
+    _add_time_series_card(
+        factory, card_id="weekly-over-time", key="weekly_prs", group_by="day"
+    )
+    await async_session.commit()
+
+    entry = await read_card_with_window(async_client, factory, "weekly-over-time")
+
+    assert entry["result"] is None
+    assert entry["error"]["code"] == "group_by_not_supported"
+
+
+async def test_time_series_card_without_stream_name_filter_aggregates_all_streams(
+    async_client, async_session, metric_world
+):
+    factory, automation, _run, token = metric_world
+    metadata = dict(factory.spec_metadata or {})
+    metrics = dict(metadata["metrics"])
+    metrics["cards"] = [
+        *metrics["cards"],
+        {
+            "id": "merged-any-stream",
+            "type": "metric",
+            "title": "Merged any stream",
+            "query": {"key": "merged_prs", "operation": "sum"},
+            "default_view": {"group_by": "day"},
+        },
+    ]
+    metadata["metrics"] = metrics
+    factory.spec_metadata = metadata
+    await async_session.commit()
+
+    await submit(async_client, async_session, token, "pr-1", value=4, key="merged_prs")
+
+    entry = await read_card_with_window(async_client, factory, "merged-any-stream")
+    today = factory_metrics.utcnow().date().isoformat()
+    by_date = {point["time"][:10]: point for point in entry["result"]["points"]}
+    assert by_date[today]["value"] == 4
+
+
 async def test_factory_page_read_preserves_private_automation_visibility(
     async_client, async_session, mock_authenticated_user, metric_world
 ):

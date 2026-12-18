@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.models import AutomationOutcomeValue
 from openhands.automation.outcome_values import OutcomeAggregation, OutcomeReporting
-from openhands.automation.utils.time import UtcDatetime
+from openhands.automation.utils.time import UtcDatetime, ensure_utc
 
 
 OutcomeGroupBy = Literal["hour", "day", "week", "month"]
@@ -181,6 +181,21 @@ def _operation_value(facts: Subquery, operation: OutcomeAggregation) -> ColumnEl
     return {"sum": func.sum, "avg": func.avg, "min": func.min, "max": func.max}[
         operation
     ](numeric)
+
+
+async def earliest_fact_time(
+    session: AsyncSession,
+    conditions: Sequence[ColumnElement[bool]],
+    reporting: OutcomeReporting = "events",
+    stream_name: str | None = None,
+) -> datetime | None:
+    """When the first fact matching ``conditions`` counts at. ``None`` with no
+    facts. For a window with no lower bound, a time series anchors its first
+    bucket here instead of generating buckets back to year zero."""
+    facts = effective_facts(conditions, reporting, stream_name)
+    row = await session.execute(select(func.min(facts.c.at)).select_from(facts))
+    earliest = row.scalar_one()
+    return ensure_utc(earliest) if earliest is not None else None
 
 
 async def aggregate_total(
