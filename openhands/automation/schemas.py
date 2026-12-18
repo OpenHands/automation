@@ -1608,7 +1608,7 @@ class FactoryMetricCardDisplay(BaseModel):
 class FactoryMetricCardDefaultView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    size: Literal["small", "medium", "large", "full"] | None = Field(
+    size: Literal["small", "tall", "large", "full"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     chart: Literal["none", "sparkline"] | None = Field(
