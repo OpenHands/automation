@@ -3226,7 +3226,10 @@ async def cancel_run(
             # A cancelled run never opens or continues its conversation, so it
             # gives up its subject in this same update, sandbox or not. Left
             # held, a run cancelled before it started would keep absorbing the
-            # subject's later events as turns it will never read.
+            # subject's later events as turns it will never read. A sandbox
+            # that finishes provisioning afterwards is ignored (status-guarded)
+            # and released by the dispatcher, so no orphan can attach here.
+            # Runs without a subject keep NULL either way.
             subject_released_at=case(
                 (AutomationRun.subject_key.is_not(None), now),
                 else_=AutomationRun.subject_released_at,

@@ -338,8 +338,14 @@ async def update_sandbox_id(
     sandbox_id: str,
     shared: bool = False,
     conversation_id: str | None = None,
-) -> None:
+) -> bool | None:
     """Store the sandbox ID on the automation run for later verification.
+
+    Only applies while the run is still RUNNING. A run cancelled (or
+    otherwise finished) mid-provisioning must not gain a sandbox
+    afterwards: nobody would clean it up, and it would sit on a terminal
+    row. Returns True when recorded, False when the run is no longer
+    RUNNING, and None on a write error so execution can continue.
 
     For a ``shared`` sandbox the same write records that, with the run's
     conversation: ending the run then stops its work and leaves the sandbox.
@@ -358,12 +364,19 @@ async def update_sandbox_id(
             values["conversation_id"] = conversation_id
     try:
         async with session_factory() as session:
-            await session.execute(
-                update(AutomationRun).where(AutomationRun.id == run_id).values(**values)
+            result: CursorResult = await session.execute(  # type: ignore[assignment]
+                update(AutomationRun)
+                .where(
+                    AutomationRun.id == run_id,
+                    AutomationRun.status == AutomationRunStatus.RUNNING,
+                )
+                .values(**values)
             )
             await session.commit()
+            return (result.rowcount or 0) > 0
     except Exception:
         logger.exception("Failed to update sandbox_id for run %s", run_id)
+        return None
 
 
 async def update_bash_command_id(
