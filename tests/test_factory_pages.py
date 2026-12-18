@@ -73,6 +73,16 @@ async def test_the_second_of_two_editors_gets_409(async_client, async_session):
     assert (await async_client.get(page)).json()["cards"] == [LARGE]
 
 
+async def test_the_largest_version_is_a_conflict_like_any_other(
+    async_client, async_session
+):
+    # A save stores the sent version plus one, so this is the largest number
+    # that still fits the 32-bit column.
+    page = await _factory(async_session) + "/pages/default"
+    stale = await async_client.put(page, json={"cards": [], "version": 2**31 - 2})
+    assert stale.status_code == 409, stale.text
+
+
 async def test_a_spec_managed_factory_can_be_arranged(async_client, async_session):
     factory = await _factory(async_session, spec_identifier="s", spec_metadata={"a": 1})
     assert (await async_client.patch(factory, json={"name": "X"})).status_code == 409
@@ -140,6 +150,8 @@ async def test_who_may_read_and_write(readonly_client, async_session):
         ),
         pytest.param({"version": 0}, id="no cards"),
         pytest.param({"cards": []}, id="no version"),
+        pytest.param({"cards": [], "version": 2**31 - 1}, id="version past the column"),
+        pytest.param({"cards": [], "version": 2**63}, id="version past any column"),
     ],
 )
 async def test_invalid_layouts_are_422(async_client, async_session, body):

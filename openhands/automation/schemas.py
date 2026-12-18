@@ -1772,6 +1772,8 @@ FactoryResponse = Factory
 # A declared id has no colon, so the two cannot clash.
 PLACED_CARD_ID_PATTERN: Final[str] = r"^(?:platform:)?[a-z0-9]+(?:-[a-z0-9]+)*$"
 MAX_PAGE_CARDS: Final[int] = 100
+# The version column is a 32-bit integer, and a save stores the sent version plus one.
+MAX_PAGE_VERSION: Final[int] = 2_147_483_646
 
 
 class FactoryPagePlacement(BaseModel):
@@ -1796,7 +1798,12 @@ class FactoryPageUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     cards: list[FactoryPagePlacement] | None = Field(..., max_length=MAX_PAGE_CARDS)
-    version: int = Field(..., ge=0, description="The version this edit started from")
+    version: int = Field(
+        ...,
+        ge=0,
+        le=MAX_PAGE_VERSION,
+        description="The version this edit started from",
+    )
 
     @field_validator("cards")
     @classmethod
