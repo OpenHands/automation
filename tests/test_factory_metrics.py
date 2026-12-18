@@ -437,6 +437,100 @@ async def test_factory_page_read_sse_skips_unchanged_window_ticks(
     assert '"value":2' in changed
 
 
+async def test_factory_page_read_sse_sends_idle_heartbeats(
+    async_session_factory,
+    mock_authenticated_user,
+    metric_world,
+    monkeypatch,
+):
+    class FakeClock:
+        now = 0.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+    class FakeAsyncio:
+        def __init__(self, clock: FakeClock):
+            self.clock = clock
+
+        async def sleep(self, delay: float) -> None:
+            self.clock.now += delay
+
+    factory, _automation, _run, _token = metric_world
+    poll_seconds = 1
+    heartbeat_seconds = 10
+    monkeypatch.setenv("AUTOMATION_METRIC_CARD_STREAM_POLL_SECONDS", str(poll_seconds))
+    monkeypatch.setenv(
+        "AUTOMATION_METRIC_CARD_STREAM_HEARTBEAT_SECONDS", str(heartbeat_seconds)
+    )
+    clear_config_cache()
+    clock = FakeClock()
+    now = factory_metrics.utcnow()
+    calls = 0
+
+    async def fake_read_once_with_factories(**_kwargs):
+        nonlocal calls
+        if calls == 0:
+            clock.now += 1.0
+        calls += 1
+        return factory_metrics.FactoryPageReadsResponse(
+            cards=[
+                factory_metrics.FactoryPageCardRead(
+                    card_id="merged-prs",
+                    as_of=now,
+                    result=factory_metrics.ScalarMetricResult(
+                        value=1,
+                        count=1,
+                        window=factory_metrics.MetricWindow(
+                            label="7d",
+                            since=now - timedelta(days=7),
+                            until=now,
+                        ),
+                    ),
+                )
+            ]
+        )
+
+    async def connected():
+        return False
+
+    monkeypatch.setattr(factory_metrics, "time", clock)
+    monkeypatch.setattr(factory_metrics, "asyncio", FakeAsyncio(clock))
+    monkeypatch.setattr(
+        factory_metrics, "_read_once_with_factories", fake_read_once_with_factories
+    )
+    body = factory_metrics.FactoryPageReadsRequest.model_validate(
+        {"window": "7d", "cards": [{"card_id": "merged-prs"}]}
+    )
+    stream = factory_metrics.stream_factory_page_card_reads(
+        session_factory=async_session_factory,
+        read_session_factory=async_session_factory,
+        user=mock_authenticated_user,
+        factory_id=factory.id,
+        body=body,
+        is_disconnected=connected,
+    )
+    try:
+        initial = await asyncio.wait_for(stream.__anext__(), timeout=2)
+        first_heartbeat = await asyncio.wait_for(stream.__anext__(), timeout=2)
+        first_heartbeat_at = clock.now
+        second_heartbeat = await asyncio.wait_for(stream.__anext__(), timeout=2)
+        second_heartbeat_at = clock.now
+    finally:
+        await stream.aclose()
+        monkeypatch.delenv("AUTOMATION_METRIC_CARD_STREAM_POLL_SECONDS", raising=False)
+        monkeypatch.delenv(
+            "AUTOMATION_METRIC_CARD_STREAM_HEARTBEAT_SECONDS", raising=False
+        )
+        clear_config_cache()
+
+    assert initial.startswith("event: card\n")
+    assert first_heartbeat == ": ping\n\n"
+    assert first_heartbeat_at == 1 + heartbeat_seconds
+    assert second_heartbeat == ": ping\n\n"
+    assert second_heartbeat_at == first_heartbeat_at + heartbeat_seconds
+
+
 async def test_factory_page_read_returns_card_scoped_error(async_client, metric_world):
     factory, _automation, _run, _token = metric_world
     response = await async_client.post(
