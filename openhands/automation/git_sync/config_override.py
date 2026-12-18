@@ -203,10 +203,13 @@ async def apply_git_sync_config_override(
     otherwise the repo kept each file in whatever form it was last written --
     readable after a key was set -- until that automation happened to change.
 
-    Turning `git_sync_keep_activation_local` off marks them dirty too: the
-    statuses that stayed local while it was on were never exported, so the
-    repo is brought back in line with them rather than left to overwrite them
-    the next time one of those files is edited in git.
+    Turning `git_sync_keep_activation_local` off clears their `content_hash`
+    instead: the statuses that stayed local while it was on were never
+    exported, so the repo must be brought back in line with them, but nothing
+    else changed in the database. Marking them dirty would make the next cycle
+    skip importing them and overwrite git edits it had not imported yet. A
+    cleared hash makes that cycle import pending git edits first and then
+    re-export the automation (`_mark_forgotten_exports_dirty` in loop.py).
     """
     row = await get_or_create_org_config(session, org_id)
     overrides = _decode_overrides(row)
@@ -221,13 +224,7 @@ async def apply_git_sync_config_override(
     if any(overrides.get(key) != before[key] for key in _AUTH_BACKOFF_RESET_FIELDS):
         row.consecutive_auth_failures = 0
     effective = _merge(base, overrides)
-    if (
-        effective.git_sync_encryption_key != effective_before.git_sync_encryption_key
-        or (
-            effective_before.git_sync_keep_activation_local
-            and not effective.git_sync_keep_activation_local
-        )
-    ):
+    if effective.git_sync_encryption_key != effective_before.git_sync_encryption_key:
         await session.execute(
             update(AutomationGitSyncState)
             .where(AutomationGitSyncState.org_id == org_id)
@@ -235,6 +232,15 @@ async def apply_git_sync_config_override(
                 dirty=True,
                 dirty_generation=AutomationGitSyncState.dirty_generation + 1,
             )
+        )
+    if (
+        effective_before.git_sync_keep_activation_local
+        and not effective.git_sync_keep_activation_local
+    ):
+        await session.execute(
+            update(AutomationGitSyncState)
+            .where(AutomationGitSyncState.org_id == org_id)
+            .values(content_hash=None)
         )
     row.overrides = json.dumps(encrypt_secret_fields(overrides))
     row.configured_by_user_id = configured_by_user_id
