@@ -10,7 +10,7 @@ from collections.abc import Iterable
 from datetime import timedelta
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import ColumnElement, exists
@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from openhands.automation.auth import AuthenticatedUser, require_permission
 from openhands.automation.config import get_config
-from openhands.automation.db import get_read_session_factory
+from openhands.automation.db import get_read_session_factory, get_session
 from openhands.automation.models import (
     Automation,
     AutomationOutcomeValue,
@@ -39,7 +39,12 @@ from openhands.automation.outcome_values import (
     validate_outcome_key,
     validate_outcome_stream_name,
 )
-from openhands.automation.schemas import FactorySpecMetadata, OutcomeKeyDefinition
+from openhands.automation.schemas import (
+    FactoryMetricCardViewOverrides,
+    FactoryMetricCardViewOverridesMetadata,
+    FactorySpecMetadata,
+    OutcomeKeyDefinition,
+)
 from openhands.automation.utils import utcnow
 from openhands.automation.utils.time import UtcDatetime
 from openhands.automation.utils.visibility import visible_to
@@ -270,6 +275,37 @@ def _card_by_id(metrics: FactoryMetricsDefinition) -> dict[str, MetricCardDeclar
     return {card.id: card for card in metrics.cards}
 
 
+def _stored_metric_view_overrides(
+    factory: FactoryRow,
+) -> FactoryMetricCardViewOverridesMetadata:
+    metadata = _factory_spec_metadata(factory)
+    if metadata is None:
+        return FactoryMetricCardViewOverridesMetadata()
+    return metadata.metric_view_overrides
+
+
+def _set_metric_view_overrides(
+    factory: FactoryRow, overrides: FactoryMetricCardViewOverridesMetadata
+) -> None:
+    metadata = _factory_spec_metadata(factory)
+    if metadata is None:
+        return
+    factory.spec_metadata = metadata.model_copy(
+        update={"metric_view_overrides": overrides}
+    ).model_dump(mode="json", exclude_none=True)
+
+
+def _resolve_card_window(
+    body_window: str,
+    card: MetricCardDeclaration,
+    override: FactoryMetricCardViewOverrides | None,
+) -> MetricWindow:
+    view = card.default_view or MetricCardDefaultView()
+    if override is not None:
+        view = view.model_copy(update=override.model_dump(exclude_none=True))
+    return _resolve_window(view.window or body_window)
+
+
 def _operation_error(
     key: str, definition: OutcomeKeyDefinition, operation: OutcomeAggregation
 ) -> str | None:
@@ -347,9 +383,13 @@ async def _read_metric_card(
 
 
 async def _get_org_factory(
-    session: AsyncSession, org_id: uuid.UUID, factory_id: uuid.UUID
+    session: AsyncSession,
+    org_id: uuid.UUID,
+    factory_id: uuid.UUID,
+    *,
+    lock: bool = False,
 ) -> FactoryRow:
-    factory = await session.get(FactoryRow, factory_id)
+    factory = await session.get(FactoryRow, factory_id, with_for_update=lock)
     if factory is None or factory.org_id != org_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Factory not found")
     return factory
@@ -380,7 +420,7 @@ async def read_factory_page_cards(
                 for item in body.cards
             ]
         )
-    window = _resolve_window(body.window)
+    overrides = _stored_metric_view_overrides(factory)
     entries: list[FactoryPageCardRead] = []
     for item in body.cards:
         card = cards.get(item.card_id)
@@ -402,7 +442,9 @@ async def read_factory_page_cards(
                 user=user,
                 factory=factory,
                 card=card,
-                window=window,
+                window=_resolve_card_window(
+                    body.window, card, overrides.cards.get(item.card_id)
+                ),
             )
         )
     return FactoryPageReadsResponse(cards=entries)
@@ -485,6 +527,51 @@ async def stream_factory_page_card_reads(
             last_sent_at = now
             yield ": ping\n\n"
         await asyncio.sleep(poll_seconds)
+
+
+@router.put(
+    "/{factory_id}/metrics/{metric_id}/view-overrides",
+    response_model=FactoryMetricCardViewOverrides,
+)
+async def put_factory_metric_card_view_overrides(
+    factory_id: uuid.UUID,
+    body: FactoryMetricCardViewOverrides,
+    metric_id: Annotated[
+        str, Path(..., min_length=1, max_length=64, pattern=CARD_ID_PATTERN)
+    ],
+    user: Annotated[
+        AuthenticatedUser, Depends(require_permission("manage_automations"))
+    ],
+    session: AsyncSession = Depends(get_session, scope="function"),
+) -> FactoryMetricCardViewOverrides:
+    factory = await _get_org_factory(session, user.org_id, factory_id, lock=True)
+    try:
+        cards = _card_by_id(_stored_metrics(factory))
+    except ValueError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"Factory metrics declaration is invalid: {exc}",
+        ) from exc
+    if metric_id not in cards:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            f"Metric card {metric_id!r} is not declared",
+        )
+
+    overrides = _stored_metric_view_overrides(factory)
+    cards_with_overrides = dict(overrides.cards)
+    if body.model_dump(exclude_none=True):
+        cards_with_overrides[metric_id] = body
+    else:
+        cards_with_overrides.pop(metric_id, None)
+    _set_metric_view_overrides(
+        factory, FactoryMetricCardViewOverridesMetadata(cards=cards_with_overrides)
+    )
+    await session.flush()
+    await session.refresh(factory)
+    return _stored_metric_view_overrides(factory).cards.get(
+        metric_id, FactoryMetricCardViewOverrides()
+    )
 
 
 @router.post("/{factory_id}/pages/default/reads", response_model=None)
