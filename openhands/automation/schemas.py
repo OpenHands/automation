@@ -1754,6 +1754,27 @@ class FactorySpecMetricsMetadata(BaseModel):
     cards: list[FactorySpecMetricCardMetadata] = Field(default_factory=list)
 
 
+class FactoryMetricCardViewOverrides(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    window: Literal["24h", "7d", "30d", "all"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class FactoryMetricCardViewOverridesMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cards: dict[str, FactoryMetricCardViewOverrides] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_card_map(cls, value: Any) -> Any:
+        if isinstance(value, dict) and "cards" not in value:
+            return {"cards": value}
+        return value
+
+
 class FactorySpecMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1765,6 +1786,10 @@ class FactorySpecMetadata(BaseModel):
     automations: list[FactorySpecAutomationMetadata] = Field(default_factory=list)
     metrics: FactorySpecMetricsMetadata | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    metric_view_overrides: FactoryMetricCardViewOverridesMetadata = Field(
+        default_factory=FactoryMetricCardViewOverridesMetadata,
+        exclude_if=lambda value: not value.cards,
     )
 
 

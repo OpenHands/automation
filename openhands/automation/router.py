@@ -126,6 +126,7 @@ from openhands.automation.schemas import (
     CreateAutomationRequest,
     EventTrigger,
     Factory,
+    FactoryMetricCardViewOverridesMetadata,
     FactorySpecAutomationMetadata,
     FactorySpecAutomationPluginMetadata,
     FactorySpecMetadata,
@@ -674,6 +675,22 @@ def _factory_metrics_metadata(
         return None
     return FactorySpecMetricsMetadata.model_validate(
         metrics.model_dump(mode="json", exclude_none=True)
+    )
+
+
+def _preserved_metric_view_overrides(
+    factory: FactoryRow, metrics: FactorySpecMetricsMetadata | None
+) -> FactoryMetricCardViewOverridesMetadata:
+    if factory.spec_metadata is None or metrics is None:
+        return FactoryMetricCardViewOverridesMetadata()
+    metadata = FactorySpecMetadata.model_validate(factory.spec_metadata)
+    metric_ids = {card.id for card in metrics.cards}
+    return FactoryMetricCardViewOverridesMetadata(
+        cards={
+            card_id: override
+            for card_id, override in metadata.metric_view_overrides.cards.items()
+            if card_id in metric_ids
+        }
     )
 
 
@@ -1308,6 +1325,7 @@ async def update_factory_spec_instance(
         manifest=preflight.factory.manifest.model_dump(mode="json"),
         automations=factory_automations,
         metrics=metrics,
+        metric_view_overrides=_preserved_metric_view_overrides(factory, metrics),
     )
     factory.spec_metadata = spec_metadata.model_dump(mode="json", exclude_none=True)
     await session.flush()
