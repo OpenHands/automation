@@ -43,7 +43,6 @@ from openhands.automation.factory.router import (
     authorize_factory_change,
     authorize_factory_for_create,
     factory_outcome_key_in_use,
-    factory_response,
     get_org_factory,
     lock_factory_for_assignment,
     reject_factory_conflict,
@@ -80,7 +79,7 @@ from openhands.automation.models import (
     AutomationRunStatus,
     AutomationState as ModelAutomationState,
     AutomationVisibility,
-    Factory,
+    Factory as FactoryRow,
 )
 from openhands.automation.observability import (
     add_event,
@@ -125,6 +124,7 @@ from openhands.automation.schemas import (
     ChangeRunAsRequest,
     CreateAutomationRequest,
     EventTrigger,
+    Factory,
     FactorySpecAutomationMetadata,
     FactorySpecAutomationPluginMetadata,
     FactorySpecMetadata,
@@ -607,12 +607,12 @@ async def _installed_factory_spec(
     user: AuthenticatedUser,
     identifier: str,
     plugin: FactoryPluginPreview,
-) -> Factory | None:
+) -> FactoryRow | None:
     """The factory already installed as ``identifier``, if any; 409 if it came
     from another plugin or commit."""
     existing = await session.scalar(
-        select(Factory).where(
-            Factory.org_id == user.org_id, Factory.spec_identifier == identifier
+        select(FactoryRow).where(
+            FactoryRow.org_id == user.org_id, FactoryRow.spec_identifier == identifier
         )
     )
     if existing is None:
@@ -642,7 +642,7 @@ async def _installed_factory_spec(
 
 
 async def _factory_spec_install_response(
-    session: AsyncSession, factory: Factory
+    session: AsyncSession, factory: FactoryRow
 ) -> FactorySpecInstallResponse:
     automations = (
         await session.scalars(
@@ -652,7 +652,7 @@ async def _factory_spec_install_response(
         )
     ).all()
     return FactorySpecInstallResponse(
-        factory=factory_response(factory, len(automations)),
+        factory=Factory.from_factory(factory, len(automations)),
         automations=[AutomationResponse.model_validate(auto) for auto in automations],
     )
 
@@ -671,7 +671,7 @@ def _factory_metrics_metadata(
 
 async def _apply_factory_spec_outcome_keys(
     session: AsyncSession,
-    factory: Factory,
+    factory: FactoryRow,
     outcome_keys: dict[str, dict[str, Any]],
 ) -> None:
     current = dict(factory.outcome_keys or {})
@@ -834,7 +834,7 @@ async def _get_spec_managed_factory(
     factory_id: uuid.UUID,
     *,
     lock: bool = False,
-) -> Factory:
+) -> FactoryRow:
     """The spec-managed factory, or 404. ``lock`` holds back other writers to
     it until the transaction ends: a row lock on PostgreSQL, and on SQLite,
     which has none, its single write lock."""
@@ -852,7 +852,7 @@ async def _get_spec_managed_factory(
 
 
 async def _factory_spec_managed_automations(
-    session: AsyncSession, factory: Factory
+    session: AsyncSession, factory: FactoryRow
 ) -> list[Automation]:
     rows = await session.scalars(
         select(Automation)
@@ -878,7 +878,7 @@ def _by_factory_automation_key(automations: list[Automation]) -> dict[str, Autom
 
 
 async def _preflight_factory_spec_update(
-    factory: Factory,
+    factory: FactoryRow,
     body: FactorySpecUpdateRequest,
     request: Request,
     user: AuthenticatedUser,
@@ -1341,8 +1341,8 @@ async def delete_factory_spec_instance(
         automation.factory_id = None
     await session.flush()
     await session.execute(
-        delete(Factory)
-        .where(Factory.id == factory.id)
+        delete(FactoryRow)
+        .where(FactoryRow.id == factory.id)
         .execution_options(synchronize_session=False)
     )
     await session.flush()
@@ -1464,7 +1464,7 @@ async def install_factory_spec(
         automations=factory_automations,
         metrics=metrics,
     )
-    factory = Factory(
+    factory = FactoryRow(
         id=factory_id,
         org_id=user.org_id,
         name=body.name,
