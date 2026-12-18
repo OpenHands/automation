@@ -11,6 +11,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable, Collection
 from typing import TYPE_CHECKING, Any, TypeVar
+from uuid import UUID
 
 import httpx
 from tenacity import (
@@ -28,6 +29,7 @@ from openhands.automation.backends.base import (
     ExecutionContext,
     StartedConversation,
 )
+from openhands.automation.brokered_credentials import run_authorization_path
 from openhands.automation.config import get_config
 from openhands.automation.exceptions import (
     AgentProfileSandboxError,
@@ -325,11 +327,22 @@ class CloudSandboxBackend(ExecutionBackend):
         The key is minted lazily on first call and cached for reuse.
         """
         if self._api_key is None:
-            self._api_key = await get_api_key_for_automation_run(self._run)
+            if self._run.brokered_launch_intent is None:
+                self._api_key = await get_api_key_for_automation_run(self._run)
+            else:
+                raise ConversationStartError(
+                    "No active brokered launch authorization",
+                    code="brokered_auth_missing",
+                )
         return self._api_key
 
     async def _refresh_api_key(self) -> str:
         """Force refresh the API key (e.g., after auth failure)."""
+        if self._run.brokered_launch_intent is not None:
+            raise ConversationStartError(
+                "The brokered launch authorization was refused",
+                code="brokered_auth_refused",
+            )
         logger.info("Refreshing API key after authentication failure")
         self._api_key = await get_api_key_for_automation_run(self._run)
         return self._api_key
@@ -472,6 +485,101 @@ class CloudSandboxBackend(ExecutionBackend):
             workspace_dir=workspace_dir if isinstance(workspace_dir, str) else None,
         )
 
+    async def start_brokered_conversation(
+        self, client: httpx.AsyncClient, *, scope: dict[str, Any], service_key: str
+    ) -> tuple[ExecutionContext, str]:
+        """Provision through Enterprise's fresh brokered conversation launch."""
+        automation = self._run.automation
+        authorization = await client.post(
+            self.api_url + run_authorization_path(self._run),
+            headers={"X-Service-API-Key": service_key},
+            follow_redirects=False,
+        )
+        authorization.raise_for_status()
+        issued = authorization.json().get("key")
+        if not isinstance(issued, str) or not issued:
+            raise ConversationStartError(
+                "No brokered launch authorization was issued",
+                code="brokered_auth_missing",
+            )
+        self._api_key = issued
+        body = {
+            "trigger": "automation",
+            "selected_repository": scope["repository"],
+            "git_provider": "gitlab",
+            "git_provider_id": scope["git_provider_id"],
+            "gitlab_broker": {
+                "project": scope["repository"],
+                "access": scope["access"],
+            },
+            "brokered_automation": {
+                "run_id": str(self._run.id),
+                "host": scope["host"],
+                "project_id": scope["project_id"],
+            },
+        }
+        if automation.agent_profile_id:
+            body["agent_profile_id"] = str(automation.agent_profile_id)
+        if automation.model:
+            body["llm_profile"] = automation.model
+        task = await self._app_server_request(
+            client,
+            "POST",
+            f"{APP_CONVERSATIONS_PATH}/brokered-automation",
+            json=body,
+            start_request=True,
+            automation_service_key=service_key,
+            follow_redirects=False,
+        )
+        conversation_id = await self._wait_for_start_task(client, task)
+        if str(UUID(conversation_id)) != str(self._run.id):
+            raise ConversationStartError(
+                "Brokered launch returned a different run identity",
+                code="brokered_run_mismatch",
+            )
+        conversations = await self._app_server_request(
+            client, "GET", APP_CONVERSATIONS_PATH, params={"ids": conversation_id}
+        )
+        conversation = (
+            conversations[0]
+            if isinstance(conversations, list) and conversations
+            else None
+        )
+        sandbox_id = (
+            conversation.get("sandbox_id") if isinstance(conversation, dict) else None
+        )
+        if not isinstance(sandbox_id, str) or not sandbox_id:
+            raise ConversationStartError(
+                "The brokered sandbox was not reported", code="brokered_attach_missing"
+            )
+        key = await self._ensure_api_key()
+        try:
+            sandbox = await self._poll_sandbox(
+                client,
+                sandbox_id,
+                {
+                    "Authorization": f"Bearer {key}",
+                    X_ORG_ID_HEADER: str(automation.org_id),
+                },
+            )
+            endpoint = find_agent_server_url(sandbox)
+            if endpoint is None or not all(endpoint):
+                raise ConversationStartError(
+                    "The brokered sandbox is not attachable",
+                    code="brokered_attach_missing",
+                )
+            agent_url, session_key = endpoint
+        except BaseException:
+            await delete_sandbox(client, self.api_url, key, sandbox_id)
+            raise
+        return ExecutionContext(
+            agent_url=agent_url,
+            session_key=session_key,
+            sandbox_id=sandbox_id,
+            api_url=self.api_url,
+            api_key=key,  # Server-side cleanup only.
+        ), conversation_id
+
     async def git_connections(
         self,
         client: httpx.AsyncClient,
@@ -547,6 +655,7 @@ class CloudSandboxBackend(ExecutionBackend):
         *,
         start_request: bool = False,
         action: str = "start the conversation",
+        automation_service_key: str | None = None,
         **kwargs: Any,
     ) -> Any:
         """Call the OpenHands API as the run's user, in the automation's org.
@@ -558,14 +667,14 @@ class CloudSandboxBackend(ExecutionBackend):
 
         @self._retry
         async def _do_request() -> Any:
+            headers = {
+                "Authorization": f"Bearer {await self._ensure_api_key()}",
+                X_ORG_ID_HEADER: str(self._run.automation.org_id),
+            }
+            if automation_service_key is not None:
+                headers["X-Service-API-Key"] = automation_service_key
             resp = await client.request(
-                method,
-                f"{self.api_url}{path}",
-                headers={
-                    "Authorization": f"Bearer {await self._ensure_api_key()}",
-                    X_ORG_ID_HEADER: str(self._run.automation.org_id),
-                },
-                **kwargs,
+                method, f"{self.api_url}{path}", headers=headers, **kwargs
             )
             if resp.status_code in (401, 403, 429) or resp.status_code >= 500:
                 resp.raise_for_status()

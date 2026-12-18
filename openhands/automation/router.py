@@ -29,6 +29,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from sqlalchemy.sql.elements import ColumnElement
 
 from openhands.automation.auth import (
     AuthenticatedUser,
@@ -36,6 +37,7 @@ from openhands.automation.auth import (
     require_permission,
 )
 from openhands.automation.backends import get_backend
+from openhands.automation.brokered_credentials import retire_run_credentials
 from openhands.automation.config import get_config
 from openhands.automation.db import get_session, using_sqlite
 from openhands.automation.factory.router import (
@@ -109,6 +111,11 @@ from openhands.automation.preset_router import (
     dump_repos,
     regenerate_preset_tarball,
     repos_config_json,
+)
+from openhands.automation.run_callback_tokens import (
+    CallbackPurpose,
+    InvalidRunCallbackToken,
+    verify_run_callback_token,
 )
 from openhands.automation.schemas import (
     PRIVATE_SERVICE_ACCOUNT_ERROR,
@@ -2801,6 +2808,56 @@ async def list_automation_changes(
 # --- Run completion callback ---
 
 
+def _authorize_run_callback(
+    run: AutomationRun,
+    user: AuthenticatedUser | None,
+    token: str,
+    purpose: CallbackPurpose,
+) -> tuple[ColumnElement[bool], ...]:
+    """Authorize the callback and capture the attempt checked by its write."""
+    if user is not None:
+        if run.brokered_launch_intent is not None:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Callback forbidden")
+        if (
+            run.automation.user_id != user.user_id
+            or run.automation.org_id != user.org_id
+        ):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Not your automation")
+        return (AutomationRun.brokered_launch_intent.is_(None),)
+
+    signing_key = get_config().service.run_callback_signing_key
+    if (
+        run.brokered_launch_intent is None
+        or not run.conversation_id
+        or signing_key is None
+    ):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Invalid run callback")
+    try:
+        verify_run_callback_token(
+            token,
+            key=signing_key.get_secret_value().encode("utf-8"),
+            expected_run_id=run.id,
+            expected_sandbox_id=run.sandbox_id,
+            purpose=purpose,
+        )
+    except (InvalidRunCallbackToken, ValueError):
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, detail="Invalid run callback"
+        ) from None
+    return (
+        AutomationRun.brokered_launch_intent.is_not(None),
+        AutomationRun.sandbox_id == run.sandbox_id,
+        AutomationRun.conversation_id == run.conversation_id,
+    )
+
+
+def _run_callback_bearer(request: Request) -> str:
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="Invalid run callback")
+    return token
+
+
 @router.post("/runs/{run_id}/complete")
 async def complete_run(
     run_id: uuid.UUID,
@@ -2809,16 +2866,40 @@ async def complete_run(
     user: AuthenticatedUser = Depends(_require_view_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> AutomationRunResponse:
+    """Receive a completion callback for a direct run."""
+    return await _complete_run(run_id, body, request, session, user=user)
+
+
+@router.post("/runs/{run_id}/brokered/complete", status_code=204)
+async def complete_brokered_run(
+    run_id: uuid.UUID,
+    body: RunCompleteRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_session, scope="function"),
+) -> Response:
+    await _complete_run(
+        run_id, body, request, session, token=_run_callback_bearer(request)
+    )
+    return Response(status_code=204)
+
+
+async def _complete_run(
+    run_id: uuid.UUID,
+    body: RunCompleteRequest,
+    request: Request,
+    session: AsyncSession,
+    *,
+    user: AuthenticatedUser | None = None,
+    token: str = "",
+) -> AutomationRunResponse:
     """Receive completion callback from the SDK running inside a sandbox.
 
     Called by ``OpenHandsCloudWorkspace.__exit__`` when the automation
     entry-point finishes (success or failure).  Transitions the run from
     RUNNING → COMPLETED or RUNNING → FAILED.
 
-    Authenticated via the same credentials that were passed into
-    the sandbox.  The credentials are validated against ``/api/v1/users/me``
-    (by ``authenticate_request``) and the resulting user must own the run's
-    parent automation.
+    Direct runs use the authenticated parent automation owner.
+    Brokered runs use a scoped completion credential for the recorded attempt.
 
     If keep_alive is not true, the sandbox is torn down once
     ``sandbox_event_flush_grace_seconds`` have passed, so the agent server can
@@ -2837,10 +2918,15 @@ async def complete_run(
     if run is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Run not found")
 
-    # Verify the caller owns this automation
     automation = run.automation
-    if automation.user_id != user.user_id or automation.org_id != user.org_id:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Not your automation")
+    attempt_guard = _authorize_run_callback(run, user, token, CallbackPurpose.COMPLETE)
+    conversation_id = body.conversation_id
+    if user is None:
+        if conversation_id and conversation_id != run.conversation_id:
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN, detail="Callback conversation mismatch"
+            )
+        conversation_id = run.conversation_id
 
     # Optimistic locking: only update if the run is still RUNNING.
     # This prevents races between the watchdog and the callback.
@@ -2852,7 +2938,8 @@ async def complete_run(
     flush_grace = settings.sandbox_event_flush_grace_seconds
     # A sandbox shared with other conversations is never torn down for a run.
     tear_down = (
-        bool(run.sandbox_id)
+        user is not None
+        and bool(run.sandbox_id)
         and automation.keep_alive is not True
         and run.sandbox_shared is not True
     )
@@ -2866,12 +2953,19 @@ async def complete_run(
         "status": new_status,
         "completed_at": now,
     }
-    if defer_cleanup:
+    brokered_cleanup = bool(
+        (run.brokered_launch_intent or {}).get("identity")
+        and (
+            new_status == AutomationRunStatus.FAILED
+            or automation.keep_alive is not True
+        )
+    )
+    if defer_cleanup or brokered_cleanup:
         values["sandbox_cleanup_due_at"] = now + timedelta(
             seconds=max(cleanup_delay, flush_grace)
         )
-    if body.conversation_id:
-        values["conversation_id"] = body.conversation_id
+    if conversation_id:
+        values["conversation_id"] = conversation_id
     if body.cost is not None:
         values["cost"] = body.cost
     if body.status == "FAILED":
@@ -2890,9 +2984,9 @@ async def complete_run(
         # Task outcomes and blocking factors are agent/user-level result metadata;
         # only SDK callback errors and system dispatch errors feed auto-disablement.
         values["status_detail"] = None
-    if body.conversation_id:
+    if conversation_id:
         finish_tool_response = await fetch_latest_finish_tool_response_for_run(
-            run, body.conversation_id
+            run, conversation_id
         )
         if finish_tool_response is not None:
             values["run_metadata"] = {
@@ -2905,6 +2999,7 @@ async def complete_run(
         .where(
             AutomationRun.id == run_id,
             AutomationRun.status == AutomationRunStatus.RUNNING,
+            *attempt_guard,
         )
         .values(**values)
     )
@@ -2916,7 +3011,8 @@ async def complete_run(
         # (the watchdog may have committed FAILED while we held a stale row).
         await session.refresh(run)
         if (
-            new_status == AutomationRunStatus.COMPLETED
+            user is not None
+            and new_status == AutomationRunStatus.COMPLETED
             and run.status == AutomationRunStatus.FAILED
             and (run.error_detail or "").startswith("Timed out: ")
         ):
@@ -2931,6 +3027,7 @@ async def complete_run(
                     AutomationRun.id == run_id,
                     AutomationRun.status == AutomationRunStatus.FAILED,
                     AutomationRun.error_detail.startswith("Timed out: "),
+                    *attempt_guard,
                 )
                 .values(**values)
             )
@@ -2957,8 +3054,8 @@ async def complete_run(
         automation,
         run,
         **{
-            "automation.conversation_id": body.conversation_id,
-            "openhands.conversation_id": body.conversation_id,
+            "automation.conversation_id": conversation_id,
+            "openhands.conversation_id": conversation_id,
             "automation.callback.reconciled_watchdog_timeout": reconciled,
         },
     )
@@ -2997,8 +3094,10 @@ async def complete_run(
     # deleting the sandbox out from under its conversation is already excluded
     # here without a second condition. A deferred deletion is left to the
     # watchdog; only a pause, or a deletion with no grace, happens from here.
-    if tear_down and run.sandbox_id and (cleanup_delay > 0 or flush_grace == 0):
-        api_key = user.api_key
+    if run.brokered_launch_intent is not None:
+        await retire_run_credentials(run, get_config().service)
+    elif tear_down and run.sandbox_id and (cleanup_delay > 0 or flush_grace == 0):
+        api_key = user.api_key if user else None
         if api_key is None:
             # Cookie-authenticated users don't carry an API key;
             # mint a temporary per-user key for sandbox cleanup.
@@ -3065,6 +3164,29 @@ async def report_run_phase(
     user: AuthenticatedUser = Depends(_require_view_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> AutomationRunResponse:
+    """Record a progress phase for a direct run."""
+    return await _report_run_phase(run_id, body, session, user=user)
+
+
+@router.post("/runs/{run_id}/brokered/phase", status_code=204)
+async def report_brokered_run_phase(
+    run_id: uuid.UUID,
+    body: RunPhaseRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_session, scope="function"),
+) -> Response:
+    await _report_run_phase(run_id, body, session, token=_run_callback_bearer(request))
+    return Response(status_code=204)
+
+
+async def _report_run_phase(
+    run_id: uuid.UUID,
+    body: RunPhaseRequest,
+    session: AsyncSession,
+    *,
+    user: AuthenticatedUser | None = None,
+    token: str = "",
+) -> AutomationRunResponse:
     """Record a live progress phase reported from inside the sandbox.
 
     Best-effort telemetry for the dashboard: authenticated with the same
@@ -3081,18 +3203,17 @@ async def report_run_phase(
     if run is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Run not found")
 
-    # Verify the caller owns this automation
-    automation = run.automation
-    if automation.user_id != user.user_id or automation.org_id != user.org_id:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Not your automation")
+    attempt_guard = _authorize_run_callback(run, user, token, CallbackPurpose.PHASE)
+    allowed_statuses = (AutomationRunStatus.RUNNING,)
+    if user is not None:
+        allowed_statuses = (AutomationRunStatus.PENDING, AutomationRunStatus.RUNNING)
 
     stmt = (
         update(AutomationRun)
         .where(
             AutomationRun.id == run_id,
-            AutomationRun.status.in_(
-                (AutomationRunStatus.PENDING, AutomationRunStatus.RUNNING)
-            ),
+            AutomationRun.status.in_(allowed_statuses),
+            *attempt_guard,
         )
         .values(current_phase=body.phase)
     )
@@ -3166,6 +3287,11 @@ async def cancel_run(
             completed_at=now,
             error_detail="Cancelled by user",
             status_detail=None,
+            sandbox_cleanup_due_at=(
+                now
+                if (run.brokered_launch_intent or {}).get("identity")
+                else AutomationRun.sandbox_cleanup_due_at
+            ),
             # A cancelled run never opens or continues its conversation, so it
             # gives up its subject in this same update, sandbox or not. Left
             # held, a run cancelled before it started would keep absorbing the
@@ -3200,7 +3326,9 @@ async def cancel_run(
     # the update above already released it. The key stays on the row as the
     # record of what this run was about. A sandbox shared with other
     # conversations stays; only the run's own work is stopped in it.
-    if run.sandbox_id and run.sandbox_shared is not True:
+    if run.brokered_launch_intent is not None:
+        await retire_run_credentials(run, get_config().service)
+    elif run.sandbox_id and run.sandbox_shared is not True:
         from openhands.automation.config import get_settings
 
         settings = get_settings()

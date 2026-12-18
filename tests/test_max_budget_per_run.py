@@ -605,7 +605,9 @@ class TestBudgetDispatchGate:
         run = cast(
             AutomationRun,
             SimpleNamespace(
-                max_budget_per_run=fields["max_budget_per_run"], subject_key=None
+                max_budget_per_run=fields["max_budget_per_run"],
+                subject_key=None,
+                brokered_launch_intent=None,
             ),
         )
         assert _budget_mode_conflict(run) is None

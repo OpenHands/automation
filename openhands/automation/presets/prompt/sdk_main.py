@@ -101,6 +101,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 from outcome_prompt import outcome_context_section, outcome_secret_env
@@ -171,6 +172,13 @@ def _listed_runner_repos(environ, attaches: bool):
 
 
 ATTACHES_TO_STARTED_CONVERSATION = _attaches_to_started_conversation(os.environ)
+IS_BROKERED_GITLAB = os.environ.get("AUTOMATION_BROKERED_GITLAB") == "1"
+brokered_agent_server_url = os.environ.get(
+    "AUTOMATION_BROKERED_AGENT_SERVER_URL", ""
+).rstrip("/")
+if IS_BROKERED_GITLAB and IS_LOCAL_MODE:
+    print("FAIL: brokered GitLab requires an Enterprise sandbox", file=sys.stderr)
+    sys.exit(1)
 
 
 def _local_launch_profile(environ, attaches: bool, is_local: bool):
@@ -250,8 +258,27 @@ if IS_LOCAL_MODE:
     if not agent_server_url:
         print("FAIL: AGENT_SERVER_URL not set for local mode", file=sys.stderr)
         sys.exit(1)
+elif IS_BROKERED_GITLAB:
+    if (
+        api_key
+        or os.environ.get("AUTOMATION_CALLBACK_API_KEY")
+        or not ATTACHES_TO_STARTED_CONVERSATION
+        or not brokered_agent_server_url
+        or not api_url
+        or not session_key
+        or not sandbox_id
+        or os.environ.get("AUTOMATION_RUNNER_REPOS") != "[]"
+        or not os.environ.get("AUTOMATION_PHASE_CALLBACK_TOKEN")
+        or not os.environ.get("AUTOMATION_PHASE_URL")
+        or not os.environ.get("AUTOMATION_COMPLETE_CALLBACK_TOKEN")
+        or not os.environ.get("AUTOMATION_CALLBACK_URL")
+    ):
+        print(
+            "FAIL: brokered GitLab runner configuration is incomplete", file=sys.stderr
+        )
+        sys.exit(1)
 else:
-    # Cloud mode: all Cloud env vars are required
+    # Direct cloud mode: all Cloud env vars are required
     for name, val in [
         ("OPENHANDS_API_KEY", api_key),
         ("OPENHANDS_CLOUD_API_URL", api_url),
@@ -276,7 +303,8 @@ print(f"  AUTOMATION_RUN_ID: {os.environ.get('AUTOMATION_RUN_ID') or 'NONE'}")
 # Keep this block in sync with presets/plugin/sdk_main.py.
 AUTOMATION_PHASE_URL = os.environ.get("AUTOMATION_PHASE_URL", "")
 _PHASE_TOKEN = (
-    os.environ.get("AUTOMATION_CALLBACK_API_KEY")
+    os.environ.get("AUTOMATION_PHASE_CALLBACK_TOKEN")
+    or os.environ.get("AUTOMATION_CALLBACK_API_KEY")
     or os.environ.get("OPENHANDS_API_KEY")
     or ""
 )
@@ -562,6 +590,49 @@ if IS_LOCAL_MODE and not os.path.isdir(workspace_base):
     )
     sys.exit(1)
 
+
+def _post_brokered_completion(status: str, error: str | None = None) -> None:
+    import httpx
+
+    payload = {
+        "status": status,
+        "conversation_id": os.environ["AUTOMATION_CONVERSATION_ID"],
+    }
+    if error:
+        payload["error"] = error
+    token = os.environ["AUTOMATION_COMPLETE_CALLBACK_TOKEN"]
+    try:
+        response = httpx.post(
+            os.environ["AUTOMATION_CALLBACK_URL"],
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=10.0,
+        )
+        response.raise_for_status()
+    except httpx.HTTPError:
+        raise RuntimeError("Could not report brokered run completion") from None
+
+
+@contextmanager
+def _brokered_workspace():
+    """Attach to the conversation with the sandbox session credential."""
+    try:
+        with RemoteWorkspace(
+            host=brokered_agent_server_url,
+            api_key=session_key,
+            working_dir=workspace_base,
+        ) as workspace:
+            yield workspace
+    except BaseException:
+        try:
+            _post_brokered_completion("FAILED", "The brokered runner failed")
+        except RuntimeError:
+            print("Could not report brokered run failure", file=sys.stderr)
+        raise
+    else:
+        _post_brokered_completion("COMPLETED")
+
+
 # Create workspace based on mode
 # Both workspace types share the same interface for repos/skills/LLM/secrets/MCP
 print("\n=== SDK WORKSPACE ===")
@@ -574,8 +645,10 @@ if IS_LOCAL_MODE:
         api_key=session_key if session_key else None,
         working_dir=workspace_base,
     )
+elif IS_BROKERED_GITLAB:
+    workspace_ctx = _brokered_workspace()
 else:
-    # Cloud mode: use OpenHandsCloudWorkspace connected to sandbox's agent server
+    # Direct cloud mode: use OpenHandsCloudWorkspace connected to sandbox's agent server
     print(f"  using OpenHandsCloudWorkspace at {api_url}")
     # In a sandbox shared with other conversations the service names the
     # folder of this run's conversation. Repositories are cloned there.

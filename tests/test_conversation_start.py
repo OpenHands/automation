@@ -140,7 +140,7 @@ class AppServer:
 
 
 def _backend(api_key: str = "sk-user") -> CloudSandboxBackend:
-    run = MagicMock()
+    run = MagicMock(brokered_launch_intent=None)
     run.sandbox_id = None
     run.bash_command_id = None
     run.automation.org_id = TEST_ORG_ID

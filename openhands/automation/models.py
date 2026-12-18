@@ -209,6 +209,10 @@ class Automation(Base):
     # SDK automations).
     # Uses generic JSON type for cross-database compatibility (PostgreSQL + SQLite)
     preset_metadata: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # Set only after a brokered Git scope is authorized at save time.
+    brokered_git_scope: Mapped[dict | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
 
     # Model profile name to use for automation runs.
     # None is only used for legacy/local fallback.
@@ -489,6 +493,22 @@ class AutomationRun(Base):
         Enum(AutomationRunStatus, native_enum=False, length=20),
         nullable=False,
         default=AutomationRunStatus.PENDING,
+    )
+
+    # Reserved for a saved brokered launch. An unset intent uses the direct runner.
+    # The dispatcher refuses an explicit intent until the brokered runner ships.
+    brokered_launch_intent: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
+
+    # A terminal brokered run remains eligible for retry until Enterprise
+    # confirms that both its lease and its bootstrap authorization are retired.
+    brokered_credentials_retired_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+    brokered_credentials_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
 
     # Error details if status is FAILED

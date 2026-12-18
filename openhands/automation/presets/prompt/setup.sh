@@ -35,7 +35,7 @@ if [ -z "$SDK_VERSION" ]; then
 fi
 
 # Best-effort progress phase for the dashboard — must never fail the setup.
-PHASE_TOKEN="${AUTOMATION_CALLBACK_API_KEY:-${OPENHANDS_API_KEY:-}}"
+PHASE_TOKEN="${AUTOMATION_PHASE_CALLBACK_TOKEN:-${AUTOMATION_CALLBACK_API_KEY:-${OPENHANDS_API_KEY:-}}}"
 if [ -n "${AUTOMATION_PHASE_URL:-}" ] && [ -n "$PHASE_TOKEN" ]; then
     curl -sf -m 5 -X POST "$AUTOMATION_PHASE_URL" \
       -H "Authorization: Bearer $PHASE_TOKEN" \

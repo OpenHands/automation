@@ -29,13 +29,17 @@ from pathlib import Path
 from typing import Final
 from uuid import UUID
 
-from sqlalchemy import delete, inspect, select, update
+from sqlalchemy import delete, inspect, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from openhands.automation.backends import ExecutionBackend, get_backend
 from openhands.automation.backends.local import local_runs_root
+from openhands.automation.brokered_credentials import (
+    reclaim_brokered_sandbox,
+    retire_run_credentials,
+)
 from openhands.automation.config import Settings, get_config
 from openhands.automation.models import (
     Automation,
@@ -291,6 +295,34 @@ async def _verify_and_mark_run(
     sandbox_id = run.sandbox_id
     extra = log_extra(run_id=run_id, sandbox_id=sandbox_id)
     now = utcnow()
+
+    if run.brokered_launch_intent is not None:
+        timed_out = await session.execute(
+            update(AutomationRun)
+            .where(
+                AutomationRun.id == run.id,
+                AutomationRun.status == AutomationRunStatus.RUNNING,
+                AutomationRun.timeout_at <= now,
+            )
+            .values(
+                status=AutomationRunStatus.FAILED,
+                completed_at=now,
+                error_detail="Timed out waiting for the scoped completion callback",
+                sandbox_cleanup_due_at=(
+                    now
+                    if (run.brokered_launch_intent or {}).get("identity")
+                    else AutomationRun.sandbox_cleanup_due_at
+                ),
+            )
+            .returning(AutomationRun.id)
+        )
+        if timed_out.scalar_one_or_none() is None:
+            return False
+        await retire_run_credentials(run, settings)
+        await record_first_run_outcome(
+            run, AutomationRunStatus.FAILED, "watchdog", session=session
+        )
+        return True
 
     # Get backend for this run (mode-specific logic encapsulated)
     backend = get_backend(run)
@@ -995,6 +1027,7 @@ async def cleanup_due_sandboxes(
         result = await session.execute(
             select(AutomationRun.id)
             .where(
+                AutomationRun.brokered_launch_intent.is_(None),
                 AutomationRun.sandbox_cleanup_due_at.isnot(None),
                 AutomationRun.sandbox_cleanup_due_at <= now,
             )
@@ -1034,6 +1067,96 @@ async def cleanup_due_sandboxes(
             except Exception:
                 logger.exception("Error clearing sandbox cleanup stamp", extra=extra)
     return cleaned
+
+
+async def cleanup_due_brokered_sandboxes(
+    session_factory: async_sessionmaker[AsyncSession], settings: Settings
+) -> int:
+    """Retry run-scoped cleanup until Enterprise confirms reclamation."""
+    now = utcnow()
+    async with session_factory() as session:
+        due_runs = (
+            await session.scalars(
+                select(AutomationRun)
+                .where(
+                    AutomationRun.brokered_launch_intent["identity"]["user_id"]
+                    .as_string()
+                    .isnot(None),
+                    AutomationRun.sandbox_cleanup_due_at <= now,
+                    AutomationRun.status.in_(
+                        (
+                            AutomationRunStatus.COMPLETED,
+                            AutomationRunStatus.FAILED,
+                            AutomationRunStatus.CANCELLED,
+                        )
+                    ),
+                )
+                .order_by(AutomationRun.sandbox_cleanup_due_at)
+                .limit(SANDBOX_CLEANUP_BATCH_SIZE)
+            )
+        ).all()
+        # Release the read transaction before calling Enterprise.
+        for run in due_runs:
+            session.expunge(run)
+
+    cleaned = 0
+    for run in due_runs:
+        reclaimed = await reclaim_brokered_sandbox(run, settings)
+        retry_delay = timedelta(minutes=1)
+        if run.completed_at and now - ensure_utc(run.completed_at) > timedelta(
+            minutes=15
+        ):
+            # An ambiguous start needs to remain discoverable without keeping
+            # a permanently refused or old allocation at the head of the queue.
+            retry_delay = timedelta(hours=1)
+        retry_at = None if reclaimed else utcnow() + retry_delay
+        async with session_factory() as session, session.begin():
+            set_audit_actor(session, SYSTEM_ACTOR)
+            await session.execute(
+                update(AutomationRun)
+                .where(
+                    AutomationRun.id == run.id,
+                    AutomationRun.status == run.status,
+                    AutomationRun.sandbox_cleanup_due_at == run.sandbox_cleanup_due_at,
+                )
+                .values(sandbox_cleanup_due_at=retry_at)
+            )
+        cleaned += int(reclaimed)
+    return cleaned
+
+
+async def cleanup_brokered_credentials(
+    session_factory: async_sessionmaker[AsyncSession], settings: Settings
+) -> None:
+    async with session_factory() as session:
+        runs = (
+            await session.scalars(
+                select(AutomationRun)
+                .where(
+                    AutomationRun.brokered_launch_intent["identity"]["user_id"]
+                    .as_string()
+                    .isnot(None),
+                    AutomationRun.brokered_credentials_retired_at.is_(None),
+                    or_(
+                        AutomationRun.brokered_credentials_retry_at.is_(None),
+                        AutomationRun.brokered_credentials_retry_at <= utcnow(),
+                    ),
+                    AutomationRun.status.in_(
+                        (
+                            AutomationRunStatus.COMPLETED,
+                            AutomationRunStatus.FAILED,
+                            AutomationRunStatus.CANCELLED,
+                            AutomationRunStatus.SKIPPED,
+                        )
+                    ),
+                )
+                .order_by(AutomationRun.completed_at)
+                .limit(SANDBOX_CLEANUP_BATCH_SIZE)
+            )
+        ).all()
+        for run in runs:
+            await retire_run_credentials(run, settings)
+            await session.commit()
 
 
 async def watchdog_loop(
@@ -1076,6 +1199,16 @@ async def watchdog_loop(
             logger.exception("Error pruning integration events")
 
         if not settings.is_local_mode:
+            try:
+                await cleanup_due_brokered_sandboxes(session_factory, settings)
+            except Exception:
+                logger.exception("Error reclaiming brokered sandboxes")
+
+            try:
+                await cleanup_brokered_credentials(session_factory, settings)
+            except Exception:
+                logger.exception("Error retiring brokered credentials")
+
             try:
                 cleaned = await cleanup_due_sandboxes(session_factory)
                 if cleaned:

@@ -17,7 +17,7 @@ import tarfile
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import (
     APIRouter,
@@ -205,10 +205,25 @@ async def _bytes_to_async_iter(data: bytes) -> AsyncIterator[bytes]:
     yield data
 
 
+class PromptGitLabScope(BaseModel):
+    """One GitLab project to reauthorize when the stock prompt launches."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["gitlab"] = "gitlab"
+    host: str = Field(min_length=1, max_length=253)
+    repository: str = Field(min_length=3, max_length=1024)
+    git_provider_id: int = Field(gt=0, strict=True)
+    project_id: int = Field(gt=0, strict=True)
+    access: Literal["read", "read_write"]
+
+
 class CreatePromptAutomationRequest(BaseModel):
     """Request to create an automation from a prompt."""
 
     model_config = ConfigDict(extra="forbid")
+
+    brokered_git_scope: PromptGitLabScope | None = None
 
     run_as_user_id: uuid.UUID | None = Field(
         default=None, description=RUN_AS_USER_ID_DESCRIPTION
@@ -706,6 +721,18 @@ async def create_automation_from_prompt(
     5. Execute the provided prompt
     6. Report completion status back to the automation service
     """
+    if body.brokered_git_scope is not None:
+        settings = get_config().service
+        if not settings.brokered_git_launch_enabled or settings.is_local_mode:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "Brokered GitLab automation is unavailable",
+            )
+        if body.repos or body.run_as_user_id or body.factory_id or body.template:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_CONTENT,
+                "Brokered GitLab needs one project on an owner-run prompt preset",
+            )
     validate_agent_profile_combination(body.agent_profile_id, body.model)
     await authorize_factory_for_create(session, user, body.factory_id)
     await validate_parser_registry(
@@ -804,6 +831,11 @@ async def create_automation_from_prompt(
             prompt=body.prompt,
             factory_id=body.factory_id,
             preset_metadata=preset_metadata,
+            brokered_git_scope=(
+                body.brokered_git_scope.model_dump()
+                if body.brokered_git_scope
+                else None
+            ),
             model=model,
             agent_profile_id=body.agent_profile_id,
             max_budget_per_run=body.max_budget_per_run,

@@ -8,7 +8,11 @@ tarball and an env file to the Agent Server and starts one bash chain there
 (its id is the run's `bash_command_id`). The script inside the run reports
 progress to `POST /v1/runs/{id}/phase` and its outcome to
 `POST /v1/runs/{id}/complete`, using the URLs and key it receives as
-environment variables. A caller can cancel a `PENDING` or `RUNNING` run.
+environment variables. A run launched through Enterprise's brokered GitLab
+path reports to `POST /v1/runs/{id}/brokered/phase` and
+`POST /v1/runs/{id}/brokered/complete` instead, with a token bound to that
+run, its sandbox and the callback's purpose; nothing else opens those two
+routes. A caller can cancel a `PENDING` or `RUNNING` run.
 `GET /v1/{id}/runs` is the only read view of runs: there is no
 `GET /v1/runs/{id}`. What happens when no callback arrives (the watchdog) is
 F14; what a run leaves on the Agent Server is F16.
@@ -19,6 +23,8 @@ Routes: `POST /api/automation/v1/{automation_id}/dispatch`,
 `GET /api/automation/v1/{automation_id}/runs`,
 `POST /api/automation/v1/runs/{run_id}/complete`,
 `POST /api/automation/v1/runs/{run_id}/phase`,
+`POST /api/automation/v1/runs/{run_id}/brokered/complete`,
+`POST /api/automation/v1/runs/{run_id}/brokered/phase`,
 `POST /api/automation/v1/runs/{run_id}/cancel`
 
 ## Sub-features
@@ -34,6 +40,7 @@ Routes: `POST /api/automation/v1/{automation_id}/dispatch`,
 - `F07.complete-structured-error`: a FAILED callback with a structured error and classification stores `error_detail` `CODE: detail [kind=..., source=...]` and copies `kind`, `code`, `source` and `user_action` into `status_detail`.
 - `F07.complete-validation`: `/complete` answers 422 for an unknown key or a status other than COMPLETED/FAILED, 404 `Run not found` for an unknown run, and 401 `Invalid API key` for a wrong key.
 - `F07.complete-conflict`: `/complete`, `/phase` and `/cancel` on a run that is already terminal answer 409 with the run's status in the detail.
+- `F07.brokered-callback-auth`: `/brokered/phase` and `/brokered/complete` answer 401 `Invalid run callback` without a bearer and with the owner's own API key as the bearer, so a direct run cannot be moved through them; an unknown run is 404 `Run not found`, and a refused callback leaves the run `RUNNING` with its phase unchanged.
 - `F07.cancel-pending`: cancelling a `PENDING` run answers 200 `CANCELLED` (`error_detail=Cancelled by user`, `completed_at` set, `started_at` null); `/complete` on a PENDING run is 409, and the dispatcher never starts a cancelled run.
 - `F07.cancel-running`: cancelling a `RUNNING` run answers 200 `CANCELLED`; in local mode the service stops the run's bash command on the Agent Server (#760) and logs `Stopped bash command`, and a late callback gets 409 `Run is CANCELLED, expected RUNNING`.
 - `F07.cancel-errors`: cancelling an unknown run is 404 `Run not found`; cancelling twice is 409.
@@ -42,7 +49,7 @@ Routes: `POST /api/automation/v1/{automation_id}/dispatch`,
 
 ## How to get to it (agent POV)
 
-- REST: the five routes above. Agent Canvas's "Run now" button and the
+- REST: the seven routes above. Agent Canvas's "Run now" button and the
   OpenHands extensions' `automation` skill call `POST /v1/{id}/dispatch` and
   poll `GET /v1/{id}/runs`; there is no per-run GET.
 - Inside a run (the consumer of `/phase` and `/complete`):
@@ -142,6 +149,19 @@ Preconditions:
   ```
   Refused phases leave the stored phase unchanged. The run is cancelled at
   the end so nothing waits on it.
+- **Scoped callbacks refuse other credentials (`F07.brokered-callback-auth`).** The local stack has no Enterprise brokered launch, so no run here holds a scoped token; the recipe drives both routes against a sleeping direct run and checks that neither no bearer nor the owner's API key moves it. Accepted scoped callbacks are covered by `tests/test_router.py`.
+  ```sh
+  BA=$(control-automation fixture automation --kind sleep --name 'qa brokered callbacks' --timeout 60 --field id)
+  BR=$(control-automation api POST "/v1/$BA/dispatch" --expect 201 --field id)
+  control-automation api GET "/v1/$BA/runs" --until-ok 60 --check runs.0.status eq RUNNING --check runs.0.current_phase eq 'qa: sleeping' --quiet
+  control-automation api POST "/v1/runs/$BR/brokered/phase" --auth none --json '{"phase":"qa brokered"}' --expect 401 --check detail eq 'Invalid run callback'
+  control-automation api POST "/v1/runs/$BR/brokered/phase" --auth bearer --json '{"phase":"qa brokered"}' --expect 401 --check detail eq 'Invalid run callback' --save F07.brokered-callback-auth/phase
+  control-automation api POST "/v1/runs/$BR/brokered/complete" --auth none --json '{"status":"COMPLETED"}' --expect 401 --check detail eq 'Invalid run callback'
+  control-automation api POST "/v1/runs/$BR/brokered/complete" --auth bearer --json '{"status":"COMPLETED"}' --expect 401 --check detail eq 'Invalid run callback' --save F07.brokered-callback-auth/complete
+  control-automation api POST /v1/runs/00000000-0000-0000-0000-000000000000/brokered/complete --auth bearer --json '{"status":"COMPLETED"}' --expect 404 --check detail eq 'Run not found'
+  control-automation api GET "/v1/$BA/runs" --check runs.0.status eq RUNNING --check runs.0.current_phase eq 'qa: sleeping' --quiet
+  control-automation api POST "/v1/runs/$BR/cancel" --expect 200
+  ```
 - **Callback fields (`F07.complete-fields`).** Complete a sleeping run directly with a conversation id and a cost.
   ```sh
   FA=$(control-automation fixture automation --kind sleep --name 'qa complete fields' --timeout 60 --field id)
