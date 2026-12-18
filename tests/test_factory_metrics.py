@@ -152,6 +152,11 @@ async def test_factory_detail_exposes_ordered_metric_card_descriptors(
             "id": "merged-prs",
             "type": "metric",
             "title": "Merged PRs",
+            "query": {
+                "key": "merged_prs",
+                "stream_name": "code-review",
+                "operation": "sum",
+            },
             "display": {"format": "number", "unit": "PRs"},
             "default_view": {"headline": "window_total"},
         },
@@ -159,6 +164,11 @@ async def test_factory_detail_exposes_ordered_metric_card_descriptors(
             "id": "reviewed-prs",
             "type": "metric",
             "title": "Reviewed PRs",
+            "query": {
+                "key": "reviewed_prs",
+                "stream_name": "code-review",
+                "operation": "sum",
+            },
             "display": {"format": "number", "unit": "reviews"},
             "default_view": {"headline": "window_total"},
         },
