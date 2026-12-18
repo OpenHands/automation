@@ -53,8 +53,9 @@ class SubmitOutcomeRequest(BaseModel):
         min_length=1,
         max_length=MAX_OUTCOME_DEDUPE_KEY_LENGTH,
         description=(
-            "Names the event a fact reports. A second submission of the "
-            "same key and dedupe_key is ignored."
+            "Names the event a fact reports. It is unique per key across the "
+            "whole factory: a later fact with the same key and dedupe_key is "
+            "ignored, even from another automation or with other dimensions."
         ),
     )
     dimensions: dict[str, str] | None = Field(
@@ -81,7 +82,11 @@ class SubmitOutcomeRequest(BaseModel):
 class SubmitOutcomeResponse(BaseModel):
     stored: int
     duplicates: int = Field(
-        default=0, description="Facts ignored because their dedupe_key was seen."
+        default=0,
+        description=(
+            "Facts ignored because the factory already stored their key and "
+            "dedupe_key, possibly from another automation or other dimensions."
+        ),
     )
 
 

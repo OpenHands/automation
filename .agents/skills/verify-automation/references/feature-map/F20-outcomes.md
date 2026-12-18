@@ -21,7 +21,7 @@ Routes: `POST /api/automation/v1/outcomes`,
 - `F20.aggregate-values`: per-factory count, numeric and boolean aggregates, optionally grouped by hour, day, week or month; the same filters apply. A grouped read names each bucket's start as `points[].time`, an RFC 3339 UTC instant.
 - `F20.metric-card-reads`: installed factory metric-card declarations read scalar aggregates by explicit card id, either as a JSON snapshot or an SSE stream of changed card replacements.
 - `F20.totals`: a key registered with `reporting: periods` and a `grain` holds one number per period. Submit it with `period`; a later report for the same automation, dimensions and period replaces the earlier one in every read.
-- `F20.increments`: a key with the default `reporting: events` counts every fact. `effective_at` says when it counts (default now), and `dedupe_key` makes a repeated submission count once (`duplicates` in the answer).
+- `F20.increments`: a key with the default `reporting: events` counts every fact. `effective_at` says when it counts (default now), and `dedupe_key` makes a repeated submission count once (`duplicates` in the answer). A `dedupe_key` is unique per factory and key, across automations and dimensions, so a fact another automation already reported under it also counts in `duplicates`.
 - `F20.shapes`: a `json` key can declare `shape: "table.v1"` with `columns`. Every write to it is checked against the columns, and the key routes return the contract.
 
 ## How to get to it (agent POV)
