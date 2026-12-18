@@ -6,6 +6,7 @@ factories themselves.
 """
 
 import uuid
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import httpx
@@ -384,23 +385,24 @@ async def delete_factory_outcome_key(
     await session.flush()
 
 
+@dataclass(frozen=True)
+class _Page:
+    """A page a factory has: its id in the route and the name people see."""
+
+    id: str
+    name: str
+
+
 # One page for now. The route has the id, so more pages need no new route.
-PAGES = {"default": "Default"}
+_PAGES = (_Page(id="default", name="Default"),)
 
 
-def _page(page_id: str, row: FactoryPageRow | None) -> FactoryPage:
-    return FactoryPage(
-        id=page_id,
-        name=PAGES[page_id],
-        cards=row.cards if row else None,
-        version=row.version if row else 0,
-    )
-
-
-def _known_page(page_id: str) -> str:
-    if page_id not in PAGES:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Page not found")
-    return page_id
+def _get_known_page(page_id: str) -> _Page:
+    """The page with this id. 404 when no factory has such a page."""
+    for page in _PAGES:
+        if page.id == page_id:
+            return page
+    raise HTTPException(status.HTTP_404_NOT_FOUND, "Page not found")
 
 
 @router.get("/{factory_id}/pages/{page_id}")
@@ -412,8 +414,11 @@ async def get_factory_page(
 ) -> FactoryPage:
     """A page and its saved layout. Reading never creates the page."""
     factory = await get_org_factory(session, user.org_id, factory_id)
-    _known_page(page_id)
-    return _page(page_id, await session.get(FactoryPageRow, (factory.id, page_id)))
+    page = _get_known_page(page_id)
+    row = await session.get(FactoryPageRow, (factory.id, page.id))
+    if row is None:
+        return FactoryPage(id=page.id, name=page.name, cards=None, version=0)
+    return FactoryPage(id=page.id, name=page.name, cards=row.cards, version=row.version)
 
 
 @router.put("/{factory_id}/pages/{page_id}")
@@ -432,7 +437,7 @@ async def put_factory_page(
     cards.
     """
     factory = await get_org_factory(session, user.org_id, factory_id)
-    _known_page(page_id)
+    page = _get_known_page(page_id)
     cards = (
         None
         if data.cards is None
@@ -442,7 +447,7 @@ async def put_factory_page(
         insert = sqlite_insert if using_sqlite() else pg_insert
         statement = (
             insert(FactoryPageRow)
-            .values(factory_id=factory.id, page_id=page_id, cards=cards, version=1)
+            .values(factory_id=factory.id, page_id=page.id, cards=cards, version=1)
             .on_conflict_do_nothing()
         )
     else:
@@ -450,7 +455,7 @@ async def put_factory_page(
             update(FactoryPageRow)
             .where(
                 FactoryPageRow.factory_id == factory.id,
-                FactoryPageRow.page_id == page_id,
+                FactoryPageRow.page_id == page.id,
                 FactoryPageRow.version == data.version,
             )
             .values(cards=cards, version=data.version + 1)
@@ -461,7 +466,7 @@ async def put_factory_page(
         raise HTTPException(
             status.HTTP_409_CONFLICT, "Someone else changed this page. Load it again."
         )
-    return _page(page_id, row)
+    return FactoryPage(id=page.id, name=page.name, cards=row.cards, version=row.version)
 
 
 @router.delete("/{factory_id}", status_code=status.HTTP_204_NO_CONTENT)
