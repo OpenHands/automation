@@ -21,6 +21,7 @@ simple.
 
 import json
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -109,12 +110,15 @@ def create_kv_token(
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
-def verify_kv_token(secret: str, token: str) -> KVTokenClaims:
+def verify_kv_token(
+    secret: str, token: str, fallbacks: Sequence[str] = ()
+) -> KVTokenClaims:
     """Verify a KV store JWT token and extract claims.
 
     Args:
         secret: The signing secret (AUTOMATION_KV_SECRET)
         token: The JWT token to verify
+        fallbacks: Previous signing secrets, tried when `secret` does not match
 
     Returns:
         KVTokenClaims with automation_id
@@ -123,7 +127,7 @@ def verify_kv_token(secret: str, token: str) -> KVTokenClaims:
         KVTokenError: If token is invalid, expired, or malformed
     """
     try:
-        payload = jwt.decode(token, secret, algorithms=["HS256"])
+        payload = _decode_kv_token(token, (secret, *fallbacks))
         automation_id_str = payload.get("automation_id")
         if not automation_id_str:
             raise KVTokenError("Token missing automation_id claim")
@@ -143,6 +147,16 @@ def verify_kv_token(secret: str, token: str) -> KVTokenClaims:
         raise KVTokenError(f"Invalid token: {e}")
     except ValueError as e:
         raise KVTokenError(f"Invalid automation_id format: {e}")
+
+
+def _decode_kv_token(token: str, secrets: Sequence[str]) -> dict[str, Any]:
+    # A matching signature makes an expired token final.
+    for secret in secrets[:-1]:
+        try:
+            return jwt.decode(token, secret, algorithms=["HS256"])
+        except jwt.InvalidSignatureError:
+            continue
+    return jwt.decode(token, secrets[-1], algorithms=["HS256"])
 
 
 # --- JSON Validation ---
@@ -215,16 +229,17 @@ def encrypt_value(secret: str, value: Any) -> str:
     return ciphertext
 
 
-def decrypt_value(secret: str, encrypted: str) -> Any:
+def decrypt_value(secret: str, encrypted: str, fallbacks: Sequence[str] = ()) -> Any:
     """Decrypt a value previously produced by :func:`encrypt_value`.
 
-    Returns the parsed JSON object.
+    Returns the parsed JSON object. `fallbacks` are previous secrets that are
+    tried when `secret` does not match.
 
     Raises:
         KVEncryptionError: If decryption fails (wrong key, tampered data, etc.)
     """
     try:
-        plaintext_secret = Cipher(secret).decrypt(encrypted)
+        plaintext_secret = Cipher(secret, previous_keys=fallbacks).decrypt(encrypted)
     except Exception as e:
         raise KVEncryptionError(f"Failed to decrypt value: {e}")
 

@@ -261,6 +261,14 @@ class SandboxSettings(BaseSettings):
 # ---------------------------------------------------------------------------
 
 
+def split_secret_list(raw: str, exclude: str = "") -> tuple[str, ...]:
+    return tuple(
+        key
+        for key in (part.strip() for part in raw.split(","))
+        if key and key != exclude
+    )
+
+
 class KVSettings(BaseSettings):
     """Key-value store configuration for automation state persistence.
 
@@ -279,6 +287,8 @@ class KVSettings(BaseSettings):
     # Secret key for signing KV store JWT tokens and encrypting KV values.
     # Must be set to enable the KV store feature.
     kv_secret: str = ""
+
+    kv_secret_fallbacks: str = ""
 
     # Row-lock timeout in milliseconds for KV operations.
     # Applied via PostgreSQL `SET LOCAL lock_timeout` before FOR UPDATE.
@@ -315,6 +325,10 @@ class KVSettings(BaseSettings):
     def enabled(self) -> bool:
         """Check if KV store is enabled (kv_secret is set)."""
         return bool(self.kv_secret)
+
+    @property
+    def kv_secret_fallback_keys(self) -> tuple[str, ...]:
+        return split_secret_list(self.kv_secret_fallbacks, exclude=self.kv_secret)
 
 
 # ---------------------------------------------------------------------------
