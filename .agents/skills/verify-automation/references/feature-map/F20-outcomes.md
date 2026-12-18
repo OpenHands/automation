@@ -18,7 +18,7 @@ Routes: `POST /api/automation/v1/outcomes`,
 - `F20.submit-typed`: `values` carries `{key, type, value}` facts, including datetime and JSON, without requiring parsers.
 - `F20.run-scope`: run tokens derive `source=agent` and the run claim; user credentials require `automation_id` and record `source=user`. An automation without a factory answers 409.
 - `F20.list-values`: factory-scoped newest-first rows, filtered by key, automation, run, source or time. Other organizations cannot read them, and a member who cannot see a private automation gets none of its rows (a hidden `automation_id` reads as no rows).
-- `F20.aggregate-values`: per-factory count, numeric and boolean aggregates, optionally grouped by day, week or month; the same filters apply.
+- `F20.aggregate-values`: per-factory count, numeric and boolean aggregates, optionally grouped by hour, day, week or month; the same filters apply. A grouped read names each bucket's start as `points[].time`, an RFC 3339 UTC instant.
 - `F20.metric-card-reads`: installed factory metric-card declarations read scalar aggregates by explicit card id, either as a JSON snapshot or an SSE stream of changed card replacements.
 - `F20.totals`: a key registered with `reporting: periods` and a `grain` holds one number per period. Submit it with `period`; a later report for the same automation, dimensions and period replaces the earlier one in every read.
 - `F20.increments`: a key with the default `reporting: events` counts every fact. `effective_at` says when it counts (default now), and `dedupe_key` makes a repeated submission count once (`duplicates` in the answer).
@@ -86,7 +86,7 @@ Preconditions:
 ## Gotchas
 
 - `since` is inclusive and `until` is exclusive on both read routes, so adjacent windows (`[a, b)` then `[b, c)`) never count a row twice.
-- `since`, `until` and the day, week and month buckets use the time a fact counts at (`effective_at`): the start of its period, the `effective_at` the submission sent, or the time it was received. Rows from before `effective_at` existed count when they were received.
+- `since`, `until` and the hour, day, week and month buckets use the time a fact counts at (`effective_at`): the start of its period, the `effective_at` the submission sent, or the time it was received. Rows from before `effective_at` existed count when they were received.
 - A key reported by period needs `period` in the format of its grain: `2026-11-24T14` (hour), `2026-11-24` (day), `2026-W48` (ISO week) or `2026-11` (month), in UTC. Digits must be ASCII 0-9. A wrong format, a period that has not begun, or `effective_at` or `dedupe_key` on a key reported by period answer 422. A key reported for each event refuses `period`. A time more than five minutes ahead answers 422.
 - `PUT /outcome-keys/{key}` with a different type, `reporting`, `kind` or `grain` answers 409 once the key has facts. A key reported by period must be a number and must have a grain.
 - `kind: level` marks a reading of how much exists, such as open PRs. A level may be read with `last`, `min`, `max`, `count` and, when reported by period, `avg`. `sum` on a level and `last` on a flow answer 422. `last` is the latest fact of each automation and set of dimensions, added together, and the latest of each bucket with `group_by`. A series with no fact in a bucket is left out of that bucket, so a bucket can read lower than the headline `last` when an automation is quiet.

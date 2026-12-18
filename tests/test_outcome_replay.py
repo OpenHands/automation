@@ -134,7 +134,7 @@ async def reads(client, factory, key):
     return (
         total["value"],
         count["value"],
-        [(bucket["bucket"], bucket["value"]) for bucket in daily["buckets"]],
+        [(point["time"], point["value"]) for point in daily["points"]],
     )
 
 
@@ -183,12 +183,12 @@ async def test_a_replay_keeps_sum_count_and_daily_buckets(async_client, world):
     assert await reads(async_client, factory, "merged_daily_v1") == (
         18,
         4,
-        [("2026-11-23", 16), ("2026-11-24", 2)],
+        [("2026-11-23T00:00:00Z", 16), ("2026-11-24T00:00:00Z", 2)],
     )
     assert await reads(async_client, factory, "lines_v1") == (
         35,
         3,
-        [("2026-11-23", 30), ("2026-11-24", 5)],
+        [("2026-11-23T00:00:00Z", 30), ("2026-11-24T00:00:00Z", 5)],
     )
 
 
@@ -199,7 +199,7 @@ async def test_every_report_replayed_newest_first_keeps_the_oldest(async_client,
             async_client, row, "merged_daily_v1", period=row["effective_at"][:10]
         )
     daily = await read(async_client, factory, "merged_daily_v1", "sum", group_by="day")
-    assert daily["buckets"][0]["value"] == 3 + 5 + 4
+    assert daily["points"][0]["value"] == 3 + 5 + 4
 
 
 async def test_a_key_reported_by_period_refuses_effective_at_on_replay(

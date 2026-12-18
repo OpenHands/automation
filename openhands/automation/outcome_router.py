@@ -20,12 +20,12 @@ from openhands.automation.models import (
     AutomationRun,
     Factory,
 )
-from openhands.automation.outcome_aggregation import aggregate_buckets, aggregate_total
+from openhands.automation.outcome_aggregation import aggregate_points, aggregate_total
 from openhands.automation.outcome_key_registry import unsupported_outcome_key_reason
 from openhands.automation.outcome_parsers import parse_outcome_payload
 from openhands.automation.outcome_periods import resolve_effective_at
 from openhands.automation.outcome_schemas import (
-    OutcomeAggregateBucket,
+    OutcomeAggregatePoint,
     OutcomeAggregateResponse,
     OutcomeValueResponse,
     OutcomeValuesResponse,
@@ -337,7 +337,7 @@ async def aggregate_factory_outcome_values(
             "never count the same row."
         ),
     ),
-    group_by: Literal["none", "day", "week", "month"] = "none",
+    group_by: Literal["none", "hour", "day", "week", "month"] = "none",
     user: AuthenticatedUser = Depends(_require_view_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
     read_session: AsyncSession = Depends(get_read_session),
@@ -375,7 +375,7 @@ async def aggregate_factory_outcome_values(
             since=since,
             until=until,
         )
-    buckets = await aggregate_buckets(
+    points = await aggregate_points(
         read_session, conditions, operation, group_by, reporting, stream_name
     )
     return OutcomeAggregateResponse(
@@ -384,10 +384,8 @@ async def aggregate_factory_outcome_values(
         group_by=group_by,
         since=since,
         until=until,
-        buckets=[
-            OutcomeAggregateBucket(
-                bucket=item.bucket, value=item.value, count=item.count
-            )
-            for item in buckets
+        points=[
+            OutcomeAggregatePoint(time=item.time, value=item.value, count=item.count)
+            for item in points
         ],
     )

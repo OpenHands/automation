@@ -91,7 +91,7 @@ async def read(client, factory_id, **params):
         params={"key": "revenue", "operation": "sum", "group_by": "day", **params},
     )
     assert by_day.status_code == 200, by_day.text
-    return values.json(), aggregate.json(), by_day.json()["buckets"]
+    return values.json(), aggregate.json(), by_day.json()["points"]
 
 
 async def test_member_does_not_read_a_private_automations_facts(

@@ -73,9 +73,9 @@ async def test_a_later_total_replaces_an_earlier_one_for_the_same_period(
     total = await aggregate(async_client, factory, "merged")
     assert (total["value"], total["count"]) == (27, 2)
     weekly = await aggregate(async_client, factory, "merged", group_by="week")
-    assert [(b["bucket"], b["value"]) for b in weekly["buckets"]] == [
-        ("2025-11-17", 15),
-        ("2025-11-24", 12),
+    assert [(p["time"], p["value"]) for p in weekly["points"]] == [
+        ("2025-11-17T00:00:00Z", 15),
+        ("2025-11-24T00:00:00Z", 12),
     ]
     listed = await async_client.get(
         f"{FACTORIES}/{factory.id}/outcomes/values", params={"key": "merged"}
@@ -244,9 +244,9 @@ async def test_an_increment_counts_when_it_happened_and_not_when_it_arrived(
         group_by="day",
         until=(datetime.now(UTC) - timedelta(hours=1)).isoformat(),
     )
-    assert [(b["bucket"], b["value"]) for b in daily["buckets"]] == [
-        ("2025-11-23", 2),
-        ("2025-11-24", 3),
+    assert [(p["time"], p["value"]) for p in daily["points"]] == [
+        ("2025-11-23T00:00:00Z", 2),
+        ("2025-11-24T00:00:00Z", 3),
     ]
     recent = await aggregate(
         async_client,

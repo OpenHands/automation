@@ -132,7 +132,9 @@ async def test_last_is_the_latest_report_of_a_level_not_a_sum(async_client, worl
     latest = await read(async_client, factory, "open_prs", "last")
     assert (latest["value"], latest["count"]) == (4, 1)
     daily = await read(async_client, factory, "open_prs", "last", group_by="day")
-    assert [(b["bucket"], b["value"]) for b in daily["buckets"]] == [("2026-11-24", 4)]
+    assert [(p["time"], p["value"]) for p in daily["points"]] == [
+        ("2026-11-24T00:00:00Z", 4)
+    ]
     low = await read(async_client, factory, "open_prs", "min")
     assert low["value"] == 4
 
@@ -166,9 +168,9 @@ async def test_last_is_the_latest_inside_each_bucket_and_each_window(
         )
 
     daily = await read(async_client, factory, "open_prs", "last", group_by="day")
-    assert [(b["bucket"], b["value"]) for b in daily["buckets"]] == [
-        ("2026-11-23", 3),
-        ("2026-11-24", 6),
+    assert [(p["time"], p["value"]) for p in daily["points"]] == [
+        ("2026-11-23T00:00:00Z", 3),
+        ("2026-11-24T00:00:00Z", 6),
     ]
     early = await read(
         async_client, factory, "open_prs", "last", until="2026-11-24T00:00:00Z"
@@ -178,6 +180,23 @@ async def test_last_is_the_latest_inside_each_bucket_and_each_window(
         async_client, factory, "open_prs", "last", since="2027-01-01T00:00:00Z"
     )
     assert (empty["value"], empty["count"]) == (None, 0)
+
+
+async def test_last_adds_the_latest_reading_of_each_automation_inside_each_hour(
+    async_client, world
+):
+    factory, first, second = world
+    await submit(async_client, first, payload={"open_prs": 3}, period="2026-11-24T09")
+    await submit(async_client, first, payload={"open_prs": 4}, period="2026-11-24T10")
+    await submit(async_client, second, payload={"open_prs": 10}, period="2026-11-24T10")
+    await submit(async_client, second, payload={"open_prs": 1}, period="2026-11-24T11")
+
+    hourly = await read(async_client, factory, "open_prs", "last", group_by="hour")
+    assert [(p["time"], p["value"]) for p in hourly["points"]] == [
+        ("2026-11-24T09:00:00Z", 3),
+        ("2026-11-24T10:00:00Z", 14),
+        ("2026-11-24T11:00:00Z", 1),
+    ]
 
 
 async def test_last_of_a_level_reported_for_each_event_takes_the_latest_time(
