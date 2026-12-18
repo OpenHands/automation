@@ -443,15 +443,35 @@ async def test_factory_page_read_sse_sends_idle_heartbeats(
     metric_world,
     monkeypatch,
 ):
+    class FakeClock:
+        now = 0.0
+
+        def monotonic(self) -> float:
+            return self.now
+
+    class FakeAsyncio:
+        def __init__(self, clock: FakeClock):
+            self.clock = clock
+
+        async def sleep(self, delay: float) -> None:
+            self.clock.now += delay
+
     factory, _automation, _run, _token = metric_world
-    monkeypatch.setenv("AUTOMATION_METRIC_CARD_STREAM_POLL_SECONDS", "0")
-    monkeypatch.setenv("AUTOMATION_METRIC_CARD_STREAM_HEARTBEAT_SECONDS", "0")
+    poll_seconds = 1
+    heartbeat_seconds = 10
+    monkeypatch.setenv("AUTOMATION_METRIC_CARD_STREAM_POLL_SECONDS", str(poll_seconds))
+    monkeypatch.setenv(
+        "AUTOMATION_METRIC_CARD_STREAM_HEARTBEAT_SECONDS", str(heartbeat_seconds)
+    )
     clear_config_cache()
+    clock = FakeClock()
     now = factory_metrics.utcnow()
     calls = 0
 
     async def fake_read_once_with_factories(**_kwargs):
         nonlocal calls
+        if calls == 0:
+            clock.now += 1.0
         calls += 1
         return factory_metrics.FactoryPageReadsResponse(
             cards=[
@@ -472,8 +492,10 @@ async def test_factory_page_read_sse_sends_idle_heartbeats(
         )
 
     async def connected():
-        return calls >= 3
+        return False
 
+    monkeypatch.setattr(factory_metrics, "time", clock)
+    monkeypatch.setattr(factory_metrics, "asyncio", FakeAsyncio(clock))
     monkeypatch.setattr(
         factory_metrics, "_read_once_with_factories", fake_read_once_with_factories
     )
@@ -490,7 +512,10 @@ async def test_factory_page_read_sse_sends_idle_heartbeats(
     )
     try:
         initial = await asyncio.wait_for(stream.__anext__(), timeout=2)
-        heartbeat = await asyncio.wait_for(stream.__anext__(), timeout=2)
+        first_heartbeat = await asyncio.wait_for(stream.__anext__(), timeout=2)
+        first_heartbeat_at = clock.now
+        second_heartbeat = await asyncio.wait_for(stream.__anext__(), timeout=2)
+        second_heartbeat_at = clock.now
     finally:
         await stream.aclose()
         monkeypatch.delenv("AUTOMATION_METRIC_CARD_STREAM_POLL_SECONDS", raising=False)
@@ -500,7 +525,10 @@ async def test_factory_page_read_sse_sends_idle_heartbeats(
         clear_config_cache()
 
     assert initial.startswith("event: card\n")
-    assert heartbeat == ": ping\n\n"
+    assert first_heartbeat == ": ping\n\n"
+    assert first_heartbeat_at == 1 + heartbeat_seconds
+    assert second_heartbeat == ": ping\n\n"
+    assert second_heartbeat_at == first_heartbeat_at + heartbeat_seconds
 
 
 async def test_factory_page_read_returns_card_scoped_error(async_client, metric_world):
