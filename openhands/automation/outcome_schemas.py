@@ -127,8 +127,8 @@ class OutcomeValuesResponse(BaseModel):
     total: int
 
 
-class OutcomeAggregateBucket(BaseModel):
-    bucket: str
+class OutcomeAggregatePoint(BaseModel):
+    time: UtcDatetime
     value: float | int | None
     count: int
 
@@ -141,4 +141,4 @@ class OutcomeAggregateResponse(BaseModel):
     since: UtcDatetime | None = None
     until: UtcDatetime | None = None
     group_by: str | None = None
-    buckets: list[OutcomeAggregateBucket] | None = None
+    points: list[OutcomeAggregatePoint] | None = None

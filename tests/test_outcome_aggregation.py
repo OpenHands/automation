@@ -9,7 +9,7 @@ both supported databases.
 import json
 import random
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from statistics import mean
 
 import pytest
@@ -37,11 +37,14 @@ def reference_aggregate(rows, operation):
 
 
 def reference_bucket(at, group_by):
+    if group_by == "hour":
+        return at.replace(minute=0, second=0, microsecond=0)
     if group_by == "day":
-        return at.date().isoformat()
+        return datetime.combine(at.date(), time(), tzinfo=UTC)
     if group_by == "week":
-        return (at.date() - timedelta(days=at.weekday())).isoformat()
-    return f"{at.year:04d}-{at.month:02d}"
+        monday = at.date() - timedelta(days=at.weekday())
+        return datetime.combine(monday, time(), tzinfo=UTC)
+    return datetime(at.year, at.month, 1, tzinfo=UTC)
 
 
 def reference_latest_reports(rows):
@@ -70,6 +73,9 @@ EDGE_TIMES = [
     utc(2026, 11, 30, 0, 0, 0),
     utc(2026, 12, 31, 23, 59, 59),
     utc(2027, 1, 1, 0, 0, 0),
+    # Rounds to the next second on older SQLite; must still land in the 10:00 hour.
+    utc(2026, 11, 10, 10, 59, 59, 999600),
+    utc(2026, 11, 10, 11, 0, 0),
 ]
 
 
@@ -126,7 +132,7 @@ async def assert_matches_reference(
     checked = 0
     for key, operations in key_operations:
         for operation in operations:
-            for group_by in ("none", "day", "week", "month"):
+            for group_by in ("none", "hour", "day", "week", "month"):
                 for extra in filters:
                     label = (key, operation, group_by, sorted(extra))
                     params = {
@@ -175,8 +181,12 @@ async def assert_matches_reference(
                             ).append(row)
                         expected = sorted(grouped.items())
                         actual = [
-                            (bucket["bucket"], bucket["value"], bucket["count"])
-                            for bucket in body["buckets"]
+                            (
+                                datetime.fromisoformat(point["time"]),
+                                point["value"],
+                                point["count"],
+                            )
+                            for point in body["points"]
                         ]
                     assert [item[0] for item in expected] == [
                         item[0] for item in actual
@@ -191,7 +201,7 @@ async def assert_matches_reference(
                         else:
                             assert value == pytest.approx(reference), label
                     checked += 1
-    assert checked == 4 * 4 * sum(len(ops) for _, ops in key_operations)
+    assert checked == 4 * 5 * sum(len(ops) for _, ops in key_operations)
 
 
 async def test_sql_aggregation_matches_the_python_reference(
