@@ -18,7 +18,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from openhands.automation.auth import AuthenticatedUser, require_permission
 from openhands.automation.config import get_config
 from openhands.automation.db import get_read_session_factory
-from openhands.automation.models import Automation, AutomationOutcomeValue, Factory
+from openhands.automation.models import (
+    Automation,
+    AutomationOutcomeValue,
+    Factory as FactoryRow,
+)
 from openhands.automation.outcome_aggregation import Aggregate, aggregate_total
 from openhands.automation.outcome_key_registry import unsupported_outcome_key_reason
 from openhands.automation.outcome_shapes import TableColumn
@@ -241,13 +245,13 @@ def _resolve_window(label: str) -> MetricWindow:
     return MetricWindow(label=label, since=since, until=until)
 
 
-def _factory_spec_metadata(factory: Factory) -> FactorySpecMetadata | None:
+def _factory_spec_metadata(factory: FactoryRow) -> FactorySpecMetadata | None:
     if factory.spec_metadata is None:
         return None
     return FactorySpecMetadata.model_validate(factory.spec_metadata)
 
 
-def _stored_metrics(factory: Factory) -> FactoryMetricsDefinition:
+def _stored_metrics(factory: FactoryRow) -> FactoryMetricsDefinition:
     metadata = _factory_spec_metadata(factory)
     if metadata is None:
         return FactoryMetricsDefinition()
@@ -285,7 +289,7 @@ async def _read_metric_card(
     *,
     session: AsyncSession,
     user: AuthenticatedUser,
-    factory: Factory,
+    factory: FactoryRow,
     card: MetricCardDeclaration,
     window: MetricWindow,
 ) -> FactoryPageCardRead:
@@ -343,8 +347,8 @@ async def _read_metric_card(
 
 async def _get_org_factory(
     session: AsyncSession, org_id: uuid.UUID, factory_id: uuid.UUID
-) -> Factory:
-    factory = await session.get(Factory, factory_id)
+) -> FactoryRow:
+    factory = await session.get(FactoryRow, factory_id)
     if factory is None or factory.org_id != org_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Factory not found")
     return factory
