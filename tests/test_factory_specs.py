@@ -1172,6 +1172,295 @@ async def test_preflight_factory_spec_rejects_metric_unknown_stream(tmp_path):
     assert [error.code for error in response.errors] == ["metric_card_stream_unknown"]
 
 
+TABLE_COLUMNS = [
+    {"name": "worker_type", "title": "Worker type", "type": "string"},
+    {"name": "conversations", "title": "Conversations", "type": "integer"},
+]
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_registers_table_metric_cards(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    repo = tmp_path / "table-metrics-install"
+    repo.mkdir()
+    _write_automation_plugin(
+        repo,
+        "telemetry",
+        runtime=_install_runtime(),
+        config_schema={"type": "object", "additionalProperties": False},
+        outcomes={
+            "stream_name": "telemetry",
+            "keys": {
+                "active_conversations": {
+                    "type": "json",
+                    "shape": "table.v1",
+                    "columns": TABLE_COLUMNS,
+                },
+                "conversations_by_worker": {
+                    "type": "json",
+                    "shape": "table.v1",
+                    "columns": TABLE_COLUMNS,
+                },
+                "conversation_count": {"type": "number"},
+            },
+        },
+    )
+    factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "inputs_schema": {"type": "object"},
+            "automations": [
+                {
+                    "id": "telemetry",
+                    "plugin": {"repo_path": "telemetry"},
+                    "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+                }
+            ],
+            "metrics": {
+                "cards": [
+                    {
+                        "id": "active-conversations",
+                        "type": "table",
+                        "title": "Active conversations",
+                        "query": {
+                            "key": "active_conversations",
+                            "stream_name": "telemetry",
+                        },
+                        "default_view": {"size": "tall", "max_rows": 10},
+                    },
+                    {
+                        "id": "conversations-by-worker",
+                        "type": "table",
+                        "title": "Conversations by worker type",
+                        "query": {
+                            "key": "conversations_by_worker",
+                            "stream_name": "telemetry",
+                            "headline_key": "conversation_count",
+                        },
+                        "default_view": {"size": "tall", "max_rows": 10},
+                    },
+                ]
+            },
+        },
+    )
+
+    response = await async_client.post(
+        FACTORY_SPEC,
+        json={
+            "name": "Table metrics factory",
+            "identifier": "table-metrics-factory",
+            "plugin": {
+                "source": str(repo),
+                "repo_path": factory.relative_to(repo).as_posix(),
+            },
+        },
+        headers=AUTH_HEADERS,
+    )
+
+    assert response.status_code == 201, response.text
+    cards = response.json()["factory"]["metric_cards"]
+    assert cards == [
+        {
+            "id": "active-conversations",
+            "type": "table",
+            "title": "Active conversations",
+            "query": {
+                "key": "active_conversations",
+                "stream_name": "telemetry",
+            },
+            "default_view": {"size": "tall", "max_rows": 10},
+        },
+        {
+            "id": "conversations-by-worker",
+            "type": "table",
+            "title": "Conversations by worker type",
+            "query": {
+                "key": "conversations_by_worker",
+                "stream_name": "telemetry",
+                "headline_key": "conversation_count",
+            },
+            "default_view": {"size": "tall", "max_rows": 10},
+        },
+    ]
+    stored = await async_session.get(
+        Factory, uuid.UUID(response.json()["factory"]["id"])
+    )
+    assert stored.outcome_keys["active_conversations"]["shape"] == "table.v1"
+    assert stored.outcome_keys["active_conversations"]["columns"] == TABLE_COLUMNS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("card", "expected_code"),
+    [
+        pytest.param(
+            {
+                "id": "wrong-shape",
+                "type": "table",
+                "title": "Wrong shape",
+                "query": {"key": "conversation_count", "stream_name": "telemetry"},
+            },
+            "metric_card_table_key_invalid",
+            id="non-table-key",
+        ),
+        pytest.param(
+            {
+                "id": "bad-stream",
+                "type": "table",
+                "title": "Bad stream",
+                "query": {"key": "active_conversations", "stream_name": "security"},
+            },
+            "metric_card_stream_unknown",
+            id="unknown-stream",
+        ),
+        pytest.param(
+            {
+                "id": "missing-headline",
+                "type": "table",
+                "title": "Missing headline",
+                "query": {
+                    "key": "active_conversations",
+                    "stream_name": "telemetry",
+                    "headline_key": "missing",
+                },
+            },
+            "metric_card_headline_key_unknown",
+            id="unknown-headline",
+        ),
+        pytest.param(
+            {
+                "id": "bad-headline",
+                "type": "table",
+                "title": "Bad headline",
+                "query": {
+                    "key": "active_conversations",
+                    "stream_name": "telemetry",
+                    "headline_key": "active_conversations",
+                },
+            },
+            "metric_card_headline_key_invalid",
+            id="non-numeric-headline",
+        ),
+        pytest.param(
+            {
+                "id": "bad-view",
+                "type": "table",
+                "title": "Bad view",
+                "query": {"key": "active_conversations", "stream_name": "telemetry"},
+                "default_view": {"max_rows": 21},
+            },
+            "factory_manifest_invalid",
+            id="invalid-view",
+        ),
+    ],
+)
+async def test_preflight_factory_spec_rejects_invalid_table_metric_cards(
+    tmp_path, card, expected_code
+):
+    repo = tmp_path / "table-metrics-preflight"
+    repo.mkdir()
+    _write_automation_plugin(
+        repo,
+        "telemetry",
+        runtime=_install_runtime(),
+        config_schema={"type": "object", "additionalProperties": False},
+        outcomes={
+            "stream_name": "telemetry",
+            "keys": {
+                "active_conversations": {
+                    "type": "json",
+                    "shape": "table.v1",
+                    "columns": TABLE_COLUMNS,
+                },
+                "conversation_count": {"type": "number"},
+            },
+        },
+    )
+    factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "inputs_schema": {"type": "object"},
+            "automations": [
+                {
+                    "id": "telemetry",
+                    "plugin": {"repo_path": "telemetry"},
+                    "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+                }
+            ],
+            "metrics": {"cards": [card]},
+        },
+    )
+
+    response = await preflight_factory_spec(
+        _preflight_request(
+            {"source": str(repo), "repo_path": factory.relative_to(repo).as_posix()}
+        ),
+        allow_local_sources=True,
+    )
+
+    assert response.valid is False
+    assert response.errors[0].code == expected_code
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_requires_stream_for_ambiguous_table_key(tmp_path):
+    repo = tmp_path / "table-metrics-ambiguous"
+    repo.mkdir()
+    table_key = {"type": "json", "shape": "table.v1", "columns": TABLE_COLUMNS}
+    for plugin, stream in (("first", "first-stream"), ("second", "second-stream")):
+        _write_automation_plugin(
+            repo,
+            plugin,
+            runtime=_install_runtime(),
+            config_schema={"type": "object", "additionalProperties": False},
+            outcomes={
+                "stream_name": stream,
+                "keys": {"active_conversations": table_key},
+            },
+        )
+    factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "inputs_schema": {"type": "object"},
+            "automations": [
+                {
+                    "id": plugin,
+                    "plugin": {"repo_path": plugin},
+                    "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+                }
+                for plugin in ("first", "second")
+            ],
+            "metrics": {
+                "cards": [
+                    {
+                        "id": "active-conversations",
+                        "type": "table",
+                        "title": "Active conversations",
+                        "query": {"key": "active_conversations"},
+                    }
+                ]
+            },
+        },
+    )
+
+    response = await preflight_factory_spec(
+        _preflight_request(
+            {"source": str(repo), "repo_path": factory.relative_to(repo).as_posix()}
+        ),
+        allow_local_sources=True,
+    )
+
+    assert response.valid is False
+    assert [error.code for error in response.errors] == ["metric_card_stream_required"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "metrics",
