@@ -920,9 +920,6 @@ def _factory_metrics_reference_errors(
     metrics: FactoryMetricsDefinition | None,
     automations: list[FactoryAutomationPreview],
 ) -> list[FactorySpecPreflightError]:
-    if metrics is None or not metrics.cards:
-        return []
-
     keys: dict[str, tuple[dict[str, Any], list[str]]] = {}
     stream_keys: set[tuple[str, str]] = set()
     errors: list[FactorySpecPreflightError] = []
@@ -937,6 +934,9 @@ def _factory_metrics_reference_errors(
             _record_metric_outcome_key(
                 keys, errors, factory_automation.id, outcome_key, definition
             )
+
+    if metrics is None or not metrics.cards:
+        return errors
 
     for index, card in enumerate(metrics.cards):
         query = card.query

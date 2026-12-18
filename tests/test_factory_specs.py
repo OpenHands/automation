@@ -1173,6 +1173,69 @@ async def test_preflight_factory_spec_rejects_metric_unknown_stream(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metrics",
+    [None, {"cards": []}],
+    ids=["without-metrics", "with-empty-cards"],
+)
+async def test_preflight_factory_spec_rejects_conflicting_outcome_keys_without_cards(
+    tmp_path, metrics
+):
+    repo = tmp_path / "outcome-conflict-preflight"
+    repo.mkdir()
+    for member, definition in (
+        ("first", {"type": "number"}),
+        ("second", {"type": "string"}),
+    ):
+        _write_automation_plugin(
+            repo,
+            member,
+            runtime=_install_runtime(),
+            config_schema={"type": "object", "additionalProperties": False},
+            outcomes={
+                "stream_name": f"{member}-stream",
+                "keys": {"shared_key": definition},
+            },
+        )
+    factory_definition = {
+        "schema_version": "openhands.factory.plugin.v1",
+        "inputs_schema": {"type": "object"},
+        "automations": [
+            {
+                "id": member,
+                "plugin": {"repo_path": member},
+                "trigger": {"type": "cron", "schedule": f"{index} 9 * * *"},
+            }
+            for index, member in enumerate(("first", "second"))
+        ],
+    }
+    if metrics is not None:
+        factory_definition["metrics"] = metrics
+    factory = _write_factory_plugin(repo, factory_definition)
+
+    response = await preflight_factory_spec(
+        _preflight_request(
+            {"source": str(repo), "repo_path": factory.relative_to(repo).as_posix()}
+        ),
+        allow_local_sources=True,
+    )
+
+    assert response.valid is False
+    assert [error.code for error in response.errors] == ["metric_outcome_key_conflict"]
+    error = response.errors[0]
+    details = " ".join((error.location, error.message, error.hint or ""))
+    assert "shared_key" in details
+    assert (
+        "factory.automations.first.plugin.automation.outcomes.keys.shared_key"
+        in details
+    )
+    assert (
+        "factory.automations.second.plugin.automation.outcomes.keys.shared_key"
+        in details
+    )
+
+
+@pytest.mark.asyncio
 async def test_generic_delete_rejects_factory_spec_automation(
     async_client, async_session, tmp_path, monkeypatch
 ):
