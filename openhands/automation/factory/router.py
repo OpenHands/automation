@@ -33,7 +33,6 @@ from openhands.automation.outcome_values import (
 from openhands.automation.schemas import (
     FactoryCreate,
     FactoryListResponse,
-    FactoryMetricCardResponse,
     FactoryResponse,
     FactorySpecMetadata,
     FactoryUpdate,
@@ -68,28 +67,16 @@ async def _count_live(session: AsyncSession, factory_id: uuid.UUID) -> int:
     )
 
 
-def _factory_spec_metadata(factory: Factory) -> FactorySpecMetadata | None:
-    if factory.spec_metadata is None:
-        return None
-    return FactorySpecMetadata.model_validate(factory.spec_metadata)
-
-
-def _factory_metric_cards(factory: Factory) -> list[FactoryMetricCardResponse]:
-    metadata = _factory_spec_metadata(factory)
-    if metadata is None or metadata.metrics is None:
-        return []
-    response_fields = {"id", "type", "title", "display", "default_view"}
-    return [
-        FactoryMetricCardResponse.model_validate(
-            card.model_dump(include=response_fields)
-        )
-        for card in metadata.metrics.cards
-    ]
-
-
 def factory_response(factory: Factory, automation_count: int) -> FactoryResponse:
     outcome_keys = OutcomeKeys.read(factory.outcome_keys)
-    spec_metadata = _factory_spec_metadata(factory)
+    spec_metadata = (
+        FactorySpecMetadata.model_validate(factory.spec_metadata)
+        if factory.spec_metadata is not None
+        else None
+    )
+    metric_cards = (
+        spec_metadata.metrics.cards if spec_metadata and spec_metadata.metrics else []
+    )
     return FactoryResponse(
         id=factory.id,
         name=factory.name,
@@ -99,7 +86,7 @@ def factory_response(factory: Factory, automation_count: int) -> FactoryResponse
         spec_managed=spec_metadata is not None,
         outcome_keys=outcome_keys.supported,
         unsupported_outcome_keys=outcome_keys.unsupported,
-        metric_cards=_factory_metric_cards(factory),
+        metric_cards=metric_cards,
         automation_count=automation_count,
         created_at=factory.created_at,
         updated_at=factory.updated_at,

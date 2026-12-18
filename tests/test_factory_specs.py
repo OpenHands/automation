@@ -1094,6 +1094,11 @@ async def test_install_factory_spec_registers_metric_outcome_keys_and_cards(
         "id": "merged-prs",
         "type": "metric",
         "title": "Merged PRs",
+        "query": {
+            "key": "merged_prs",
+            "stream_name": "code-review",
+            "operation": "sum",
+        },
         "display": {"format": "number", "unit": "PRs"},
         "default_view": {"headline": "window_total"},
     }

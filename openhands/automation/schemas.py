@@ -1630,22 +1630,6 @@ class FactoryMetricCardDefaultView(BaseModel):
     )
 
 
-class FactoryMetricCardResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: str = Field(
-        ..., min_length=1, max_length=64, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
-    )
-    type: Literal["metric"]
-    title: str = Field(..., min_length=1, max_length=120)
-    display: FactoryMetricCardDisplay | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    default_view: FactoryMetricCardDefaultView | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-
-
 class FactorySpecPluginMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1734,7 +1718,7 @@ class FactoryResponse(BaseModel):
             "Submits and aggregate reads on them are refused."
         ),
     )
-    metric_cards: list[FactoryMetricCardResponse] = Field(
+    metric_cards: list[FactorySpecMetricCardMetadata] = Field(
         default_factory=list,
         description=(
             "Installed factory metric card descriptors ordered by manifest order."
