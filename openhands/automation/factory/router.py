@@ -23,7 +23,11 @@ from openhands.automation.factory.spec_protection import (
     assert_direct_automation_edit_allowed,
     assert_direct_factory_edit_allowed,
 )
-from openhands.automation.models import Automation, AutomationOutcomeValue, Factory
+from openhands.automation.models import (
+    Automation,
+    AutomationOutcomeValue,
+    Factory as FactoryRow,
+)
 from openhands.automation.outcome_key_registry import OutcomeKeys
 from openhands.automation.outcome_values import (
     CURRENT_OUTCOME_CONTRACT,
@@ -31,9 +35,9 @@ from openhands.automation.outcome_values import (
     validate_outcome_key,
 )
 from openhands.automation.schemas import (
+    Factory,
     FactoryCreate,
     FactoryListResponse,
-    FactoryResponse,
     FactoryUpdate,
     OutcomeKeyDefinition,
 )
@@ -47,10 +51,10 @@ _require_manage_automations = require_permission("manage_automations")
 
 
 def _live_automation_count():
-    """Count of live automations, correlated to the outer Factory."""
+    """Count of live automations, correlated to the outer FactoryRow."""
     return (
         select(func.count(Automation.id))
-        .where(Automation.factory_id == Factory.id, Automation.deleted_at.is_(None))
+        .where(Automation.factory_id == FactoryRow.id, Automation.deleted_at.is_(None))
         .scalar_subquery()
     )
 
@@ -66,37 +70,22 @@ async def _count_live(session: AsyncSession, factory_id: uuid.UUID) -> int:
     )
 
 
-def factory_response(factory: Factory, automation_count: int) -> FactoryResponse:
-    outcome_keys = OutcomeKeys.read(factory.outcome_keys)
-    return FactoryResponse(
-        id=factory.id,
-        name=factory.name,
-        description=factory.description,
-        spec_identifier=factory.spec_identifier,
-        spec_metadata=factory.spec_metadata,
-        spec_managed=factory.spec_metadata is not None,
-        outcome_keys=outcome_keys.supported,
-        unsupported_outcome_keys=outcome_keys.unsupported,
-        automation_count=automation_count,
-        created_at=factory.created_at,
-        updated_at=factory.updated_at,
-    )
-
-
 async def get_org_factory(
     session: AsyncSession,
     org_id: uuid.UUID,
     factory_id: uuid.UUID,
     *,
     lock: Literal["update", "key_share"] | None = None,
-) -> Factory:
+) -> FactoryRow:
     """Fetch a factory of the caller's org by id, or raise 404.
 
     ``lock`` takes a row lock on PostgreSQL: ``"update"`` for a delete,
     ``"key_share"`` for an assignment. They conflict with each other, but
     ``"key_share"`` does not block a rename.
     """
-    query = select(Factory).where(Factory.org_id == org_id, Factory.id == factory_id)
+    query = select(FactoryRow).where(
+        FactoryRow.org_id == org_id, FactoryRow.id == factory_id
+    )
     if lock == "update" and not using_sqlite():
         query = query.with_for_update()
     elif lock == "key_share" and not using_sqlite():
@@ -134,7 +123,7 @@ async def factory_outcome_key_in_use(
     )
 
 
-def _outcome_keys(factory: Factory) -> dict[str, dict[str, Any]]:
+def _outcome_keys(factory: FactoryRow) -> dict[str, dict[str, Any]]:
     return dict(factory.outcome_keys or {})
 
 
@@ -232,10 +221,10 @@ async def lock_factory_for_assignment(
         return
     if using_sqlite():
         result = await session.execute(
-            update(Factory)
-            .where(Factory.org_id == org_id, Factory.id == factory_id)
-            .values(updated_at=Factory.updated_at)
-            .returning(Factory.id)
+            update(FactoryRow)
+            .where(FactoryRow.org_id == org_id, FactoryRow.id == factory_id)
+            .values(updated_at=FactoryRow.updated_at)
+            .returning(FactoryRow.id)
             .execution_options(synchronize_session=False)
         )
         if result.first() is None:
@@ -251,9 +240,9 @@ async def create_factory(
     data: FactoryCreate,
     user: AuthenticatedUser = Depends(_require_manage_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
-) -> FactoryResponse:
+) -> Factory:
     """Create a factory. A fresh install has none."""
-    factory = Factory(
+    factory = FactoryRow(
         org_id=user.org_id,
         name=data.name,
         outcome_keys={
@@ -264,7 +253,7 @@ async def create_factory(
     session.add(factory)
     await session.flush()
     await session.refresh(factory)
-    return factory_response(factory, 0)
+    return Factory.from_factory(factory, 0)
 
 
 @router.get("")
@@ -277,19 +266,21 @@ async def list_factories(
     """List the org's factories with their live automation counts."""
     total = (
         await session.scalar(
-            select(func.count(Factory.id)).where(Factory.org_id == user.org_id)
+            select(func.count(FactoryRow.id)).where(FactoryRow.org_id == user.org_id)
         )
         or 0
     )
     rows = await session.execute(
-        select(Factory, _live_automation_count())
-        .where(Factory.org_id == user.org_id)
-        .order_by(Factory.created_at.desc(), Factory.id.desc())
+        select(FactoryRow, _live_automation_count())
+        .where(FactoryRow.org_id == user.org_id)
+        .order_by(FactoryRow.created_at.desc(), FactoryRow.id.desc())
         .limit(limit)
         .offset(offset)
     )
     return FactoryListResponse(
-        factories=[factory_response(factory, count) for factory, count in rows.all()],
+        factories=[
+            Factory.from_factory(factory, count) for factory, count in rows.all()
+        ],
         total=total,
     )
 
@@ -299,11 +290,11 @@ async def get_factory(
     factory_id: uuid.UUID,
     user: AuthenticatedUser = Depends(_require_view_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
-) -> FactoryResponse:
+) -> Factory:
     """Get a factory."""
     factory = await get_org_factory(session, user.org_id, factory_id)
     count = await _count_live(session, factory.id)
-    return factory_response(factory, count)
+    return Factory.from_factory(factory, count)
 
 
 @router.patch("/{factory_id}")
@@ -312,7 +303,7 @@ async def rename_factory(
     data: FactoryUpdate,
     user: AuthenticatedUser = Depends(_require_manage_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
-) -> FactoryResponse:
+) -> Factory:
     """Rename a factory."""
     factory = await get_org_factory(session, user.org_id, factory_id)
     assert_direct_factory_edit_allowed(factory)
@@ -320,7 +311,7 @@ async def rename_factory(
     await session.flush()
     await session.refresh(factory)
     count = await _count_live(session, factory.id)
-    return factory_response(factory, count)
+    return Factory.from_factory(factory, count)
 
 
 @router.get("/{factory_id}/outcome-keys")
@@ -340,7 +331,7 @@ async def put_factory_outcome_key(
     data: OutcomeKeyDefinition,
     user: AuthenticatedUser = Depends(_require_manage_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
-) -> FactoryResponse:
+) -> Factory:
     _checked_outcome_key(key)
     factory = await get_org_factory(session, user.org_id, factory_id, lock="update")
     assert_direct_factory_edit_allowed(factory)
@@ -362,7 +353,7 @@ async def put_factory_outcome_key(
         await session.flush()
         await session.refresh(factory)
     count = await _count_live(session, factory.id)
-    return factory_response(factory, count)
+    return Factory.from_factory(factory, count)
 
 
 @router.delete(
@@ -423,14 +414,14 @@ async def delete_factory(
     # assignment cannot commit between the two. On PostgreSQL the row lock above
     # already holds assignments back, and this statement reads after it.
     deleted = await session.execute(
-        delete(Factory)
+        delete(FactoryRow)
         .where(
-            Factory.id == factory.id,
+            FactoryRow.id == factory.id,
             ~exists().where(
                 Automation.factory_id == factory.id, Automation.deleted_at.is_(None)
             ),
         )
-        .returning(Factory.id)
+        .returning(FactoryRow.id)
         .execution_options(synchronize_session=False)
     )
     if deleted.first() is None:

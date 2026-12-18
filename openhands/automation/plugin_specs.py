@@ -35,11 +35,15 @@ from pydantic import (
 )
 from referencing import Registry
 
+from openhands.automation.factory.metrics import AutomationOutcomeKeyDeclaration
 from openhands.automation.models import AutomationVisibility
 from openhands.automation.observability_associations import (
     validate_observability_associations as validate_observability_association_exprs,
 )
-from openhands.automation.outcome_values import validate_outcome_stream_name
+from openhands.automation.outcome_values import (
+    validate_outcome_key,
+    validate_outcome_stream_name,
+)
 from openhands.automation.schemas import (
     FACTORY_ID_DESCRIPTION,
     RUN_AS_USER_ID_DESCRIPTION,
@@ -386,11 +390,23 @@ class AutomationPluginOutcomes(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     stream_name: str
+    keys: dict[str, AutomationOutcomeKeyDeclaration] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
 
     @field_validator("stream_name")
     @classmethod
     def validate_stream_name(cls, value: str) -> str:
         return validate_outcome_stream_name(value)
+
+    @field_validator("keys")
+    @classmethod
+    def validate_keys(
+        cls, value: dict[str, AutomationOutcomeKeyDeclaration]
+    ) -> dict[str, AutomationOutcomeKeyDeclaration]:
+        for key in value:
+            validate_outcome_key(key)
+        return value
 
 
 class AutomationPluginDefinition(BaseModel):

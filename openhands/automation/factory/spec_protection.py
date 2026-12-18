@@ -6,10 +6,10 @@ from typing import Literal, NoReturn
 
 from fastapi import HTTPException, status
 
-from openhands.automation.models import Automation, Factory
+from openhands.automation.models import Automation, Factory as FactoryRow
 
 
-def is_factory_spec_managed_factory(factory: Factory) -> bool:
+def is_factory_spec_managed_factory(factory: FactoryRow) -> bool:
     return factory.spec_metadata is not None
 
 
@@ -38,6 +38,6 @@ def assert_direct_automation_edit_allowed(automation: Automation) -> None:
         _raise_factory_spec_conflict("automation")
 
 
-def assert_direct_factory_edit_allowed(factory: Factory) -> None:
+def assert_direct_factory_edit_allowed(factory: FactoryRow) -> None:
     if is_factory_spec_managed_factory(factory):
         _raise_factory_spec_conflict("factory")

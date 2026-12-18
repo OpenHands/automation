@@ -29,6 +29,11 @@ from pydantic import (
     model_validator,
 )
 
+from openhands.automation.factory.metrics import (
+    FactoryMetricsDefinition,
+    outcome_declarations_for_manifest,
+)
+from openhands.automation.outcome_values import OutcomeAggregation, check_aggregation
 from openhands.automation.plugin_specs import (
     _TRIGGER_ADAPTER,
     PLUGIN_AUTOMATION_KEY,
@@ -50,7 +55,12 @@ from openhands.automation.plugin_specs import (
     validate_plugin_source_allowed,
     validate_required_plugins,
 )
-from openhands.automation.schemas import AutomationResponse, FactoryResponse, Trigger
+from openhands.automation.schemas import (
+    AutomationResponse,
+    Factory,
+    OutcomeKeyDefinition,
+    Trigger,
+)
 from openhands.sdk.plugin import CheckedPlugin
 from openhands.sdk.plugin.strict_fetch import fetch_plugin_strict
 from openhands.sdk.secret import SecretValue
@@ -144,6 +154,7 @@ class FactoryPluginDefinition(_StrictModel):
     schema_version: Literal["openhands.factory.plugin.v1"]
     inputs_schema: dict[str, Any] = Field(default_factory=lambda: {"type": "object"})
     automations: list[FactoryAutomationSpec] = Field(min_length=1)
+    metrics: FactoryMetricsDefinition | None = None
 
     @model_validator(mode="after")
     def validate_inputs_schema(self) -> FactoryPluginDefinition:
@@ -267,7 +278,7 @@ class FactoryAutomationPreview(_StrictModel):
 class FactorySpecInstallResponse(_StrictModel):
     """Installed spec-managed factory and materialized factory automations."""
 
-    factory: FactoryResponse
+    factory: Factory
     automations: list[AutomationResponse]
 
 
@@ -855,6 +866,133 @@ def _factory_automation_list_errors(
     return errors
 
 
+def _metric_operation_error(
+    key: str, definition: dict[str, Any], operation: OutcomeAggregation
+) -> str | None:
+    try:
+        typed = OutcomeKeyDefinition.model_validate(definition)
+        check_aggregation(
+            key,
+            typed.value_type,
+            typed.kind,
+            typed.reporting,
+            operation,
+        )
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
+def _record_metric_outcome_key(
+    keys: dict[str, tuple[dict[str, Any], list[str]]],
+    errors: list[FactorySpecPreflightError],
+    factory_automation_key: str,
+    outcome_key: str,
+    definition: dict[str, Any],
+) -> None:
+    location = (
+        f"factory.automations.{factory_automation_key}.plugin.automation."
+        f"outcomes.keys.{outcome_key}"
+    )
+    existing = keys.get(outcome_key)
+    if existing is None:
+        keys[outcome_key] = (definition, [location])
+        return
+    if existing[0] == definition:
+        existing[1].append(location)
+        return
+    errors.append(
+        FactorySpecPreflightError(
+            code="metric_outcome_key_conflict",
+            location=location,
+            message=(
+                f"Outcome key `{outcome_key}` is declared with conflicting definitions."
+            ),
+            hint=(
+                "Use the same outcome-key definition in every factory automation "
+                "that writes this key. Other declaration: " + ", ".join(existing[1])
+            ),
+        )
+    )
+
+
+def _factory_metrics_reference_errors(
+    metrics: FactoryMetricsDefinition | None,
+    automations: list[FactoryAutomationPreview],
+) -> list[FactorySpecPreflightError]:
+    if metrics is None or not metrics.cards:
+        return []
+
+    keys: dict[str, tuple[dict[str, Any], list[str]]] = {}
+    stream_keys: set[tuple[str, str]] = set()
+    errors: list[FactorySpecPreflightError] = []
+    for factory_automation in automations:
+        declarations = outcome_declarations_for_manifest(factory_automation.manifest)
+        outcomes = factory_automation.manifest.outcomes
+        if outcomes is not None:
+            stream_keys.update(
+                (outcomes.stream_name, outcome_key) for outcome_key in declarations
+            )
+        for outcome_key, definition in declarations.items():
+            _record_metric_outcome_key(
+                keys, errors, factory_automation.id, outcome_key, definition
+            )
+
+    for index, card in enumerate(metrics.cards):
+        query = card.query
+        location = f"factory.metrics.cards.{index}.query"
+        registered = keys.get(query.key)
+        if registered is None:
+            errors.append(
+                FactorySpecPreflightError(
+                    code="metric_card_outcome_key_unknown",
+                    location=f"{location}.key",
+                    message=(
+                        f"Metric card `{card.id}` references outcome key "
+                        f"`{query.key}`, but no factory automation declares it."
+                    ),
+                    hint=(
+                        "Declare the key under automation.outcomes.keys in the "
+                        "member automation plugin that writes it."
+                    ),
+                )
+            )
+            continue
+        definition = registered[0]
+        if (
+            query.stream_name is not None
+            and (query.stream_name, query.key) not in stream_keys
+        ):
+            errors.append(
+                FactorySpecPreflightError(
+                    code="metric_card_stream_unknown",
+                    location=f"{location}.stream_name",
+                    message=(
+                        f"Metric card `{card.id}` references stream "
+                        f"`{query.stream_name}` for key `{query.key}`, but no "
+                        "factory automation declares that pair."
+                    ),
+                    hint=(
+                        "Use a stream_name from the automation.outcomes block that "
+                        "declares this key, or omit stream_name to read all streams."
+                    ),
+                )
+            )
+        if message := _metric_operation_error(query.key, definition, query.operation):
+            errors.append(
+                FactorySpecPreflightError(
+                    code="metric_card_operation_unsupported",
+                    location=f"{location}.operation",
+                    message=f"Metric card `{card.id}` is invalid: {message}.",
+                    hint=(
+                        "Choose an operation compatible with the declared outcome "
+                        "key type."
+                    ),
+                )
+            )
+    return errors
+
+
 async def _approved_secrets(
     sources: list[AutomationPluginSource],
     approved: Collection[str],
@@ -1007,6 +1145,9 @@ async def _fill_response(
                 )
             else:
                 response.automations.append(preview)
+        response.errors += _factory_metrics_reference_errors(
+            manifest.metrics, response.automations
+        )
 
 
 async def preflight_factory_spec(

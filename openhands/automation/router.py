@@ -38,10 +38,11 @@ from openhands.automation.auth import (
 from openhands.automation.backends import get_backend
 from openhands.automation.config import get_config
 from openhands.automation.db import get_session, using_sqlite
+from openhands.automation.factory.metrics import collect_factory_outcome_keys
 from openhands.automation.factory.router import (
     authorize_factory_change,
     authorize_factory_for_create,
-    factory_response,
+    factory_outcome_key_in_use,
     get_org_factory,
     lock_factory_for_assignment,
     reject_factory_conflict,
@@ -78,7 +79,7 @@ from openhands.automation.models import (
     AutomationRunStatus,
     AutomationState as ModelAutomationState,
     AutomationVisibility,
-    Factory,
+    Factory as FactoryRow,
 )
 from openhands.automation.observability import (
     add_event,
@@ -123,6 +124,12 @@ from openhands.automation.schemas import (
     ChangeRunAsRequest,
     CreateAutomationRequest,
     EventTrigger,
+    Factory,
+    FactorySpecAutomationMetadata,
+    FactorySpecAutomationPluginMetadata,
+    FactorySpecMetadata,
+    FactorySpecMetricsMetadata,
+    FactorySpecPluginMetadata,
     RunCompleteRequest,
     RunPhaseRequest,
     UpdateAutomationRequest,
@@ -600,12 +607,12 @@ async def _installed_factory_spec(
     user: AuthenticatedUser,
     identifier: str,
     plugin: FactoryPluginPreview,
-) -> Factory | None:
+) -> FactoryRow | None:
     """The factory already installed as ``identifier``, if any; 409 if it came
     from another plugin or commit."""
     existing = await session.scalar(
-        select(Factory).where(
-            Factory.org_id == user.org_id, Factory.spec_identifier == identifier
+        select(FactoryRow).where(
+            FactoryRow.org_id == user.org_id, FactoryRow.spec_identifier == identifier
         )
     )
     if existing is None:
@@ -635,7 +642,7 @@ async def _installed_factory_spec(
 
 
 async def _factory_spec_install_response(
-    session: AsyncSession, factory: Factory
+    session: AsyncSession, factory: FactoryRow
 ) -> FactorySpecInstallResponse:
     automations = (
         await session.scalars(
@@ -645,51 +652,64 @@ async def _factory_spec_install_response(
         )
     ).all()
     return FactorySpecInstallResponse(
-        factory=factory_response(factory, len(automations)),
+        factory=Factory.from_factory(factory, len(automations)),
         automations=[AutomationResponse.model_validate(auto) for auto in automations],
     )
 
 
-def _factory_plugin_provenance(
+def _factory_metrics_metadata(
     preflight: FactorySpecPreflightResponse,
-) -> dict[str, Any]:
+) -> FactorySpecMetricsMetadata | None:
     assert preflight.factory is not None
-    return preflight.factory.model_dump(
-        include={"source", "repo_path", "requested_ref", "resolved_ref"}
+    metrics = preflight.factory.manifest.metrics
+    if metrics is None:
+        return None
+    return FactorySpecMetricsMetadata.model_validate(
+        metrics.model_dump(mode="json", exclude_none=True)
     )
 
 
-def _factory_automation_provenance(
-    member: FactoryAutomationPreview, config_template: Any
-) -> dict[str, Any]:
-    """Factory provenance recorded on the factory and automation row."""
-    return {
-        "plugin": member.plugin.model_dump(),
-        "config_template": config_template,
-        "config": member.config,
-    }
+async def _apply_factory_spec_outcome_keys(
+    session: AsyncSession,
+    factory: FactoryRow,
+    outcome_keys: dict[str, dict[str, Any]],
+) -> None:
+    current = dict(factory.outcome_keys or {})
+    for key, definition in outcome_keys.items():
+        if current.get(key) == definition:
+            continue
+        key_changed_after_use = key in current and await factory_outcome_key_in_use(
+            session, factory.id, key
+        )
+        if key_changed_after_use:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                detail=f"Outcome key {key!r} is already in use",
+            )
+        current[key] = definition
+    factory.outcome_keys = current
 
 
 def _factory_spec_automation_metadata(
     *,
     factory_id: uuid.UUID,
     identifier: str,
-    factory_plugin: dict[str, Any],
-    member: FactoryAutomationPreview,
+    factory_plugin: FactorySpecPluginMetadata,
+    factory_automation: FactoryAutomationPreview,
     provenance: dict[str, Any],
     trigger: Any,
 ) -> dict[str, Any]:
     return {
         "kind": "factory_spec_automation",
         "identifier": identifier,
-        "factory_automation_key": member.id,
+        "factory_automation_key": factory_automation.id,
         "factory_id": str(factory_id),
-        "factory_plugin": factory_plugin,
+        "factory_plugin": factory_plugin.model_dump(mode="json", exclude_none=True),
         **provenance,
         "trigger": trigger.model_dump(),
-        "manifest": member.manifest.model_dump(mode="json"),
+        "manifest": factory_automation.manifest.model_dump(mode="json"),
         # Compared by the next update preview, in the form preflight returns.
-        "runtime": member.runtime.model_dump(mode="json"),
+        "runtime": factory_automation.runtime.model_dump(mode="json"),
     }
 
 
@@ -814,7 +834,7 @@ async def _get_spec_managed_factory(
     factory_id: uuid.UUID,
     *,
     lock: bool = False,
-) -> Factory:
+) -> FactoryRow:
     """The spec-managed factory, or 404. ``lock`` holds back other writers to
     it until the transaction ends: a row lock on PostgreSQL, and on SQLite,
     which has none, its single write lock."""
@@ -832,7 +852,7 @@ async def _get_spec_managed_factory(
 
 
 async def _factory_spec_managed_automations(
-    session: AsyncSession, factory: Factory
+    session: AsyncSession, factory: FactoryRow
 ) -> list[Automation]:
     rows = await session.scalars(
         select(Automation)
@@ -858,7 +878,7 @@ def _by_factory_automation_key(automations: list[Automation]) -> dict[str, Autom
 
 
 async def _preflight_factory_spec_update(
-    factory: Factory,
+    factory: FactoryRow,
     body: FactorySpecUpdateRequest,
     request: Request,
     user: AuthenticatedUser,
@@ -1195,14 +1215,18 @@ async def update_factory_spec_instance(
     )
 
     identifier = factory.spec_identifier or str(factory.id)
-    factory_plugin = _factory_plugin_provenance(preflight)
+    factory_plugin = FactorySpecPluginMetadata.model_validate(
+        preflight.factory.model_dump(
+            include={"source", "repo_path", "requested_ref", "resolved_ref"}
+        )
+    )
     templates = {
         automation.id: automation.config_template
         for automation in preflight.factory.manifest.automations
     }
     target_by_id = {automation.id: automation for automation in preflight.automations}
     touched: list[Automation] = []
-    factory_automations: list[dict[str, Any]] = []
+    factory_automations: list[FactorySpecAutomationMetadata] = []
     for change in preview.changes:
         automation = current_by_id.get(change.factory_automation_key)
         if automation is not None and (
@@ -1215,12 +1239,19 @@ async def update_factory_spec_instance(
         if target is None:
             continue
         runtime_fields, trigger, keep_alive = prepared[target.id]
-        provenance = _factory_automation_provenance(target, templates[target.id])
+        target_plugin = FactorySpecAutomationPluginMetadata.model_validate(
+            target.plugin.model_dump()
+        )
+        provenance = {
+            "plugin": target_plugin.model_dump(mode="json", exclude_none=True),
+            "config_template": templates[target.id],
+            "config": target.config,
+        }
         metadata = _factory_spec_automation_metadata(
             factory_id=factory.id,
             identifier=identifier,
             factory_plugin=factory_plugin,
-            member=target,
+            factory_automation=target,
             provenance=provenance,
             trigger=trigger,
         )
@@ -1247,21 +1278,30 @@ async def update_factory_spec_instance(
             automation.factory_spec_metadata = metadata
         touched.append(automation)
         factory_automations.append(
-            {
-                "factory_automation_key": target.id,
-                "automation_id": str(automation.id),
-                **provenance,
-            }
+            FactorySpecAutomationMetadata(
+                factory_automation_key=target.id,
+                automation_id=automation.id,
+                plugin=target_plugin,
+                config_template=templates[target.id],
+                config=target.config,
+            )
         )
 
     factory.description = preflight.factory.description
-    factory.spec_metadata = {
-        **(factory.spec_metadata or {}),
-        "factory_plugin": factory_plugin,
-        "inputs": preflight.inputs,
-        "manifest": preflight.factory.manifest.model_dump(mode="json"),
-        "automations": factory_automations,
-    }
+    await _apply_factory_spec_outcome_keys(
+        session, factory, collect_factory_outcome_keys(preflight.automations)
+    )
+    metrics = _factory_metrics_metadata(preflight)
+    spec_metadata = FactorySpecMetadata(
+        kind="factory_spec",
+        identifier=identifier,
+        factory_plugin=factory_plugin,
+        inputs=preflight.inputs,
+        manifest=preflight.factory.manifest.model_dump(mode="json"),
+        automations=factory_automations,
+        metrics=metrics,
+    )
+    factory.spec_metadata = spec_metadata.model_dump(mode="json", exclude_none=True)
     await session.flush()
     for automation in touched:
         await mark_git_sync_dirty(session, automation)
@@ -1301,8 +1341,8 @@ async def delete_factory_spec_instance(
         automation.factory_id = None
     await session.flush()
     await session.execute(
-        delete(Factory)
-        .where(Factory.id == factory.id)
+        delete(FactoryRow)
+        .where(FactoryRow.id == factory.id)
         .execution_options(synchronize_session=False)
     )
     await session.flush()
@@ -1353,14 +1393,18 @@ async def install_factory_spec(
         response.status_code = status.HTTP_200_OK
         return await _factory_spec_install_response(session, existing)
 
-    factory_plugin = _factory_plugin_provenance(preflight)
+    factory_plugin = FactorySpecPluginMetadata.model_validate(
+        preflight.factory.model_dump(
+            include={"source", "repo_path", "requested_ref", "resolved_ref"}
+        )
+    )
     templates = {
         automation.id: automation.config_template
         for automation in plugin.manifest.automations
     }
     factory_id = uuid.uuid4()
     automations: list[Automation] = []
-    factory_automations: list[dict[str, Any]] = []
+    factory_automations: list[FactorySpecAutomationMetadata] = []
     for factory_automation in preflight.automations:
         (
             runtime_fields,
@@ -1372,9 +1416,16 @@ async def install_factory_spec(
             user=user,
             session=session,
         )
-        provenance = _factory_automation_provenance(
-            factory_automation, templates[factory_automation.id]
+        factory_automation_plugin = FactorySpecAutomationPluginMetadata.model_validate(
+            factory_automation.plugin.model_dump()
         )
+        provenance = {
+            "plugin": factory_automation_plugin.model_dump(
+                mode="json", exclude_none=True
+            ),
+            "config_template": templates[factory_automation.id],
+            "config": factory_automation.config,
+        }
         automation = _factory_spec_managed_automation(
             request,
             user,
@@ -1387,34 +1438,40 @@ async def install_factory_spec(
                 factory_id=factory_id,
                 identifier=body.identifier,
                 factory_plugin=factory_plugin,
-                member=factory_automation,
+                factory_automation=factory_automation,
                 provenance=provenance,
                 trigger=trigger,
             ),
         )
         automations.append(automation)
         factory_automations.append(
-            {
-                "factory_automation_key": factory_automation.id,
-                "automation_id": str(automation.id),
-                **provenance,
-            }
+            FactorySpecAutomationMetadata(
+                factory_automation_key=factory_automation.id,
+                automation_id=automation.id,
+                plugin=factory_automation_plugin,
+                config_template=templates[factory_automation.id],
+                config=factory_automation.config,
+            )
         )
 
-    factory = Factory(
+    metrics = _factory_metrics_metadata(preflight)
+    spec_metadata = FactorySpecMetadata(
+        kind="factory_spec",
+        identifier=body.identifier,
+        factory_plugin=factory_plugin,
+        inputs=preflight.inputs,
+        manifest=plugin.manifest.model_dump(mode="json"),
+        automations=factory_automations,
+        metrics=metrics,
+    )
+    factory = FactoryRow(
         id=factory_id,
         org_id=user.org_id,
         name=body.name,
         description=preflight.factory.description,
         spec_identifier=body.identifier,
-        spec_metadata={
-            "kind": "factory_spec",
-            "identifier": body.identifier,
-            "factory_plugin": factory_plugin,
-            "inputs": preflight.inputs,
-            "manifest": plugin.manifest.model_dump(mode="json"),
-            "automations": factory_automations,
-        },
+        outcome_keys=collect_factory_outcome_keys(preflight.automations),
+        spec_metadata=spec_metadata.model_dump(mode="json", exclude_none=True),
     )
     session.add(factory)
     try:

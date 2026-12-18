@@ -1017,6 +1017,162 @@ async def test_install_factory_spec_stores_factory_description_markdown(
 
 
 @pytest.mark.asyncio
+async def test_install_factory_spec_registers_metric_outcome_keys_and_cards(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    repo = tmp_path / "metrics-install"
+    repo.mkdir()
+    _write_automation_plugin(
+        repo,
+        "reviewer",
+        runtime=_install_runtime(),
+        config_schema={"type": "object", "additionalProperties": False},
+        outcomes={
+            "stream_name": "code-review",
+            "keys": {
+                "merged_prs": {
+                    "type": "number",
+                    "kind": "flow",
+                    "reporting": "events",
+                }
+            },
+        },
+    )
+    factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "inputs_schema": {"type": "object"},
+            "automations": [
+                {
+                    "id": "reviewer",
+                    "plugin": {"repo_path": "reviewer"},
+                    "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+                }
+            ],
+            "metrics": {
+                "cards": [
+                    {
+                        "id": "merged-prs",
+                        "type": "metric",
+                        "title": "Merged PRs",
+                        "query": {
+                            "key": "merged_prs",
+                            "stream_name": "code-review",
+                            "operation": "sum",
+                        },
+                        "display": {"format": "number", "unit": "PRs"},
+                        "default_view": {"headline": "window_total"},
+                    }
+                ]
+            },
+        },
+    )
+    response = await async_client.post(
+        FACTORY_SPEC,
+        json={
+            "name": "Metrics factory",
+            "identifier": "metrics-factory",
+            "plugin": {
+                "source": str(repo),
+                "repo_path": factory.relative_to(repo).as_posix(),
+            },
+        },
+        headers=AUTH_HEADERS,
+    )
+
+    assert response.status_code == 201, response.text
+    payload = response.json()
+    assert payload["factory"]["outcome_keys"]["merged_prs"]["type"] == "number"
+    assert (
+        payload["factory"]["spec_metadata"]["metrics"]["cards"][0]["id"] == "merged-prs"
+    )
+    expected_card = {
+        "id": "merged-prs",
+        "type": "metric",
+        "title": "Merged PRs",
+        "query": {
+            "key": "merged_prs",
+            "stream_name": "code-review",
+            "operation": "sum",
+        },
+        "display": {"format": "number", "unit": "PRs"},
+        "default_view": {"headline": "window_total"},
+    }
+    assert payload["factory"]["metric_cards"] == [expected_card]
+    fetched = await async_client.get(
+        f"{BASE}/factories/{payload['factory']['id']}", headers=AUTH_HEADERS
+    )
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["metric_cards"] == [expected_card]
+    stored = await async_session.get(Factory, uuid.UUID(payload["factory"]["id"]))
+    assert stored.outcome_keys == {"merged_prs": {"type": "number", "contract": 1}}
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_rejects_metric_unknown_stream(tmp_path):
+    repo = tmp_path / "metrics-preflight"
+    repo.mkdir()
+    _write_automation_plugin(
+        repo,
+        "reviewer",
+        runtime=_install_runtime(),
+        config_schema={"type": "object", "additionalProperties": False},
+        outcomes={
+            "stream_name": "code-review",
+            "keys": {
+                "merged_prs": {
+                    "type": "number",
+                    "kind": "flow",
+                    "reporting": "events",
+                }
+            },
+        },
+    )
+    factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "inputs_schema": {"type": "object"},
+            "automations": [
+                {
+                    "id": "reviewer",
+                    "plugin": {"repo_path": "reviewer"},
+                    "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+                }
+            ],
+            "metrics": {
+                "cards": [
+                    {
+                        "id": "merged-prs",
+                        "type": "metric",
+                        "title": "Merged PRs",
+                        "query": {
+                            "key": "merged_prs",
+                            "stream_name": "security-review",
+                            "operation": "sum",
+                        },
+                    }
+                ]
+            },
+        },
+    )
+
+    response = await preflight_factory_spec(
+        _preflight_request(
+            {"source": str(repo), "repo_path": factory.relative_to(repo).as_posix()}
+        ),
+        allow_local_sources=True,
+    )
+
+    assert response.valid is False
+    assert [error.code for error in response.errors] == ["metric_card_stream_unknown"]
+
+
+@pytest.mark.asyncio
 async def test_generic_delete_rejects_factory_spec_automation(
     async_client, async_session, tmp_path, monkeypatch
 ):

@@ -5,7 +5,7 @@ import re
 import uuid
 import warnings
 from enum import StrEnum
-from typing import Annotated, Any, Final, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -36,6 +36,7 @@ from openhands.automation.outcome_parsers import (
 from openhands.automation.outcome_shapes import TableColumn, check_table_columns
 from openhands.automation.outcome_values import (
     MAX_OUTCOME_KEYS,
+    OutcomeAggregation,
     OutcomeGrain,
     OutcomeKind,
     OutcomeReporting,
@@ -70,6 +71,10 @@ from openhands.automation.utils.timeout import (
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.workspace import RepoSource
+
+
+if TYPE_CHECKING:
+    from openhands.automation.models import Factory as FactoryRow
 
 
 # Allowed URI schemes for tarball_path (includes internal upload scheme)
@@ -1589,12 +1594,125 @@ class FactoryUpdate(BaseModel):
         return stripped
 
 
-class FactoryResponse(BaseModel):
+class FactoryMetricCardDisplay(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    format: Literal["number", "currency", "percent", "duration"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    unit: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    precision: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    currency: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+class FactoryMetricCardDefaultView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    size: Literal["small", "medium", "large", "full"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    chart: Literal["none", "sparkline"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    window: Literal["24h", "7d", "30d", "all"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    group_by: Literal["none", "hour", "day", "week"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    headline: Literal["window_total", "rate", "last"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    per: Literal["hour", "day", "week"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    rate_of: OutcomeAggregation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    compare: Literal["previous_window"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class FactorySpecPluginMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: str
+    repo_path: str | None = None
+    requested_ref: str | None = None
+    resolved_ref: str | None = None
+
+
+class FactorySpecAutomationPluginMetadata(FactorySpecPluginMetadata):
+    same_repository: bool = False
+
+
+class FactorySpecAutomationMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    factory_automation_key: str
+    automation_id: uuid.UUID
+    plugin: FactorySpecAutomationPluginMetadata
+    config_template: dict[str, Any] = Field(default_factory=dict)
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class FactorySpecMetricCardQueryMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str
+    stream_name: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    operation: OutcomeAggregation
+
+
+class FactorySpecMetricCardMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(
+        ..., min_length=1, max_length=64, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
+    )
+    type: Literal["metric"]
+    title: str = Field(..., min_length=1, max_length=120)
+    description: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    query: FactorySpecMetricCardQueryMetadata
+    display: FactoryMetricCardDisplay | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    default_view: FactoryMetricCardDefaultView | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class FactorySpecMetricsMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cards: list[FactorySpecMetricCardMetadata] = Field(default_factory=list)
+
+
+class FactorySpecMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["factory_spec"]
+    identifier: str
+    factory_plugin: FactorySpecPluginMetadata
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    manifest: dict[str, Any]
+    automations: list[FactorySpecAutomationMetadata] = Field(default_factory=list)
+    metrics: FactorySpecMetricsMetadata | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class Factory(BaseModel):
     id: uuid.UUID
     name: str
     description: str | None = None
     spec_identifier: str | None = None
-    spec_metadata: dict[str, Any] | None = None
+    spec_metadata: FactorySpecMetadata | None = None
     spec_managed: bool = False
     outcome_keys: dict[str, OutcomeKeyDefinition] = Field(default_factory=dict)
     unsupported_outcome_keys: list[UnsupportedOutcomeKey] = Field(
@@ -1604,15 +1722,54 @@ class FactoryResponse(BaseModel):
             "Submits and aggregate reads on them are refused."
         ),
     )
+    metric_cards: list[FactorySpecMetricCardMetadata] = Field(
+        default_factory=list,
+        description=(
+            "Installed factory metric card descriptors ordered by manifest order."
+        ),
+    )
     automation_count: int = Field(
         ..., description="Live (not soft-deleted) automations in this factory"
     )
     created_at: UtcDatetime
     updated_at: UtcDatetime
 
+    @classmethod
+    def from_factory(cls, factory: "FactoryRow", automation_count: int) -> Self:
+        from openhands.automation.outcome_key_registry import OutcomeKeys
+
+        outcome_keys = OutcomeKeys.read(factory.outcome_keys)
+        spec_metadata = (
+            FactorySpecMetadata.model_validate(factory.spec_metadata)
+            if factory.spec_metadata is not None
+            else None
+        )
+        metric_cards = (
+            spec_metadata.metrics.cards
+            if spec_metadata and spec_metadata.metrics
+            else []
+        )
+        return cls(
+            id=factory.id,
+            name=factory.name,
+            description=factory.description,
+            spec_identifier=factory.spec_identifier,
+            spec_metadata=spec_metadata,
+            spec_managed=spec_metadata is not None,
+            outcome_keys=outcome_keys.supported,
+            unsupported_outcome_keys=outcome_keys.unsupported,
+            metric_cards=metric_cards,
+            automation_count=automation_count,
+            created_at=factory.created_at,
+            updated_at=factory.updated_at,
+        )
+
+
+FactoryResponse = Factory
+
 
 class FactoryListResponse(BaseModel):
-    factories: list[FactoryResponse]
+    factories: list[Factory]
     total: int
 
 
