@@ -294,6 +294,37 @@ async def test_a_dedupe_key_is_scoped_to_each_key_of_the_submission(
     assert second.json() == {"stored": 0, "duplicates": 2}
 
 
+async def test_a_dedupe_key_ignores_dimensions_and_an_unset_one_never_collides(
+    async_client, world
+):
+    factory, automation, _ = world
+    first = await submit(
+        async_client,
+        automation,
+        payload={"lines": 4},
+        dedupe_key="pr-1",
+        dimensions={"repo": "a"},
+    )
+    assert first.json() == {"stored": 1, "duplicates": 0}
+    other_repo = await submit(
+        async_client,
+        automation,
+        payload={"lines": 8},
+        dedupe_key="pr-1",
+        dimensions={"repo": "b"},
+    )
+    assert other_repo.json() == {"stored": 0, "duplicates": 1}
+    for _ in range(2):
+        unkeyed = await submit(async_client, automation, payload={"lines": 1})
+        assert unkeyed.json() == {"stored": 1, "duplicates": 0}
+
+    listed = await async_client.get(
+        f"{FACTORIES}/{factory.id}/outcomes/values", params={"key": "lines"}
+    )
+    assert listed.json()["total"] == 3
+    assert (await aggregate(async_client, factory, "lines"))["value"] == 6
+
+
 async def test_the_registry_checks_semantics_and_protects_keys_in_use(
     async_client, world
 ):
