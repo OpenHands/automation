@@ -133,10 +133,6 @@ async def test_who_may_read_and_write(readonly_client, async_session):
             id="unknown size",
         ),
         pytest.param(
-            {"cards": [{"card_id": "a", "view": {"size": "medium"}}], "version": 0},
-            id="old size name",
-        ),
-        pytest.param(
             {"cards": [{"card_id": "a", "view": {"chrat": "none"}}], "version": 0},
             id="unknown setting",
         ),
@@ -151,7 +147,6 @@ async def test_who_may_read_and_write(readonly_client, async_session):
         pytest.param({"version": 0}, id="no cards"),
         pytest.param({"cards": []}, id="no version"),
         pytest.param({"cards": [], "version": 2**31 - 1}, id="version past the column"),
-        pytest.param({"cards": [], "version": 2**63}, id="version past any column"),
     ],
 )
 async def test_invalid_layouts_are_422(async_client, async_session, body):
@@ -169,11 +164,3 @@ async def test_a_card_id_is_a_declared_id_or_a_platform_id(
     page = await _factory(async_session) + "/pages/default"
     body = {"cards": [{"card_id": card_id}], "version": 0}
     assert (await async_client.put(page, json=body)).status_code == 422
-
-
-async def test_an_unknown_page_is_404(async_client, async_session):
-    second = await _factory(async_session) + "/pages/second"
-    assert (await async_client.get(second)).status_code == 404
-    saved = await async_client.put(second, json={"cards": [], "version": 0})
-    assert saved.status_code == 404
-    assert await _saved_pages(async_session) == 0

@@ -1817,14 +1817,14 @@ class FactoryPageUpdate(BaseModel):
 
 
 class FactoryPage(BaseModel):
-    """A page and its saved layout. ``cards`` is null until someone saves one.
+    """The factory's page. ``cards`` is null until someone saves a layout.
 
     The placements are returned as stored, so a setting this release no longer
     knows does not fail the read. The caller skips what it cannot draw.
     """
 
-    id: str
-    name: str
+    id: str = "default"
+    name: str = "Default"
     cards: list[dict[str, Any]] | None
     version: int = Field(..., description="0 until the first save")
 

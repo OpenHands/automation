@@ -24,7 +24,7 @@ MANAGE_ONLY_ROUTES = {
     ("DELETE", "/api/automation/v1/factories/{factory_id}"),
     ("PUT", "/api/automation/v1/factories/{factory_id}/outcome-keys/{key}"),
     ("DELETE", "/api/automation/v1/factories/{factory_id}/outcome-keys/{key}"),
-    ("PUT", "/api/automation/v1/factories/{factory_id}/pages/{page_id}"),
+    ("PUT", "/api/automation/v1/factories/{factory_id}/pages/default"),
     ("PUT", "/api/automation/v1/git-sync/config"),
     ("POST", "/api/automation/v1/git-sync/check"),
     ("POST", "/api/automation/v1/git-sync/sync"),
