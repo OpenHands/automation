@@ -7,7 +7,7 @@ import json
 import uuid
 from collections.abc import Iterable
 from datetime import timedelta
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
@@ -34,17 +34,15 @@ from openhands.automation.outcome_values import (
     validate_outcome_key,
     validate_outcome_stream_name,
 )
-from openhands.automation.schemas import OutcomeKeyDefinition
+from openhands.automation.schemas import FactorySpecMetadata, OutcomeKeyDefinition
 from openhands.automation.utils import utcnow
 from openhands.automation.utils.time import UtcDatetime
 from openhands.automation.utils.visibility import visible_to
 
 
 CARD_ID_PATTERN = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
-METRIC_CARD_STREAM_POLL_SECONDS = 1.0
 
 router = APIRouter(prefix="/v1/factories", tags=["Factory metrics"])
-_require_view_automations = require_permission("view_automations")
 
 
 class AutomationOutcomeKeyDeclaration(OutcomeKeyDefinition):
@@ -243,12 +241,21 @@ def _resolve_window(label: str) -> MetricWindow:
     return MetricWindow(label=label, since=since, until=until)
 
 
+def _factory_spec_metadata(factory: Factory) -> FactorySpecMetadata | None:
+    if factory.spec_metadata is None:
+        return None
+    return FactorySpecMetadata.model_validate(factory.spec_metadata)
+
+
 def _stored_metrics(factory: Factory) -> FactoryMetricsDefinition:
-    metadata = factory.spec_metadata or {}
-    raw = metadata.get("metrics")
-    if raw is None:
-        manifest = metadata.get("manifest") if isinstance(metadata, dict) else None
-        raw = manifest.get("metrics") if isinstance(manifest, dict) else None
+    metadata = _factory_spec_metadata(factory)
+    if metadata is None:
+        return FactoryMetricsDefinition()
+    if metadata.metrics is not None:
+        return FactoryMetricsDefinition.model_validate(
+            metadata.metrics.model_dump(mode="json")
+        )
+    raw = metadata.manifest.get("metrics")
     if raw is None:
         return FactoryMetricsDefinition()
     return FactoryMetricsDefinition.model_validate(raw)
@@ -447,6 +454,7 @@ async def stream_factory_page_card_reads(
     is_disconnected,
 ):
     previous: dict[str, str] = {}
+    poll_seconds = get_config().service.metric_card_stream_poll_seconds
     while not await is_disconnected():
         response = await _read_once_with_factories(
             session_factory=session_factory,
@@ -460,7 +468,7 @@ async def stream_factory_page_card_reads(
             if previous.get(entry.card_id) != fingerprint:
                 previous[entry.card_id] = fingerprint
                 yield _sse_card(entry)
-        await asyncio.sleep(METRIC_CARD_STREAM_POLL_SECONDS)
+        await asyncio.sleep(poll_seconds)
 
 
 @router.post("/{factory_id}/pages/default/reads", response_model=None)
@@ -468,7 +476,7 @@ async def read_factory_default_page_cards(
     factory_id: uuid.UUID,
     body: FactoryPageReadsRequest,
     request: Request,
-    user: AuthenticatedUser = Depends(_require_view_automations),
+    user: Annotated[AuthenticatedUser, Depends(require_permission("view_automations"))],
 ) -> FactoryPageReadsResponse | StreamingResponse:
     if not get_config().service.expensive_reads_enabled:
         raise HTTPException(

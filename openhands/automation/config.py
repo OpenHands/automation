@@ -774,6 +774,8 @@ class ServiceSettings(BaseSettings):
 
     # API pagination and read-heavy endpoints
     expensive_reads_enabled: bool = True
+    metric_card_stream_poll_seconds: float = Field(default=1.0, ge=0)
+
     api_default_page_size: int = 50
     api_max_page_size: int = 100
 

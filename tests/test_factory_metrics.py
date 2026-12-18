@@ -8,6 +8,7 @@ from datetime import timedelta
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from openhands.automation.config import clear_config_cache
 from openhands.automation.db import set_sqlite_mode, using_sqlite
 from openhands.automation.factory import metrics as factory_metrics
 from openhands.automation.models import (
@@ -323,7 +324,8 @@ async def test_factory_page_read_sse_sends_initial_and_changed_card(
     monkeypatch,
 ):
     factory, _automation, _run, token = metric_world
-    monkeypatch.setattr(factory_metrics, "METRIC_CARD_STREAM_POLL_SECONDS", 0.05)
+    monkeypatch.setenv("AUTOMATION_METRIC_CARD_STREAM_POLL_SECONDS", "0.05")
+    clear_config_cache()
     await submit(async_client, async_session, token, "pr-1")
     body = factory_metrics.FactoryPageReadsRequest.model_validate(
         {"window": "7d", "cards": [{"card_id": "merged-prs"}]}
@@ -351,6 +353,8 @@ async def test_factory_page_read_sse_sends_initial_and_changed_card(
         assert '"value":2' in changed
     finally:
         await stream.aclose()
+        monkeypatch.delenv("AUTOMATION_METRIC_CARD_STREAM_POLL_SECONDS", raising=False)
+        clear_config_cache()
 
 
 async def test_factory_page_read_sse_skips_unchanged_window_ticks(
@@ -360,7 +364,8 @@ async def test_factory_page_read_sse_skips_unchanged_window_ticks(
     monkeypatch,
 ):
     factory, _automation, _run, _token = metric_world
-    monkeypatch.setattr(factory_metrics, "METRIC_CARD_STREAM_POLL_SECONDS", 0)
+    monkeypatch.setenv("AUTOMATION_METRIC_CARD_STREAM_POLL_SECONDS", "0")
+    clear_config_cache()
     now = factory_metrics.utcnow()
 
     def response(value: int, offset: int) -> factory_metrics.FactoryPageReadsResponse:
@@ -414,6 +419,8 @@ async def test_factory_page_read_sse_skips_unchanged_window_ticks(
         changed = await asyncio.wait_for(stream.__anext__(), timeout=2)
     finally:
         await stream.aclose()
+        monkeypatch.delenv("AUTOMATION_METRIC_CARD_STREAM_POLL_SECONDS", raising=False)
+        clear_config_cache()
 
     assert calls == 3
     assert '"value":1' in initial
