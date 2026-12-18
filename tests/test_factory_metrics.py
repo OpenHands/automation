@@ -3,7 +3,7 @@
 import asyncio
 import uuid
 from collections.abc import AsyncGenerator
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -301,11 +301,7 @@ def _add_time_series_card(
             "id": card_id,
             "type": "metric",
             "title": card_id,
-            "query": {
-                "key": key,
-                "stream_name": "code-review",
-                "operation": operation,
-            },
+            "query": {"key": key, "stream_name": "code-review", "operation": operation},
             "default_view": {"group_by": group_by},
         },
     ]
@@ -468,6 +464,245 @@ async def test_time_series_card_without_stream_name_filter_aggregates_all_stream
     today = factory_metrics.utcnow().date().isoformat()
     by_date = {point["time"][:10]: point for point in entry["result"]["points"]}
     assert by_date[today]["value"] == 4
+
+
+# A Wednesday afternoon, so a rolling window starts mid-day and mid-week.
+FROZEN_NOW = datetime(2026, 12, 16, 15, 30, tzinfo=UTC)
+
+
+# The window's end is exclusive, so a fact at FROZEN_NOW is not in it yet.
+JUST_NOW = FROZEN_NOW - timedelta(minutes=1)
+
+
+@pytest.fixture
+def frozen_now(monkeypatch):
+    monkeypatch.setattr(factory_metrics, "utcnow", lambda: FROZEN_NOW)
+    return FROZEN_NOW
+
+
+def _fact(
+    factory,
+    automation,
+    key: str,
+    at: datetime,
+    value: float,
+    *,
+    dimensions: dict | None = None,
+    stream_name: str = "code-review",
+):
+    from openhands.automation.models import AutomationOutcomeValue
+
+    return AutomationOutcomeValue(
+        org_id=factory.org_id,
+        factory_id=factory.id,
+        automation_id=automation.id,
+        source="agent",
+        key=key,
+        stream_name=stream_name,
+        value_type="number",
+        numeric_value=value,
+        dimensions=dimensions,
+        created_at=at,
+        effective_at=at,
+    )
+
+
+def _register_daily_key(factory) -> None:
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "daily_prs": {"type": "number", "reporting": "periods", "grain": "day"},
+    }
+
+
+async def test_time_series_card_reads_whole_first_bucket_of_rolling_window(
+    async_client, async_session, metric_world, frozen_now
+):
+    """A 7d window starts mid-day; its first day still counts every fact."""
+    factory, automation, _run, _token = metric_world
+    _register_daily_key(factory)
+    _add_time_series_card(factory, card_id="events", key="merged_prs")
+    _add_time_series_card(factory, card_id="periods", key="daily_prs")
+    first_day = datetime(2026, 12, 9, tzinfo=UTC)
+    async_session.add_all(
+        [
+            _fact(factory, automation, "merged_prs", first_day + timedelta(hours=1), 3),
+            _fact(factory, automation, "daily_prs", first_day, 9),
+        ]
+    )
+    await async_session.commit()
+
+    for card_id, value in (("events", 3), ("periods", 9)):
+        result = (await read_card_with_window(async_client, factory, card_id))["result"]
+        assert len(result["points"]) == 8
+        assert result["window"]["since"] == "2026-12-09T00:00:00Z"
+        first = result["points"][0]
+        assert first["time"] == "2026-12-09T00:00:00Z"
+        assert (first["value"], first["state"]) == (value, "complete")
+        assert result["points"][-1]["state"] == "partial"
+
+
+async def test_time_series_card_counts_distinct_reported_periods(
+    async_client, async_session, metric_world, frozen_now
+):
+    """Two dimension sets reporting one day cover one period, not two."""
+    factory, automation, _run, _token = metric_world
+    _register_daily_key(factory)
+    _add_time_series_card(factory, card_id="daily", key="daily_prs")
+    _add_time_series_card(factory, card_id="weekly", key="daily_prs", group_by="week")
+    monday = datetime(2026, 12, 7, tzinfo=UTC)
+    async_session.add_all(
+        [
+            _fact(
+                factory, automation, "daily_prs", monday, 1, dimensions={"repo": "a"}
+            ),
+            _fact(
+                factory, automation, "daily_prs", monday, 2, dimensions={"repo": "b"}
+            ),
+            _fact(factory, automation, "daily_prs", monday + timedelta(days=2), 4),
+        ]
+    )
+    await async_session.commit()
+
+    daily = await read_card_with_window(async_client, factory, "daily", window="30d")
+    by_time = {point["time"]: point for point in daily["result"]["points"]}
+    point = by_time["2026-12-07T00:00:00Z"]
+    assert (point["value"], point["count"]) == (3, 2)
+    assert (point["reported"], point["expected"]) == (1, 1)
+
+    weekly = await read_card_with_window(async_client, factory, "weekly", window="30d")
+    by_time = {point["time"]: point for point in weekly["result"]["points"]}
+    week = by_time["2026-12-07T00:00:00Z"]
+    assert week["value"] == 7
+    assert (week["reported"], week["expected"], week["state"]) == (2, 7, "complete")
+    assert by_time["2026-11-30T00:00:00Z"]["state"] == "missing"
+    assert by_time["2026-12-14T00:00:00Z"]["state"] == "partial"
+
+
+async def test_time_series_card_zero_fills_only_additive_operations(
+    async_client, async_session, metric_world, frozen_now
+):
+    factory, automation, _run, _token = metric_world
+    _add_time_series_card(factory, card_id="avg", key="merged_prs", operation="avg")
+    _add_time_series_card(factory, card_id="count", key="merged_prs", operation="count")
+    async_session.add(_fact(factory, automation, "merged_prs", JUST_NOW, 10))
+    await async_session.commit()
+
+    for card_id, empty, today in (("avg", None, 10), ("count", 0, 1)):
+        points = (await read_card_with_window(async_client, factory, card_id))[
+            "result"
+        ]["points"]
+        assert [point["value"] for point in points] == [empty] * 7 + [today]
+        assert all(point["count"] == 0 for point in points[:-1])
+
+
+async def test_time_series_card_hourly_24h_window(
+    async_client, async_session, metric_world, frozen_now
+):
+    factory, automation, _run, _token = metric_world
+    _add_time_series_card(factory, card_id="hourly", key="merged_prs", group_by="hour")
+    async_session.add(
+        _fact(factory, automation, "merged_prs", frozen_now - timedelta(hours=2), 5)
+    )
+    await async_session.commit()
+
+    result = (await read_card_with_window(async_client, factory, "hourly", "24h"))[
+        "result"
+    ]
+    points = result["points"]
+    assert result["group_by"] == "hour"
+    assert len(points) == 25
+    assert points[0]["time"] == "2026-12-15T15:00:00Z"
+    assert [point["time"] for point in points] == sorted(
+        point["time"] for point in points
+    )
+    by_time = {point["time"]: point for point in points}
+    assert by_time["2026-12-16T13:00:00Z"]["value"] == 5
+    assert points[-1]["time"] == "2026-12-16T15:00:00Z"
+    assert points[-1]["state"] == "partial"
+
+
+async def test_time_series_card_all_window_caps_points_and_reports_covered_since(
+    async_client, async_session, metric_world, frozen_now
+):
+    factory, automation, _run, _token = metric_world
+    _add_time_series_card(factory, card_id="hourly", key="merged_prs", group_by="hour")
+    await async_session.commit()
+
+    empty = (await read_card_with_window(async_client, factory, "hourly", "all"))[
+        "result"
+    ]
+    assert empty["points"] == []
+    assert empty["window"]["since"] is None
+
+    async_session.add_all(
+        [
+            _fact(
+                factory, automation, "merged_prs", frozen_now - timedelta(days=20), 7
+            ),
+            _fact(factory, automation, "merged_prs", JUST_NOW, 1),
+        ]
+    )
+    await async_session.commit()
+
+    result = (await read_card_with_window(async_client, factory, "hourly", "all"))[
+        "result"
+    ]
+    points = result["points"]
+    assert len(points) == factory_metrics.MAX_TIME_SERIES_POINTS
+    assert result["window"]["since"] == points[0]["time"]
+    assert sum(point["value"] for point in points) == 1
+
+
+async def test_time_series_card_stream_name_excludes_other_streams(
+    async_client, async_session, metric_world, frozen_now
+):
+    factory, automation, _run, _token = metric_world
+    _add_time_series_card(factory, card_id="series", key="merged_prs")
+    async_session.add_all(
+        [
+            _fact(factory, automation, "merged_prs", JUST_NOW, 2),
+            _fact(
+                factory, automation, "merged_prs", JUST_NOW, 50, stream_name="triage"
+            ),
+        ]
+    )
+    await async_session.commit()
+
+    points = (await read_card_with_window(async_client, factory, "series"))["result"][
+        "points"
+    ]
+    assert (points[-1]["value"], points[-1]["count"]) == (2, 1)
+
+
+async def test_time_series_card_preserves_private_automation_visibility(
+    async_client, async_session, mock_authenticated_user, metric_world, frozen_now
+):
+    from openhands.automation.models import AutomationVisibility
+
+    factory, automation, _run, _token = metric_world
+    _add_time_series_card(factory, card_id="series", key="merged_prs")
+    hidden = await make_automation(
+        async_session,
+        mock_authenticated_user,
+        factory=factory,
+        outcome_stream_name="code-review",
+    )
+    hidden.user_id = uuid.uuid4()
+    hidden.created_by_user_id = hidden.user_id
+    hidden.visibility = AutomationVisibility.PRIVATE
+    async_session.add_all(
+        [
+            _fact(factory, automation, "merged_prs", JUST_NOW, 1),
+            _fact(factory, hidden, "merged_prs", JUST_NOW, 100),
+        ]
+    )
+    mock_authenticated_user.permissions = ["view_org_settings", "view_automations"]
+    await async_session.commit()
+
+    points = (await read_card_with_window(async_client, factory, "series"))["result"][
+        "points"
+    ]
+    assert (points[-1]["value"], points[-1]["count"]) == (1, 1)
 
 
 async def test_factory_page_read_preserves_private_automation_visibility(

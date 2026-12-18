@@ -6,7 +6,8 @@ import asyncio
 import json
 import uuid
 from collections.abc import Iterable
-from datetime import timedelta
+from dataclasses import asdict
+from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -28,13 +29,13 @@ from openhands.automation.outcome_aggregation import (
     aggregate_points,
     aggregate_total,
     earliest_fact_time,
+    reported_periods,
 )
 from openhands.automation.outcome_key_registry import unsupported_outcome_key_reason
 from openhands.automation.outcome_shapes import TableColumn
 from openhands.automation.outcome_timeseries import (
     MAX_TIME_SERIES_POINTS,
     TimeSeriesGroupBy,
-    TimeSeriesPoint,
     fill_events_points,
     fill_periods_points,
     generate_bucket_starts,
@@ -245,7 +246,7 @@ class TimeSeriesMetricPoint(BaseModel):
 
 class TimeSeriesMetricResult(BaseModel):
     type: Literal["time_series"] = "time_series"
-    group_by: Literal["hour", "day", "week"]
+    group_by: TimeSeriesGroupBy
     window: MetricWindow
     points: list[TimeSeriesMetricPoint]
 
@@ -374,59 +375,61 @@ async def _read_time_series_card(
     window: MetricWindow,
     group_by: TimeSeriesGroupBy,
 ) -> TimeSeriesMetricResult:
-    conditions = _fact_conditions(
-        user,
-        factory.id,
-        key=card.query.key,
-        since=window.since,
-        until=window.until,
-    )
+    def conditions(since: datetime | None) -> list[ColumnElement[bool]]:
+        return _fact_conditions(
+            user, factory.id, key=card.query.key, since=since, until=window.until
+        )
+
+    stream_name = card.query.stream_name
     since = window.since
     if since is None:
         # `all` has no lower bound to generate buckets from; anchor on the
         # first fact instead of walking buckets back to year zero.
         since = await earliest_fact_time(
-            session, conditions, supported.reporting, card.query.stream_name
+            session, conditions(None), supported.reporting, stream_name
         )
     bucket_starts = (
-        generate_bucket_starts(since, window.until, group_by) if since else []
+        generate_bucket_starts(since, window.until, group_by)[-MAX_TIME_SERIES_POINTS:]
+        if since is not None
+        else []
     )
-    bucket_starts = bucket_starts[-MAX_TIME_SERIES_POINTS:]
+    if not bucket_starts:
+        return TimeSeriesMetricResult(group_by=group_by, window=window, points=[])
+    # Read whole buckets: a rolling window starts mid-bucket, and a periods
+    # key's facts count at their period's start, before that cut.
+    covered = window.model_copy(update={"since": bucket_starts[0]})
+    bucket_conditions = conditions(covered.since)
     reports = await aggregate_points(
         session,
-        conditions,
+        bucket_conditions,
         card.query.operation,
         group_by,
         supported.reporting,
-        card.query.stream_name,
+        stream_name,
     )
     if supported.reporting == "periods":
-        assert supported.grain is not None  # _group_by_error already checked this
-        points: list[TimeSeriesPoint] = fill_periods_points(
+        # OutcomeKeyDefinition requires a grain on a key reported by period.
+        assert supported.grain is not None
+        points = fill_periods_points(
             bucket_starts,
             reports,
+            await reported_periods(session, bucket_conditions, group_by, stream_name),
             now=window.until,
             group_by=group_by,
             grain=supported.grain,
         )
     else:
         points = fill_events_points(
-            bucket_starts, reports, now=window.until, group_by=group_by
+            bucket_starts,
+            reports,
+            now=window.until,
+            group_by=group_by,
+            operation=card.query.operation,
         )
     return TimeSeriesMetricResult(
         group_by=group_by,
-        window=window,
-        points=[
-            TimeSeriesMetricPoint(
-                time=point.time,
-                value=point.value,
-                count=point.count,
-                state=point.state,
-                reported=point.reported,
-                expected=point.expected,
-            )
-            for point in points
-        ],
+        window=covered,
+        points=[TimeSeriesMetricPoint(**asdict(point)) for point in points],
     )
 
 
@@ -466,13 +469,9 @@ async def _read_metric_card(
             as_of=as_of,
             error=CardReadError(code="operation_not_supported", message=message),
         )
-    group_by: TimeSeriesGroupBy | None = None
-    if card.default_view is not None and card.default_view.group_by not in (
-        None,
-        "none",
-    ):
-        group_by = card.default_view.group_by  # type: ignore[assignment]
-    if group_by is not None:
+    view_group_by = card.default_view.group_by if card.default_view else None
+    if view_group_by is not None and view_group_by != "none":
+        group_by: TimeSeriesGroupBy = view_group_by
         if message := _group_by_error(card.query.key, supported, group_by):
             return FactoryPageCardRead(
                 card_id=card.id,
