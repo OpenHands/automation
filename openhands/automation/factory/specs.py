@@ -57,7 +57,7 @@ from openhands.automation.plugin_specs import (
 )
 from openhands.automation.schemas import (
     AutomationResponse,
-    FactoryResponse,
+    Factory,
     OutcomeKeyDefinition,
     Trigger,
 )
@@ -278,7 +278,7 @@ class FactoryAutomationPreview(_StrictModel):
 class FactorySpecInstallResponse(_StrictModel):
     """Installed spec-managed factory and materialized factory automations."""
 
-    factory: FactoryResponse
+    factory: Factory
     automations: list[AutomationResponse]
 
 

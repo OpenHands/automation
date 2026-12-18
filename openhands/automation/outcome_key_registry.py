@@ -8,7 +8,7 @@ from typing import Any, Final
 
 from pydantic import ValidationError
 
-from openhands.automation.models import Factory
+from openhands.automation.models import Factory as FactoryRow
 from openhands.automation.schemas import OutcomeKeyDefinition, UnsupportedOutcomeKey
 
 
@@ -56,7 +56,7 @@ class OutcomeKeys:
         return cls(supported=supported, unsupported=unsupported)
 
 
-def unsupported_outcome_key_reason(factory: Factory, key: str) -> str | None:
+def unsupported_outcome_key_reason(factory: FactoryRow, key: str) -> str | None:
     """Why the stored ``key`` cannot be read, or None if it is read or absent."""
     stored = factory.outcome_keys or {}
     if key not in stored:

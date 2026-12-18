@@ -5,7 +5,7 @@ import re
 import uuid
 import warnings
 from enum import StrEnum
-from typing import Annotated, Any, Final, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -71,6 +71,10 @@ from openhands.automation.utils.timeout import (
 )
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.workspace import RepoSource
+
+
+if TYPE_CHECKING:
+    from openhands.automation.models import Factory as FactoryRow
 
 
 # Allowed URI schemes for tarball_path (includes internal upload scheme)
@@ -1703,7 +1707,7 @@ class FactorySpecMetadata(BaseModel):
     )
 
 
-class FactoryResponse(BaseModel):
+class Factory(BaseModel):
     id: uuid.UUID
     name: str
     description: str | None = None
@@ -1730,9 +1734,42 @@ class FactoryResponse(BaseModel):
     created_at: UtcDatetime
     updated_at: UtcDatetime
 
+    @classmethod
+    def from_factory(cls, factory: "FactoryRow", automation_count: int) -> Self:
+        from openhands.automation.outcome_key_registry import OutcomeKeys
+
+        outcome_keys = OutcomeKeys.read(factory.outcome_keys)
+        spec_metadata = (
+            FactorySpecMetadata.model_validate(factory.spec_metadata)
+            if factory.spec_metadata is not None
+            else None
+        )
+        metric_cards = (
+            spec_metadata.metrics.cards
+            if spec_metadata and spec_metadata.metrics
+            else []
+        )
+        return cls(
+            id=factory.id,
+            name=factory.name,
+            description=factory.description,
+            spec_identifier=factory.spec_identifier,
+            spec_metadata=spec_metadata,
+            spec_managed=spec_metadata is not None,
+            outcome_keys=outcome_keys.supported,
+            unsupported_outcome_keys=outcome_keys.unsupported,
+            metric_cards=metric_cards,
+            automation_count=automation_count,
+            created_at=factory.created_at,
+            updated_at=factory.updated_at,
+        )
+
+
+FactoryResponse = Factory
+
 
 class FactoryListResponse(BaseModel):
-    factories: list[FactoryResponse]
+    factories: list[Factory]
     total: int
 
 
