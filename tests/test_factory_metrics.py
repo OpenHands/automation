@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator
 from datetime import timedelta
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from openhands.automation.config import clear_config_cache
@@ -17,6 +18,7 @@ from openhands.automation.models import (
     Base,
     Factory,
 )
+from openhands.automation.schemas import FactoryMetricCardDefaultView
 from openhands.automation.utils.kv import create_kv_token
 from tests.test_outcome_api import make_automation, outcome_auth  # noqa: F401
 
@@ -539,3 +541,13 @@ async def test_factory_page_read_returns_card_scoped_error(async_client, metric_
     )
     assert response.status_code == 200, response.text
     assert response.json()["cards"][0]["error"]["code"] == "card_not_found"
+
+
+@pytest.mark.parametrize(
+    "view", [factory_metrics.MetricCardDefaultView, FactoryMetricCardDefaultView]
+)
+def test_a_declared_and_an_installed_view_use_the_same_size_names(view):
+    for size in ("small", "tall", "large", "full"):
+        assert view(size=size).size == size
+    with pytest.raises(ValidationError):
+        view(size="medium")

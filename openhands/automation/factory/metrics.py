@@ -91,7 +91,7 @@ class MetricCardDisplay(BaseModel):
 class MetricCardDefaultView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    size: Literal["small", "medium", "large", "full"] | None = None
+    size: Literal["small", "tall", "large", "full"] | None = None
     chart: Literal["none", "sparkline"] | None = None
     window: Literal["24h", "7d", "30d", "all"] | None = None
     group_by: Literal["none", "hour", "day", "week"] | None = None

@@ -1608,7 +1608,7 @@ class FactoryMetricCardDisplay(BaseModel):
 class FactoryMetricCardDefaultView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    size: Literal["small", "medium", "large", "full"] | None = Field(
+    size: Literal["small", "tall", "large", "full"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     chart: Literal["none", "sparkline"] | None = Field(
@@ -1766,6 +1766,67 @@ class Factory(BaseModel):
 
 
 FactoryResponse = Factory
+
+
+# A card the factory declares ("merged-prs") or a platform card ("platform:runs").
+# A declared id has no colon, so the two cannot clash.
+PLACED_CARD_ID_PATTERN: Final[str] = r"^(?:platform:)?[a-z0-9]+(?:-[a-z0-9]+)*$"
+MAX_PAGE_CARDS: Final[int] = 100
+# The version column is a 32-bit integer, and a save stores the sent version plus one.
+MAX_PAGE_VERSION: Final[int] = 2_147_483_646
+
+
+class FactoryPagePlacement(BaseModel):
+    """One card on a page. ``view`` holds only the settings someone changed.
+
+    It has the fields of a declaration's ``default_view``, so a card is declared
+    and placed in the same words.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # 64 for a declared id, 9 more for the platform prefix.
+    card_id: str = Field(..., max_length=73, pattern=PLACED_CARD_ID_PATTERN)
+    view: FactoryMetricCardDefaultView = Field(
+        default_factory=FactoryMetricCardDefaultView
+    )
+
+
+class FactoryPageUpdate(BaseModel):
+    """The whole layout, in order. ``cards: null`` goes back to the default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cards: list[FactoryPagePlacement] | None = Field(..., max_length=MAX_PAGE_CARDS)
+    version: int = Field(
+        ...,
+        ge=0,
+        le=MAX_PAGE_VERSION,
+        description="The version this edit started from",
+    )
+
+    @field_validator("cards")
+    @classmethod
+    def each_card_once(
+        cls, value: list[FactoryPagePlacement] | None
+    ) -> list[FactoryPagePlacement] | None:
+        ids = [card.card_id for card in value or []]
+        if len(ids) != len(set(ids)):
+            raise ValueError("a card can be placed only once on a page")
+        return value
+
+
+class FactoryPage(BaseModel):
+    """The factory's page. ``cards`` is null until someone saves a layout.
+
+    The placements are returned as stored, so a setting this release no longer
+    knows does not fail the read. The caller skips what it cannot draw.
+    """
+
+    id: str = "default"
+    name: str = "Default"
+    cards: list[dict[str, Any]] | None
+    version: int = Field(..., description="0 until the first save")
 
 
 class FactoryListResponse(BaseModel):
