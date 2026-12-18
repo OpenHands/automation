@@ -303,8 +303,9 @@ Preconditions:
   --reset-env` restores the fast intervals.
 - Deleting a draft skips pending runs with `error_detail` `Automation
   disabled`; the draft-specific reason is only in `status_detail.detail`.
-- Creator-only checks (403 `Only the draft creator can modify or dispatch
-  it`) cannot be reached in local mode, where one user owns every draft.
-  Draft routes need only `view_automations`, like the create routes.
+- A draft is visible only to the member who saved it; for anyone else every
+  draft route answers 404 `Automation draft not found`. This cannot be
+  reached in local mode, where one user owns every draft. Draft routes need
+  only `view_automations`, like the create routes.
 - `observability_associations` is accepted by `POST /v1` but not by a `/v1`
   draft (shape 422).

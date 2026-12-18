@@ -24,8 +24,8 @@ async def world(async_session, mock_authenticated_user, outcome_auth):  # noqa: 
         org_id=mock_authenticated_user.org_id,
         name="Semantics factory",
         outcome_keys={
-            "merged": {"type": "number", "semantics": "total", "grain": "week"},
-            "deploys": {"type": "number", "semantics": "total", "grain": "day"},
+            "merged": {"type": "number", "reporting": "periods", "grain": "week"},
+            "deploys": {"type": "number", "reporting": "periods", "grain": "day"},
             "lines": {"type": "number"},
         },
     )
@@ -73,9 +73,9 @@ async def test_a_later_total_replaces_an_earlier_one_for_the_same_period(
     total = await aggregate(async_client, factory, "merged")
     assert (total["value"], total["count"]) == (27, 2)
     weekly = await aggregate(async_client, factory, "merged", group_by="week")
-    assert [(b["bucket"], b["value"]) for b in weekly["buckets"]] == [
-        ("2025-11-17", 15),
-        ("2025-11-24", 12),
+    assert [(p["time"], p["value"]) for p in weekly["points"]] == [
+        ("2025-11-17T00:00:00Z", 15),
+        ("2025-11-24T00:00:00Z", 12),
     ]
     listed = await async_client.get(
         f"{FACTORIES}/{factory.id}/outcomes/values", params={"key": "merged"}
@@ -84,6 +84,33 @@ async def test_a_later_total_replaces_an_earlier_one_for_the_same_period(
     assert {v["effective_at"] for v in listed.json()["values"]} == {
         "2025-11-17T00:00:00Z",
         "2025-11-24T00:00:00Z",
+    }
+
+
+async def test_a_later_total_replaces_an_earlier_one_after_a_stream_rename(
+    async_client, async_session, world
+):
+    factory, automation, _ = world
+    for stream, value in [(None, 10), ("code-review", 11), ("security", 12)]:
+        automation.outcome_stream_name = stream
+        await async_session.commit()
+        response = await submit(
+            async_client, automation, payload={"merged": value}, period="2025-W48"
+        )
+        assert response.status_code == 201, response.text
+
+    sums = {
+        stream: await aggregate(async_client, factory, "merged", **filters)
+        for stream, filters in [
+            ("all", {}),
+            ("code-review", {"stream_name": "code-review"}),
+            ("security", {"stream_name": "security"}),
+        ]
+    }
+    assert {s: (v["value"], v["count"]) for s, v in sums.items()} == {
+        "all": (12, 1),
+        "code-review": (None, 0),
+        "security": (12, 1),
     }
 
 
@@ -217,9 +244,9 @@ async def test_an_increment_counts_when_it_happened_and_not_when_it_arrived(
         group_by="day",
         until=(datetime.now(UTC) - timedelta(hours=1)).isoformat(),
     )
-    assert [(b["bucket"], b["value"]) for b in daily["buckets"]] == [
-        ("2025-11-23", 2),
-        ("2025-11-24", 3),
+    assert [(p["time"], p["value"]) for p in daily["points"]] == [
+        ("2025-11-23T00:00:00Z", 2),
+        ("2025-11-24T00:00:00Z", 3),
     ]
     recent = await aggregate(
         async_client,
@@ -273,37 +300,129 @@ async def test_the_registry_checks_semantics_and_protects_keys_in_use(
     factory, automation, _ = world
     url = f"{FACTORIES}/{factory.id}/outcome-keys"
     for definition in [
-        {"type": "number", "semantics": "total"},
-        {"type": "string", "semantics": "total", "grain": "day"},
+        {"type": "number", "reporting": "periods"},
+        {"type": "string", "reporting": "periods", "grain": "day"},
         {"type": "number", "grain": "day"},
-        {"type": "number", "semantics": "total", "grain": "year"},
+        {"type": "number", "reporting": "periods", "grain": "year"},
         {"type": "number", "semantics": "gauge"},
     ]:
         response = await async_client.put(f"{url}/fresh", json=definition)
         assert response.status_code == 422, (definition, response.text)
 
     created = await async_client.put(
-        f"{url}/fresh", json={"type": "number", "semantics": "total", "grain": "month"}
+        f"{url}/fresh",
+        json={"type": "number", "reporting": "periods", "grain": "month"},
     )
     assert created.status_code == 200, created.text
     assert created.json()["outcome_keys"]["fresh"] == {
         "type": "number",
-        "semantics": "total",
+        "contract": 1,
+        "reporting": "periods",
+        "kind": "flow",
         "grain": "month",
+        "shape": None,
+        "columns": None,
     }
     unused = await async_client.put(
-        f"{url}/fresh", json={"type": "number", "semantics": "total", "grain": "day"}
+        f"{url}/fresh", json={"type": "number", "reporting": "periods", "grain": "day"}
     )
     assert unused.status_code == 200, unused.text
 
     await submit(async_client, automation, payload={"merged": 1}, period="2025-W48")
     for definition in [
-        {"type": "number", "semantics": "total", "grain": "day"},
+        {"type": "number", "reporting": "periods", "grain": "day"},
         {"type": "number"},
     ]:
         refused = await async_client.put(f"{url}/merged", json=definition)
         assert refused.status_code == 409, refused.text
     same = await async_client.put(
-        f"{url}/merged", json={"type": "number", "semantics": "total", "grain": "week"}
+        f"{url}/merged",
+        json={"type": "number", "reporting": "periods", "grain": "week"},
     )
     assert same.status_code == 200, same.text
+
+
+async def test_a_window_with_an_offset_selects_the_same_facts_as_utc(
+    async_client, world
+):
+    factory, automation, _ = world
+    response = await submit(
+        async_client,
+        automation,
+        payload={"lines": 5},
+        effective_at="2025-11-20T10:00:00+02:00",
+    )
+    assert response.status_code == 201, response.text
+
+    values_url = f"{FACTORIES}/{factory.id}/outcomes/values"
+    listed = await async_client.get(values_url, params={"key": "lines"})
+    assert listed.json()["values"][0]["effective_at"] == "2025-11-20T08:00:00Z"
+    for window in [
+        {"since": "2025-11-20T07:00:00Z", "until": "2025-11-20T09:00:00Z"},
+        {"since": "2025-11-20T09:00:00+02:00", "until": "2025-11-20T11:00:00+02:00"},
+        {"since": "2025-11-20T02:00:00-05:00", "until": "2025-11-20T04:00:00-05:00"},
+        {"since": "2025-11-20T07:00:00", "until": "2025-11-20T09:00:00"},
+    ]:
+        total = await aggregate(async_client, factory, "lines", **window)
+        assert total["count"] == 1, window
+        listed = await async_client.get(values_url, params=window)
+        assert listed.json()["total"] == 1, window
+    outside = {
+        "since": "2025-11-20T08:30:00+02:00",
+        "until": "2025-11-20T10:00:00+02:00",
+    }
+    assert (await aggregate(async_client, factory, "lines", **outside))["count"] == 0
+
+
+async def test_a_datetime_value_reads_back_as_the_same_instant_in_utc(
+    async_client, world
+):
+    factory, automation, _ = world
+    registered = await async_client.put(
+        f"{FACTORIES}/{factory.id}/outcome-keys/when", json={"type": "datetime"}
+    )
+    assert registered.status_code == 200, registered.text
+    sent = [
+        "2025-11-20T10:00:00-05:00",
+        "2025-11-20T11:00:00Z",
+        "2025-11-20T12:00:00",
+    ]
+    for value in sent:
+        response = await submit(
+            async_client,
+            automation,
+            values=[{"key": "when", "type": "datetime", "value": value}],
+        )
+        assert response.status_code == 201, response.text
+
+    listed = await async_client.get(
+        f"{FACTORIES}/{factory.id}/outcomes/values", params={"key": "when"}
+    )
+    assert sorted(v["value"] for v in listed.json()["values"]) == [
+        "2025-11-20T11:00:00Z",
+        "2025-11-20T12:00:00Z",
+        "2025-11-20T15:00:00Z",
+    ]
+
+
+async def test_a_time_outside_the_utc_range_is_refused(async_client, world):
+    factory, automation, _ = world
+    for effective_at in ["0001-01-01T00:00:00+05:00", "9999-12-31T23:00:00-05:00"]:
+        response = await submit(
+            async_client, automation, payload={"lines": 1}, effective_at=effective_at
+        )
+        assert response.status_code == 422, (effective_at, response.text)
+        assert "range" in response.text
+    response = await submit(
+        async_client,
+        automation,
+        payload={"lines": 1},
+        effective_at="0001-01-01T00:00:00Z",
+    )
+    assert response.status_code == 201, response.text
+
+    response = await async_client.get(
+        f"{FACTORIES}/{factory.id}/outcomes/values",
+        params={"since": "0001-01-01T00:00:00+05:00"},
+    )
+    assert response.status_code == 422, response.text

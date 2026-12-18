@@ -7,6 +7,7 @@ import asyncio
 import base64
 import io
 import logging
+import shutil
 import subprocess
 import tarfile
 import uuid
@@ -455,16 +456,180 @@ class TestRunSyncCycle:
                 sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
             )
 
-        # The push failed, but the export bookkeeping must already be committed
+        # The push failed, but the cycle's DB writes must already be committed
         # and queryable from a fresh session -- proving the transaction wasn't
         # held open across the push.
         async with sqlite_session_factory() as session:
+            org_config = await get_or_create_org_config(session, LOCAL_ORG_ID)
+            assert org_config.last_synced_path == "automations"
             states = (
                 (await session.execute(select(AutomationGitSyncState))).scalars().all()
             )
             assert len(states) == 1
-            assert states[0].dirty is False
-            assert states[0].content_hash is not None
+            # Git never got the export, so the row stays dirty for a retry.
+            assert states[0].dirty is True
+
+    async def test_failed_push_is_exported_again_from_a_fresh_checkout(
+        self,
+        sqlite_session_factory,
+        file_store,
+        git_settings,
+        service_settings,
+        monkeypatch,
+        origin,
+    ):
+        """A push rejected by the remote, followed by a pod restart that wipes
+        the checkout, must not lose the export.
+        """
+        await _create_internal_automation(sqlite_session_factory, file_store)
+
+        import openhands.automation.git_sync.loop as loop_module
+
+        real_commit_and_push = loop_module.commit_and_push
+
+        async def failing_commit_and_push(*args, **kwargs):
+            raise GitSyncError("simulated push failure")
+
+        monkeypatch.setattr(loop_module, "commit_and_push", failing_commit_and_push)
+        with pytest.raises(GitSyncError):
+            await run_sync_cycle(
+                sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+            )
+
+        monkeypatch.setattr(loop_module, "commit_and_push", real_commit_and_push)
+        shutil.rmtree(git_settings.git_sync_local_workdir)
+        result = await run_sync_cycle(
+            sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+        )
+
+        assert result.exported == 1
+        assert result.pushed_commit is not None
+        verify_dir = origin.parent / "verify_after_failed_push"
+        subprocess.run(
+            ["git", "clone", f"file://{origin}", str(verify_dir)],
+            check=True,
+            capture_output=True,
+        )
+        slug_dir = verify_dir / "automations" / "my-first-automation"
+        assert (slug_dir / "tarball" / "main.py").read_text() == "print(1)"
+        async with sqlite_session_factory() as session:
+            state = (await session.execute(select(AutomationGitSyncState))).scalar_one()
+            assert state.dirty is False
+
+    async def test_edit_during_the_push_stays_dirty(
+        self,
+        sqlite_session_factory,
+        file_store,
+        git_settings,
+        service_settings,
+        monkeypatch,
+        origin,
+    ):
+        """An API edit that lands while the push runs was not in that push, so
+        the cycle must not clear its mark.
+        """
+        automation_id = await _create_internal_automation(
+            sqlite_session_factory, file_store
+        )
+
+        import openhands.automation.git_sync.loop as loop_module
+
+        real_commit_and_push = loop_module.commit_and_push
+
+        async def edit_then_push(*args, **kwargs):
+            async with sqlite_session_factory() as session:
+                automation = await session.get(Automation, automation_id)
+                automation.entrypoint = "python main.py --edited-mid-push"
+                await mark_git_sync_dirty(session, automation)
+                await session.commit()
+            return await real_commit_and_push(*args, **kwargs)
+
+        monkeypatch.setattr(loop_module, "commit_and_push", edit_then_push)
+        await run_sync_cycle(
+            sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+        )
+
+        async with sqlite_session_factory() as session:
+            state = (await session.execute(select(AutomationGitSyncState))).scalar_one()
+            assert state.dirty is True
+
+        monkeypatch.setattr(loop_module, "commit_and_push", real_commit_and_push)
+        result = await run_sync_cycle(
+            sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+        )
+        assert result.pushed_commit is not None
+        verify_dir = origin.parent / "verify_mid_push_edit"
+        subprocess.run(
+            ["git", "clone", f"file://{origin}", str(verify_dir)],
+            check=True,
+            capture_output=True,
+        )
+        exported = (
+            verify_dir / "automations" / "my-first-automation" / "automation.yaml"
+        ).read_text()
+        assert "--edited-mid-push" in exported
+
+    async def test_delete_with_a_failed_push_keeps_the_row_until_pushed(
+        self,
+        sqlite_session_factory,
+        file_store,
+        git_settings,
+        service_settings,
+        monkeypatch,
+        origin,
+    ):
+        """Dropping the state row before the push lands would let a later
+        import read the still-present directory as a new automation.
+        """
+        automation_id = await _create_internal_automation(
+            sqlite_session_factory, file_store
+        )
+        await run_sync_cycle(
+            sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+        )
+        async with sqlite_session_factory() as session:
+            automation = await session.get(Automation, automation_id)
+            automation.enabled = False
+            automation.deleted_at = utcnow()
+            await mark_git_sync_dirty(session, automation)
+            await session.commit()
+
+        import openhands.automation.git_sync.loop as loop_module
+
+        real_commit_and_push = loop_module.commit_and_push
+
+        async def failing_commit_and_push(*args, **kwargs):
+            raise GitSyncError("simulated push failure")
+
+        monkeypatch.setattr(loop_module, "commit_and_push", failing_commit_and_push)
+        with pytest.raises(GitSyncError):
+            await run_sync_cycle(
+                sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+            )
+        async with sqlite_session_factory() as session:
+            state = (await session.execute(select(AutomationGitSyncState))).scalar_one()
+            assert state.dirty is True
+
+        monkeypatch.setattr(loop_module, "commit_and_push", real_commit_and_push)
+        shutil.rmtree(git_settings.git_sync_local_workdir)
+        result = await run_sync_cycle(
+            sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+        )
+
+        assert result.imported == 0
+        assert result.pushed_commit is not None
+        verify_dir = origin.parent / "verify_failed_delete"
+        subprocess.run(
+            ["git", "clone", f"file://{origin}", str(verify_dir)],
+            check=True,
+            capture_output=True,
+        )
+        assert not (verify_dir / "automations" / "my-first-automation").exists()
+        async with sqlite_session_factory() as session:
+            remaining = (
+                (await session.execute(select(AutomationGitSyncState))).scalars().all()
+            )
+            assert remaining == []
 
     async def test_second_cycle_is_a_noop(
         self, sqlite_session_factory, file_store, git_settings, service_settings
@@ -2908,7 +3073,7 @@ class TestImportedAutomationDefaults:
         assert automation.enabled is False
         assert automation.state.value == "INACTIVE"
 
-    async def test_update_still_activates_a_draft_when_activation_is_local(
+    async def test_update_cannot_activate_a_draft_when_activation_is_local(
         self, sqlite_session_factory, keep_local_settings, service_settings, origin
     ):
         # Arrange
@@ -2922,8 +3087,8 @@ class TestImportedAutomationDefaults:
         # Assert
         async with sqlite_session_factory() as session:
             automation = (await session.execute(select(Automation))).scalars().one()
-        assert automation.state.value == "ACTIVE"
-        assert automation.enabled is True
+        assert automation.state.value == "DRAFT"
+        assert automation.enabled is False
 
     async def test_update_still_cannot_move_to_draft_when_activation_is_local(
         self, sqlite_session_factory, keep_local_settings, service_settings, origin
@@ -3028,6 +3193,126 @@ class TestImportedAutomationDefaults:
             automation = (await session.execute(select(Automation))).scalars().one()
         assert automation.entrypoint == "python main.py"
         assert automation.keep_alive is True
+
+
+class TestGitEditCannotMoveADraftOutOfDraft:
+    """Regression (#845): REST answers 409 when a draft artifact is activated
+    outside the draft API, but a git edit moved an exported DRAFT row to
+    ACTIVE. Git sync now refuses it like any other invalid directory."""
+
+    @pytest.fixture
+    def session_factory(self, dual_db_engine):
+        return async_sessionmaker(
+            dual_db_engine, class_=AsyncSession, expire_on_commit=False
+        )
+
+    async def _create_draft(self, factory, file_store) -> uuid.UUID:
+        automation_id = await _create_internal_automation(
+            factory, file_store, name="Draft Artifact"
+        )
+        async with factory() as session:
+            automation = await session.get(Automation, automation_id)
+            automation.state = AutomationState.DRAFT
+            automation.enabled = False
+            await session.commit()
+        return automation_id
+
+    def _edit_yaml(self, origin, slug: str, **changes) -> None:
+        editor_dir = origin.parent / f"editor-{uuid.uuid4().hex[:6]}"
+        subprocess.run(
+            ["git", "clone", f"file://{origin}", str(editor_dir)],
+            check=True,
+            capture_output=True,
+        )
+        path = editor_dir / "automations" / slug / "automation.yaml"
+        fields = yaml.safe_load(path.read_text())
+        for key, value in changes.items():
+            if value is None:
+                fields.pop(key, None)
+            else:
+                fields[key] = value
+        path.write_text(yaml.safe_dump(fields, sort_keys=False))
+        subprocess.run(["git", "add", "-A"], cwd=editor_dir, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "e"],
+            cwd=editor_dir,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "push", "-q", "origin", "HEAD:main"], cwd=editor_dir, check=True
+        )
+
+    @pytest.mark.parametrize("keep_activation_local", [False, True])
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {"state": "ACTIVE", "enabled": True},
+            {"state": "INACTIVE", "enabled": False},
+            {"state": None, "enabled": True},
+        ],
+        ids=["active", "inactive", "bare-enabled"],
+    )
+    async def test_git_edit_is_refused_and_the_row_stays_a_draft(
+        self,
+        session_factory,
+        file_store,
+        git_settings,
+        service_settings,
+        origin,
+        caplog,
+        keep_activation_local,
+        changes,
+    ):
+        # Arrange
+        settings = git_settings.model_copy(
+            update={"git_sync_keep_activation_local": keep_activation_local}
+        )
+        draft_id = await self._create_draft(session_factory, file_store)
+        other_id = await _create_internal_automation(
+            session_factory, file_store, name="Other"
+        )
+        await run_sync_cycle(session_factory, LOCAL_ORG_ID, settings, service_settings)
+        self._edit_yaml(origin, "draft-artifact", timeout=600, **changes)
+        self._edit_yaml(origin, "other", entrypoint="python other.py")
+        caplog.set_level(logging.WARNING, logger="automation.git_sync")
+
+        # Act
+        await run_sync_cycle(session_factory, LOCAL_ORG_ID, settings, service_settings)
+        await run_sync_cycle(session_factory, LOCAL_ORG_ID, settings, service_settings)
+
+        # Assert
+        async with session_factory() as session:
+            draft = await session.get(Automation, draft_id)
+            other = await session.get(Automation, other_id)
+        assert draft.state == AutomationState.DRAFT
+        assert draft.enabled is False
+        assert draft.timeout != 600
+        assert other.entrypoint == "python other.py"
+        assert "'draft-artifact'" in caplog.text
+        assert "through the draft API" in caplog.text
+
+    async def test_git_edit_that_keeps_the_draft_state_still_imports(
+        self, session_factory, file_store, git_settings, service_settings, origin
+    ):
+        # Arrange
+        draft_id = await self._create_draft(session_factory, file_store)
+        await run_sync_cycle(
+            session_factory, LOCAL_ORG_ID, git_settings, service_settings
+        )
+        self._edit_yaml(origin, "draft-artifact", timeout=600)
+
+        # Act
+        await run_sync_cycle(
+            session_factory, LOCAL_ORG_ID, git_settings, service_settings
+        )
+
+        # Assert
+        async with session_factory() as session:
+            draft = await session.get(Automation, draft_id)
+        assert draft.timeout == 600
+        assert draft.state == AutomationState.DRAFT
+        assert draft.enabled is False
 
 
 class TestFailureBackoffState:

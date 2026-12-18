@@ -41,7 +41,11 @@ Routes: `POST /api/automation/v1/factories`, `GET /api/automation/v1/factories`,
   need `manage_automations` (the local user has it); reads need
   `view_automations`.
 - CLI: `control-automation api POST /v1/factories --json '{"name":"..."}'`.
-- A factory has no description or other attribute, and no built-in default.
+- A factory made through this API has no description (`null`) or other
+  attribute, and no built-in default. Only a factory spec install sets
+  `description`, from the plugin's `FACTORY.md`. The name matches in any case
+  (`factory.md`, `Factory.md`); with several spellings the first in ASCII order
+  wins and preflight warns about the rest.
 - Git sync neither writes nor reads `factory_id`.
 - Enterprise reads factories through `GET /v1/service/factories`, with
   `X-Service-API-Key: <AUTOMATION_SERVICE_KEY>` (its `AUTOMATIONS_SERVICE_KEY`),
@@ -92,9 +96,9 @@ Preconditions:
 - **Outcome-key registry (`F19.outcome-keys`).** Keys are managed through the factory subresource, not through factory rename.
   Requires: `F19.create`
   ```sh
-  control-automation api GET "/v1/factories/$F1/outcome-keys" --expect 200 --check outcome_keys type object --save F19.outcome-keys/list-empty
+  control-automation api GET "/v1/factories/$F1/outcome-keys" --expect 200 --check score missing --save F19.outcome-keys/list-empty
   control-automation api PUT "/v1/factories/$F1/outcome-keys/score" --json '{"type":"number"}' --expect 200 --check outcome_keys.score.type eq number --save F19.outcome-keys/put
-  control-automation api GET "/v1/factories/$F1/outcome-keys" --expect 200 --check outcome_keys.score.type eq number
+  control-automation api GET "/v1/factories/$F1/outcome-keys" --expect 200 --check score.type eq number
   control-automation api DELETE "/v1/factories/$F1/outcome-keys/score" --expect 204 --save F19.outcome-keys/delete
   control-automation api PUT "/v1/factories/$F1/outcome-keys/bad key" --json '{"type":"number"}' --expect 422
   control-automation api PUT "/v1/factories/$F1/outcome-keys/score" --json '{"type":"invalid"}' --expect 422

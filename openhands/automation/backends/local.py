@@ -120,6 +120,8 @@ class LocalAgentServerBackend(ExecutionBackend):
     async def get_execution_context(
         self,
         client: httpx.AsyncClient,  # noqa: ARG002
+        agent_profile_id: str | None = None,  # noqa: ARG002
+        allow_shared_sandbox: bool = False,  # noqa: ARG002
     ) -> ExecutionContext:
         """Return the pre-configured agent server context.
 
@@ -254,7 +256,7 @@ class LocalAgentServerBackend(ExecutionBackend):
                 result.bytes_freed,
             )
 
-    def get_work_dir(self, run_id: str) -> str:
+    def get_work_dir(self, run_id: str, shared: bool = False) -> str:  # noqa: ARG002
         """Get an isolated working directory for this run.
 
         In local mode, each run gets its own directory under workspace_base

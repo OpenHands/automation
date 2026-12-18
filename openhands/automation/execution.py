@@ -314,6 +314,9 @@ async def execute_in_context(
     run_id: str | None = None,
     sandbox_id: str | None = None,
     setup_script_path: str | None = None,
+    remove_work_dir_on_exit: bool = False,
+    *,
+    timeout_is_resolved: bool = False,
 ) -> DispatchResult:
     """Execute automation code in an existing execution context.
 
@@ -342,11 +345,14 @@ async def execute_in_context(
         setup_script_path: The automation's stored setup script, relative to
             the extracted tarball. Validated at the request layer (relative,
             no traversal, no shell metacharacters); quoted here regardless.
+        remove_work_dir_on_exit: Remove *work_dir* when the command exits. For
+            a run in a sandbox that outlives it (not on a Windows agent server).
 
     Returns:
         DispatchResult with success status
     """
-    timeout = resolve_automation_timeout_seconds(timeout)
+    if not timeout_is_resolved or timeout is None:
+        timeout = resolve_automation_timeout_seconds(timeout)
 
     env_vars = dict(env_vars) if env_vars else {}
 
@@ -418,8 +424,15 @@ async def execute_in_context(
                 )
                 env_prefix = _env_command_prefix(env_path)
 
+            # By here the env prefix has removed its file, so its EXIT trap
+            # can give way to this one.
+            cleanup_prefix = (
+                f"trap {_shell_quote(f'rm -rf -- {_shell_quote(work_dir)}')} EXIT && "
+                if remove_work_dir_on_exit
+                else ""
+            )
             cmd = (
-                f"{env_prefix}mkdir -p {work_dir}"
+                f"{env_prefix}{cleanup_prefix}mkdir -p {work_dir}"
                 f" && tar xzf {tarball_path} -C {work_dir}"
                 f" && rm -f {tarball_path}"
                 f" && cd {work_dir}"

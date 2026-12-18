@@ -46,6 +46,7 @@ automation/
 ├── openhands/
 │   └── automation/          # Main application package (openhands.automation namespace)
 │       ├── app.py              # FastAPI app, lifespan, background tasks
+│       ├── audit_forwarder.py  # Sends automation changes to the enterprise Audit Log
 │       ├── auth.py             # Auth via OpenHands /api/v1/users/me (API key + cookie)
 │       ├── capabilities_router.py  # Capability discovery and preflight validation
 │       ├── config.py           # Pydantic settings (AppConfig sections, env prefix AUTOMATION_)
@@ -56,7 +57,10 @@ automation/
 │       ├── draft_router.py     # Saved setup draft CRUD and test dispatch routes
 │       ├── draft_schemas.py    # Draft body validation and normalization
 │       ├── event_router.py     # Receives webhook events, triggers automations
-│       ├── factory_router.py   # Factory CRUD (named groups of automations)
+│       ├── factory/            # Factory CRUD, specs, protections, and run token helpers
+│       │   ├── router.py       # Factory CRUD (named groups of automations)
+│       │   ├── specs.py        # Factory-spec manifest preflight and preview logic
+│       │   └── token.py        # Factory run token signing helpers
 │       ├── exceptions.py       # Transient vs terminal failure exceptions
 │       ├── execution.py        # Sandbox lifecycle: create → upload → execute → delete
 │       ├── filter_eval.py      # JMESPath-based filter evaluation for event matching
@@ -203,10 +207,10 @@ The dispatcher uses a **fire-and-forget** model. For each PENDING run:
 
 1. **Fetch per-user API key** — `get_api_key_for_automation_run()` mints a key via the service key
 2. **Resolve tarball** — Internal (`oh-internal://`) downloads from GCS; external (HTTP) URLs are downloaded inside the sandbox. A prompt or plugin preset tarball gets the service's current runner (`main.py`, `setup.sh`, `finish_tool_hook.py`) in place of the one baked in at creation (`with_current_preset_runner`); the stored tarball is not rewritten
-3. **Create sandbox** — `POST /api/v1/sandboxes` (Cloud API, Bearer token auth)
+3. **Create sandbox** — `POST /api/v1/sandboxes` (Cloud API, Bearer token auth); a run that selects an agent profile calls `POST /api/v1/sandboxes/start-with-agent-profile` instead, so the sandbox uses that profile's sandbox spec. An app server without that route answers 404/405 and the run fails without a sandbox. When the app server will also start the run's conversation (step 6) and the run does not continue a conversation, the request carries `allow_shared_sandbox`, so the profile's sandbox option applies as it does to a chat (see Following the Agent Profile's sandbox option)
 4. **Wait for RUNNING** — Poll `GET /api/v1/sandboxes?id=<id>` until status=RUNNING
 5. **Upload/download tarball** — `POST /api/file/upload/<path>` (agent-server) or `curl` inside sandbox
-6. **Start the conversation through the app server** (cloud mode; prompt and plugin presets, plugin-spec conversation runs) — `POST /api/v1/app-conversations` with the run's `sandbox_id`, the automation's `agent_profile_id` (else the owner's active profile), the run tags and, for plugin runs, the plugins. Presets also pass a finish-required plugin the service writes into the sandbox and, when their runner supports it, the repositories the app server can clone (`selected_repository`, `additional_repositories`): those on a provider and host the owner is connected to, from `provider_tokens_set` in `GET /api/v1/settings`. The runner clones the rest, and all of them if that read fails. The app server applies the owner's profile, MCP servers and secrets as it does for a chat, and the service checks `launched_agent_profile`. An app server without this contract (a missing route or a body it cannot validate) logs `conversation_start_fallback` and the runner creates the conversation as before, unless the automation selected an agent profile: only the app server can launch one, so that run fails with `agent_profile_unsupported`. Any other refusal fails the run. Local mode and custom tarballs skip this step.
+6. **Start the conversation through the app server** (cloud mode; prompt and plugin presets, plugin-spec conversation runs) — `POST /api/v1/app-conversations` with the run's `sandbox_id`, the automation's `agent_profile_id` (else the owner's active profile), the run tags and, for plugin runs, the plugins. Presets also pass a finish-required plugin the service writes onto the sandbox's workspace volume (the conversation loads it again after a paused sandbox resumes) and, when their runner supports it, the repositories the app server can clone (`selected_repository`, `additional_repositories`): those on a provider and host the owner is connected to, from `provider_tokens_set` in `GET /api/v1/settings`. The runner clones the rest, and all of them if that read fails. The app server applies the owner's profile, MCP servers and secrets as it does for a chat, and the service checks `launched_agent_profile`. An app server without this contract (a missing route or a body it cannot validate) logs `conversation_start_fallback` and the runner creates the conversation as before, unless the automation selected an agent profile: only the app server can launch one, so that run fails with `agent_profile_unsupported`. Any other refusal fails the run. Local mode and custom tarballs skip this step. A prompt preset run with `max_budget_per_run` also sends it as the start request's top-level `max_budget_per_run`, then reads it back from the sandbox's agent server before the runner sends the prompt (see Per-Run Cost Cap); it never takes the `conversation_start_fallback`.
 7. **Start entrypoint** — `POST /api/bash/start_bash_command` (agent-server)
    - Extracts tarball, runs the setup script (the automation's `setup_script_path`; the default root `setup.sh` is skipped when absent, any other path must exist), exports env vars, runs entrypoint. Plugin-spec runs always use the bundle's root `setup.sh` wrapper
    - Native Windows local mode (the run's work dir is a drive path): the agent-server runs commands with cmd.exe, so the tarball, a JSON spec (env vars + entrypoint) and `windows_runner.py` are uploaded into the work dir and `uv run --no-project python <runner> <spec>` does the same steps, running `setup.py` instead of `setup.sh`
@@ -233,15 +237,56 @@ Completion is handled asynchronously:
 | `AUTOMATION_EVENT_PAYLOAD` | Trigger context JSON | Available to user's script; preset scripts also use it to set a descriptive conversation title |
 | `AUTOMATION_CONVERSATION_ID` | Derived by the service for `continue_conversation` runs; the started conversation's id when the app server started it | The id the script must give its conversation, so a later event on the same subject reaches it. A custom script that ignores it gets a fresh conversation per event |
 | `AUTOMATION_CONVERSATION_STARTED` | `app_server`, cloud mode, when the service started the conversation | The stock runners attach to `AUTOMATION_CONVERSATION_ID` with `RemoteConversation.attach` instead of building an agent and creating it, and register it with the workspace so the completion callback reports it as the run's conversation. Absent otherwise |
+| `AUTOMATION_MAX_BUDGET_PER_RUN` | Dispatcher, when `automation_runs.max_budget_per_run` is set | USD cap runners must pass to any conversations they create; stock preset runners fail instead of creating an uncapped fallback conversation when it is set and they are not attaching |
 | `AUTOMATION_RUNNER_REPOS` | JSON list, set with `AUTOMATION_CONVERSATION_STARTED` when the app server cloned some of a preset's repositories | The repositories the preset runner still clones itself; without it the runner clones every entry of `repos_config.json` |
+| `AUTOMATION_WORKSPACE_DIR` | The conversation's folder, cloud mode, only in a sandbox shared with other conversations | The stock runners use it as their workspace folder, so they clone repositories next to the ones the app server cloned. Absent otherwise |
 
 The SDK's `OpenHandsCloudWorkspace(local_agent_server_mode=True)` reads `SANDBOX_ID`, `SESSION_API_KEY`, and `AGENT_SERVER_PORT` from env vars automatically.
+
+## Per-Run Cost Cap
+
+`automations.max_budget_per_run` (nullable, USD) caps the accumulated LLM cost
+of each run's fresh conversation. It must be positive and finite; null means
+uncapped, and PATCH `null` clears it. `automation_runs.max_budget_per_run`
+snapshots the automation value when the run is created, so later PATCHes cannot
+change a waiting run's cap.
+
+The cap is incompatible with `continue_conversation` event triggers because
+later events are added to an existing conversation with no fresh start where the
+cap can be applied. Creation, PATCH, drafts, plugin specs, and git sync all use
+`max_budget_per_run_conflict` for that validation. In git sync, a missing
+`max_budget_per_run` key keeps the stored cap; explicit `null` clears it.
+
+Dispatch fails closed. If a run has a subject key, `_budget_mode_conflict` fails
+it before sandbox creation. Otherwise the dispatcher exports
+`AUTOMATION_MAX_BUDGET_PER_RUN` for runner-created conversations. For stock
+preset tarballs with the stock preset entrypoint/setup, the service also sends
+the cap in `POST /api/v1/app-conversations` and verifies the sandbox agent
+server advertises conversation-budget support before the runner sends the
+prompt. If app-server conversation start is unavailable for a capped preset, the
+run fails instead of falling back to an uncapped runner-created conversation.
+
+The agent server enforces the cap after each agent step, so the final step can
+overshoot. `MaxBudgetReached` is treated as a normal permanent quota failure: it
+can disable an automation through the existing unhealthy-automation rules.
+`GET /v1/capabilities` advertises `maxBudgetPerRun` when the automation service
+is otherwise ready.
 
 ## Callback & Race Condition Handling
 
 - **Callback auth**: The completion endpoint (`/runs/{id}/complete`) uses `authenticate_request`. Cloud runs use the per-user `OPENHANDS_API_KEY`; local runs use `AUTOMATION_CALLBACK_API_KEY` when configured (the service's local API key, not the agent-server session key). The authenticated user must own the run's parent automation.
 - **Optimistic locking**: Both callback endpoint and watchdog use `UPDATE ... WHERE status = 'RUNNING'` and check `CursorResult.rowcount` to handle races. Returns 409 on conflict.
-- **Sandbox cleanup**: On callback (unless `keep_alive=True`), the sandbox keeps running for `AUTOMATION_SANDBOX_EVENT_FLUSH_GRACE_SECONDS` (default 35) so its agent server can post the conversation's last buffered events to the app server (it flushes a partial batch only after 30 s idle). The watchdog then deletes it once `automation_runs.sandbox_cleanup_due_at` passes; when `AUTOMATION_SANDBOX_CLEANUP_DELAY_SECONDS` > 0 it is paused after the grace period and deleted after the delay. With both at 0 it is deleted at once. On dispatch failure, the dispatcher deletes the sandbox immediately.
+- **Sandbox cleanup**: On callback (unless `keep_alive=True`), the sandbox keeps running for `AUTOMATION_SANDBOX_EVENT_FLUSH_GRACE_SECONDS` (default 35) so its agent server can post the conversation's last buffered events to the app server (it flushes a partial batch only after 30 s idle). The watchdog then deletes it once `automation_runs.sandbox_cleanup_due_at` passes; when `AUTOMATION_SANDBOX_CLEANUP_DELAY_SECONDS` > 0 it is paused after the grace period and deleted after the delay. With both at 0 it is deleted at once. On dispatch failure, the dispatcher deletes the sandbox immediately. A sandbox shared with other conversations (`automation_runs.sandbox_shared`) is never deleted or paused for a run.
+
+### Following the Agent Profile's sandbox option
+
+An Agent Profile says where a new conversation starts: in a new sandbox, or in a new workspace in an existing sandbox. A cloud run follows its profile when the service starts its conversation through the app server (prompt and plugin presets, plugin-spec conversation runs) and the run does not continue a conversation. Runs without an Agent Profile, custom tarballs, `continue_conversation` runs and local mode always get a sandbox of their own.
+
+- The app server decides. The service sends `allow_shared_sandbox: true` and reads `shared` and `reused` from the answer. An app server that predates the flag ignores it and starts a sandbox for the run alone.
+- `shared` means other conversations may use the sandbox, now or later, including one this request had to start. The run is recorded with `sandbox_shared = true` and its conversation id.
+- In a shared sandbox the run's files go to `/workspace/.automation/runs/<run_id>` (removed when the command exits) instead of `/workspace/project`, and the runner works in the folder the app server gave the conversation (`AUTOMATION_WORKSPACE_DIR`). A run that cannot get that folder, or whose runner does not read the variable, fails instead of writing into the sandbox's project root.
+- The service never deletes or pauses a shared sandbox: not on completion, dispatch failure, cancellation or timeout. Cancelling or timing out stops the run's command and pauses its conversation (`CloudSandboxBackend._stop_run_work`). The platform's idle pause and retention clean the sandbox up.
+- A shared run without a recorded command is not verified from the sandbox's command history, which may hold another run's commands.
 
 ## Database
 
@@ -293,14 +338,16 @@ holders of `manage_automations`, and the person it runs as.
 - `visible_to(user)` (`utils/visibility.py`) is the one filter. Every read of
   an automation for a user goes through it: the list, `_get_org_automation`
   (so a hidden automation is a 404 on every `/v1/{id}` route), the tag counts,
-  the KV store's user path, and a draft's `source_automation_id`.
+  the KV store's user path, a draft's `source_automation_id`, and a factory's
+  outcome values and aggregates (a hidden automation's rows are left out).
 - Only an automation that runs as a person can be private. The create schemas
   refuse `private` together with `run_as_user_id` (422), `PATCH` refuses it on
   an automation that runs as a service account, and `POST /v1/{id}/run-as` to a
   service account resets it to `organization`.
-- A draft whose body says `private` is hidden the same way
-  (`_draft_visible_to`), and its hidden test-run automation is kept as private
-  as the draft.
+- A draft is seen only by the factory automation who saved it (`_draft_visible_to`),
+  whatever its `visibility` and the caller's permissions; for anyone else it
+  is a 404. Its hidden test-run automation is kept as private as the draft
+  says.
 - Not covered: a factory's `automation_count` includes private automations,
   Git Sync exports them (see Git Sync), and the app server still lets org
   members open a run's conversation by its link.
@@ -377,7 +424,7 @@ things such a holder needs. The first consumer is worklogs (append-only logs
 scoped to a factory), which the OpenHands server stores and serves
 (OpenHands/enterprise#1297); nothing here is specific to them.
 
-- **Run token** (`utils/factory_token.py`): the dispatcher injects
+- **Run token** (`factory/token.py`): the dispatcher injects
   `AUTOMATION_FACTORY_TOKEN` next to `AUTOMATION_KV_TOKEN`. It is an HS256 JWT
   signed with a key derived from `AUTOMATION_SERVICE_KEY` by HKDF-SHA256 (zero
   salt, 32 bytes, info `openhands-factory-run-token-v1`); the raw service key
@@ -388,13 +435,13 @@ scoped to a factory), which the OpenHands server stores and serves
   token is never stored, logged or put in `AUTOMATION_EVENT_PAYLOAD`. A run
   keeps the factory named in its token until it expires, even if its automation
   is moved to another factory mid-run, and even if the factory is deleted:
-  deleting a factory only needs no live members, so a RUNNING run of a
+  deleting a factory only needs no live factory automations, so a RUNNING run of a
   soft-deleted or moved automation can still write under the old id after the
   `deleted` notification, until the receiver's orphan purge runs. A run
   sends it as a Bearer token to a route of a service that accepts it, which
   decides what the factory may do (Enterprise's worklog routes are the first).
   The token carries the authority of the automation's code: whoever controls
-  what a factory member runs can use it. `PATCH` of a member needs
+  what a factory automation runs can use it. `PATCH` of a factory automation needs
   `manage_automations` (see Factories), but git sync, plugin refs and external
   tarball URLs are trusted as the source of that code. A draft's hidden
   test-run automation cannot be in a factory, so it never gets a token.
@@ -412,6 +459,38 @@ scoped to a factory), which the OpenHands server stores and serves
   but 204, or any failure to send, is a warning naming the org, the factory
   and the URL; it never blocks the delete. Skipped in local mode. Enterprise's
   maintenance task repairs a missed notification, so there is no retry queue.
+
+## Audit Log
+
+Every change to an automation is one `automation_change_events` row, written by
+the `before_flush` hook in `utils/change_events.py` (field names only, never
+values). `GET /v1/{id}/changes` reads them. The rows also feed the Audit Log of
+the OpenHands server (OpenHands Enterprise):
+
+- A new row is `audit_pending`. `audit_forward_loop` (`audit_forwarder.py`)
+  sends the pending rows, oldest first, every 10 seconds to
+  `POST {openhands_api_base_url}/api/service/audit-events` with the service
+  key, and clears the flag when the server answers 204.
+- The row id is the event id, and the server ignores an id it already has. Any
+  other answer, or none, leaves the row pending, and it is sent again: a server
+  that is down, or that does not have the route yet, loses nothing. The one
+  exception is 422. The server then refuses the event itself, so the row is
+  logged and dropped instead of holding up the rows behind it.
+- Actions: `automation.created`, `automation.updated`, `automation.enabled`,
+  `automation.disabled`, `automation.deleted` and `automation.run_as_changed`.
+  An edit lists the changed field names; the other actions send none.
+- The server reads the actor's email address and role from `actor_user_id`. A
+  change that no user made is sent with `actor_type` instead: `system` for the
+  service's own disables, `git_sync` for Git sync.
+- Not sent: rows from before migration 051, and the changes of a draft's
+  hidden test-run automation (`_is_draft`).
+- An event has no IP address. A change row does not keep the caller's address,
+  and the image trusts forwarded headers from every peer
+  (`FORWARDED_ALLOW_IPS`), so the address a request reports is not proof of
+  where it came from.
+- The loop does not run in local mode or without a service key. On PostgreSQL
+  it claims rows with `FOR UPDATE SKIP LOCKED`, so two replicas do not send the
+  same row.
 
 ## Preset-Based Automation Creation
 
@@ -502,10 +581,15 @@ path gained is the catalog contract the presets already had:
 - **`template` provenance** (`TemplateProvenance` in `schemas.py`), accepted by
   all three creation endpoints and stored under `preset_metadata["template"]`.
   `find_existing_template_automation` (`utils/templates.py`) is consulted first,
-  so a member enabling an entry twice gets their existing non-draft automation
+  so a factory automation enabling an entry twice gets their existing non-draft automation
   back with a 200 (a draft test's hidden DRAFT artifact is not an install).
-  The lookup is per member (`created_by_user_id`), not per org: another
-  member enabling the same entry gets their own automation, running as them.
+  The lookup is per factory automation (`created_by_user_id`), not per org: another
+  factory automation enabling the same entry gets their own automation, running as them.
+  It also skips an install the factory automation can no longer see (`visible_to`) or that
+  no longer runs for them (a manager moved it to run as themselves; a service
+  account counts only for a `manage_automations` caller), so they get a new
+  install. A re-enable that names a `visibility` or `run_as_user_id` the
+  install does not have is `409`, like a `factory_id` mismatch.
   `record_first_run_outcome` keys on the same value, so bundles get first-run
   telemetry for free.
 - **Preflight**: `POST /v1/validate` accepts `"endpoint": "/v1"`. It validates
@@ -555,7 +639,7 @@ exactly one org, the deterministic local org from `auth.py`'s
   (metadata) plus its tarball contents extracted under `tarball/**`. Those are
   the only paths the exporter owns (`is_generated_path`): other files committed
   in the same directory are left alone. `automation.yaml` carries a
-  `tarball_executables` list when any tarball member is executable, since the
+  `tarball_executables` list when any tarball factory automation is executable, since the
   extracted files are committed as plain content and the mode would otherwise
   be lost on the way back in. Slugs are unique per org
   (`AutomationGitSyncState`, `(org_id, slug)`), not globally.
@@ -619,12 +703,16 @@ exactly one org, the deterministic local org from `auth.py`'s
   and stamped with the user who last saved the org's Git Sync config
   (`configured_by_user_id`), who is also their `created_by_user_id`. They run
   as that user — in cloud mode that means minting their API key, so they must
-  stay a member of the org; re-saving the config re-stamps the owner. Local mode falls back to `_get_local_user()`.
+  stay a factory automation of the org; re-saving the config re-stamps the owner. Local mode falls back to `_get_local_user()`.
   Outside local mode an org row that was never saved from the UI has no such
   user, so new directories are skipped (logged) while already-synced
   automations keep updating. Anything pushed to the configured repo becomes an
   automation that runs under that user: treat write access to the repo like
   admin access to the org.
+- A git edit cannot move an existing DRAFT automation out of DRAFT, with or
+  without `keep_activation_local`; REST answers 409 for the same change. The
+  import skips that directory with a warning, and other edits to a draft that
+  keep it in DRAFT still import.
 - Known limit: Git Sync updates do not check `run_as_kind`. A push to the repo
   can enable an automation that runs as a service account, or change its plugin
   refs, and the automation then runs with the service account's API key. The
@@ -769,14 +857,41 @@ To bump the `openhands-sdk` / `openhands-workspace` pins by hand instead:
 3. Open a Conventional Commit PR (e.g. `fix: bump SDK to <ver>`) and squash-merge it —
    release-please handles the version bump and release.
 
-## SDK 1.63 dependency compatibility
+## Dependency release-age policy
 
-- Keep LiteLLM `>=1.108.3,<1.109` with SDK/workspace 1.63: LiteLLM 1.109
-  removed `litellm.llms.openai.chat.gpt_5_transformation`, which SDK imports
-  during startup. Keep the security floor `filelock>=4.2.1` when resolving.
-- SDK 1.63 requires Pydantic >=2.14.3. Its TypeAdapter uses TypeForm; use
-  pyright >=1.1.414 rather than ignoring Trigger argument errors or forcing
-  an incompatible Pydantic downgrade. Explicit TTLCache constructor generics
-  keep cachetools inference consistent with that checker.
+- Wait at least seven days after publication before adding or updating a
+  third-party npm or PyPI version, including transitive lockfile changes.
+  A weekly update schedule alone does not enforce this minimum age.
+- Keep Dependabot `cooldown.default-days: 7` for npm and Python version
+  updates, and preserve `tool.uv.exclude-newer = "7 days"` where configured.
+  Existing named first-party exceptions do not exempt their third-party
+  dependencies. Do not add broad exemptions or disable the cutoff to make a
+  resolver succeed.
+- Verify the exact version's publication/upload time from npm or PyPI metadata
+  (or artifact `upload-time` in `uv.lock`), not the package's creation date.
+  If age cannot be established, report the missing evidence rather than guess.
+- Security updates can bypass Dependabot cooldown. An urgent exception needs
+  explicit maintainer approval recorded in the PR with the package, version,
+  advisory/reason, and publication time. Agents must not grant themselves an
+  exception. Keep overrides narrow and remove temporary exceptions afterward.
+- Use the committed lock for reproducible installs; review newly resolved
+  artifacts before committing a lock update.
+
+Use uv >= 0.9.25 for this policy. Older versions cannot parse the boolean
+first-party exemptions and can discard the entire `[tool.uv]` table, including
+`required-version`. The committed lock rejects those versions; the Makefile
+also checks the version before syncing. Check `uv --version` before direct
+`uv sync` or `uv lock` use, especially when recreating a missing lock.
+
+## SDK dependency compatibility
+
+- `pyproject.toml` pins SDK/workspace 1.66.0 and declares LiteLLM
+  `>=1.108.3,<1.113`; `uv.lock` currently resolves LiteLLM 1.108.12. Check
+  the SDK's constraints when updating these dependencies, and keep the security
+  floor `filelock>=4.2.1` when resolving.
+- The lockfile currently resolves Pydantic 2.14.4. Use pyright >=1.1.414
+  rather than ignoring Trigger argument errors or forcing an incompatible
+  Pydantic downgrade. Explicit TTLCache constructor generics keep cachetools
+  inference consistent with that checker.
 - All-files pre-commit launches multiple pyright processes. On memory-constrained
   hosts, run whole-project `uv run pyright` once and lint checks sequentially.

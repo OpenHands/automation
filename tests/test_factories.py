@@ -26,7 +26,7 @@ from openhands.automation.auth import (
     create_http_client,
 )
 from openhands.automation.db import using_sqlite
-from openhands.automation.factory_router import lock_factory_for_assignment
+from openhands.automation.factory.router import lock_factory_for_assignment
 from openhands.automation.git_sync.loop import (
     _create_automation_from_git,
     _Owner,
@@ -113,9 +113,9 @@ async def test_create_returns_the_factory(async_client):
     assert data["name"] == "Software Factory"
     assert data["automation_count"] == 0
     assert uuid.UUID(data["id"])
+    assert data["description"] is None
     assert {"created_at", "updated_at"} <= data.keys()
     assert "slug" not in data
-    assert "description" not in data
 
 
 @pytest.mark.parametrize(
@@ -1112,7 +1112,15 @@ async def test_platform_prefix_and_invalid_keys_are_rejected_with_422(async_clie
 # --- outcome keys ---
 
 
-NUMBER_KEY = {"type": "number", "semantics": "increment", "grain": None}
+NUMBER_KEY = {
+    "type": "number",
+    "contract": 1,
+    "reporting": "events",
+    "kind": "flow",
+    "grain": None,
+    "shape": None,
+    "columns": None,
+}
 
 
 async def test_outcome_keys_are_managed_as_subresource(async_client):
@@ -1219,6 +1227,52 @@ async def test_used_outcome_key_cannot_be_retyped_or_removed(
     assert (
         await async_client.get(f"{FACTORIES}/{created['id']}/outcome-keys")
     ).json() == {"score": NUMBER_KEY}
+
+
+async def test_git_sync_round_trips_plugin_spec_outcome_stream_name(
+    async_session: AsyncSession,
+):
+    row = _automation_row(
+        "Plugin spec",
+        id=uuid.uuid4(),
+        tarball_path="plugin-spec://runtime",
+        plugin_spec={"plugin": {"source": "github:example/plugin"}, "config": {}},
+        outcome_stream_name="code-review",
+    )
+    files = serialize_automation(row, None)
+    fields = yaml.safe_load(files["automation.yaml"].decode())
+    assert fields["outcome_stream_name"] == "code-review"
+    deserialized = deserialize_automation(files)
+    assert deserialized is not None
+
+    await _create_automation_from_git(
+        async_session,
+        _Owner(TEST_USER_ID, TEST_ORG_ID),
+        "plugin-spec",
+        deserialized,
+        files,
+        "head-1",
+        [],
+    )
+
+    imported = await async_session.scalar(select(Automation))
+    assert imported is not None
+    assert imported.outcome_stream_name == "code-review"
+
+
+async def test_git_sync_export_omits_absent_outcome_stream_name():
+    row = _automation_row(
+        "Plugin spec",
+        id=uuid.uuid4(),
+        tarball_path="plugin-spec://runtime",
+        plugin_spec={"plugin": {"source": "github:example/plugin"}, "config": {}},
+    )
+
+    files = serialize_automation(row, None)
+
+    assert "outcome_stream_name" not in yaml.safe_load(
+        files["automation.yaml"].decode()
+    )
 
 
 async def test_git_sync_import_rejects_outcome_parsers_on_a_plugin_spec(

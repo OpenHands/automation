@@ -7,7 +7,7 @@ import pytest
 from openhands.automation.outcome_periods import parse_period, resolve_effective_at
 from openhands.automation.outcome_values import (
     OutcomeGrain,
-    OutcomeSemantics,
+    OutcomeReporting,
     normalize_outcome_dimensions,
 )
 
@@ -60,22 +60,22 @@ def test_a_period_that_does_not_match_the_grain_names_the_expected_format(
 
 
 def resolve(
-    semantics: OutcomeSemantics = "increment",
+    reporting: OutcomeReporting = "events",
     grain: OutcomeGrain | None = None,
     **fields,
 ):
     fields = {"period": None, "effective_at": None, "dedupe_key": None, **fields}
-    return resolve_effective_at("score", semantics, grain, now=NOW, **fields)
+    return resolve_effective_at("score", reporting, grain, now=NOW, **fields)
 
 
-def test_a_total_counts_at_the_start_of_its_period():
-    assert resolve("total", "week", period="2026-W47") == datetime(
+def test_a_period_report_counts_at_the_start_of_its_period():
+    assert resolve("periods", "week", period="2026-W47") == datetime(
         2026, 11, 16, tzinfo=UTC
     )
 
 
 def test_a_period_that_has_begun_is_accepted_even_if_it_is_not_over():
-    assert resolve("total", "month", period="2026-11") == datetime(
+    assert resolve("periods", "month", period="2026-11") == datetime(
         2026, 11, 1, tzinfo=UTC
     )
 
@@ -90,12 +90,14 @@ def test_a_period_that_has_begun_is_accepted_even_if_it_is_not_over():
         ({"period": "2026-11-24"}, "not a week period"),
     ],
 )
-def test_a_total_needs_exactly_a_period_of_its_grain_that_has_begun(fields, message):
+def test_a_period_report_needs_exactly_a_period_of_its_grain_that_has_begun(
+    fields, message
+):
     with pytest.raises(ValueError, match=message):
-        resolve("total", "week", **fields)
+        resolve("periods", "week", **fields)
 
 
-def test_an_increment_counts_now_unless_it_says_when_it_happened():
+def test_an_event_counts_now_unless_it_says_when_it_happened():
     assert resolve() == NOW
     happened = datetime(2025, 3, 1, 9, 30, tzinfo=UTC)
     assert resolve(effective_at=happened) == happened
@@ -119,8 +121,8 @@ def test_an_increment_may_be_a_few_minutes_ahead_but_not_further():
         resolve(effective_at=NOW + timedelta(minutes=6))
 
 
-def test_an_increment_has_no_period():
-    with pytest.raises(ValueError, match="period applies only to totals"):
+def test_an_event_has_no_period():
+    with pytest.raises(ValueError, match="period applies only to a key reported by"):
         resolve(period="2026-11-24")
 
 

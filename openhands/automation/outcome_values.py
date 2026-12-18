@@ -7,29 +7,75 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, Literal
 
+from openhands.automation.utils.time import to_utc
+
 
 # Persisted factory registries and parser configs depend on this cap; lowering it
 # would make existing saved outcome definitions invalid.
 MAX_OUTCOME_KEYS = 50
+# The contract the service writes. A stored key with no contract is contract 0,
+# the alpha shape.
+CURRENT_OUTCOME_CONTRACT = 1
 MAX_OUTCOME_PAYLOAD_BYTES = 64 * 1024
 MAX_OUTCOME_STRING_LENGTH = 2048
+MAX_OUTCOME_STREAM_NAME_LENGTH = 50
 OUTCOME_KEY_PATTERN = r"^[a-zA-Z0-9_.-]+$"
+OUTCOME_STREAM_NAME_PATTERN = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
 # Reserved for metrics the platform computes itself; users and agents may not
 # register or submit them.
 RESERVED_OUTCOME_KEY_PREFIX = "platform."
 
 OutcomeValueType = Literal["number", "string", "boolean", "datetime", "json"]
-# How a key's facts combine. ``increment``: each fact is an amount that happened
-# and every fact counts. ``total``: a fact is the total for one period, and a
-# later report for the same period replaces the earlier one.
-OutcomeSemantics = Literal["increment", "total"]
+# How a plugin reports a key. ``events``: one fact for each event, and every
+# fact counts. ``periods``: one number for each period, and a later report for
+# the same period replaces the earlier one.
+OutcomeReporting = Literal["events", "periods"]
+# What a number means. ``flow``: an amount that happened, so amounts add up over
+# time. ``level``: a reading of how much exists at a time, so readings do not.
+OutcomeKind = Literal["flow", "level"]
 OutcomeGrain = Literal["hour", "day", "week", "month"]
+# A named, versioned contract for the value of a json key. The service checks
+# every write against it.
+OutcomeShape = Literal["table.v1"]
 MAX_OUTCOME_DEDUPE_KEY_LENGTH = 200
 MAX_OUTCOME_DIMENSIONS = 8
 MAX_OUTCOME_DIMENSION_VALUE_LENGTH = 64
 OutcomeAggregation = Literal[
-    "sum", "count", "avg", "min", "max", "count_true", "count_false"
+    "sum", "count", "avg", "min", "max", "last", "count_true", "count_false"
 ]
+
+
+def allowed_aggregations(
+    value_type: str, kind: OutcomeKind, reporting: OutcomeReporting
+) -> list[OutcomeAggregation]:
+    """The reads that mean something for a key. ``avg`` of readings reported for
+    each event depends on how often the plugin reports, so only a level reported
+    by period may average."""
+    if value_type == "boolean":
+        return ["count", "count_true", "count_false"]
+    if value_type != "number":
+        return ["count"]
+    if kind == "flow":
+        return ["sum", "count", "avg", "min", "max"]
+    allowed: list[OutcomeAggregation] = ["last", "min", "max", "count"]
+    if reporting == "periods":
+        allowed.insert(1, "avg")
+    return allowed
+
+
+def check_aggregation(
+    key: str,
+    value_type: str,
+    kind: OutcomeKind,
+    reporting: OutcomeReporting,
+    operation: OutcomeAggregation,
+) -> None:
+    allowed = allowed_aggregations(value_type, kind, reporting)
+    if operation not in allowed:
+        raise ValueError(
+            f"{operation} does not apply to outcome key {key!r}, a {kind} of type "
+            f"{value_type}. Use one of: {', '.join(allowed)}"
+        )
 
 
 def validate_outcome_payload_size(payload: dict[str, Any]) -> dict[str, Any]:
@@ -55,6 +101,14 @@ def validate_outcome_key(key: str) -> str:
     return key
 
 
+def validate_outcome_stream_name(stream_name: str) -> str:
+    if len(stream_name) > MAX_OUTCOME_STREAM_NAME_LENGTH or not re.fullmatch(
+        OUTCOME_STREAM_NAME_PATTERN, stream_name
+    ):
+        raise ValueError(f"Invalid outcome stream name: {stream_name!r}")
+    return stream_name
+
+
 def normalize_outcome_dimensions(dimensions: dict[str, str]) -> dict[str, str]:
     """Check dimensions and return them with sorted keys, one form per set."""
     if len(dimensions) > MAX_OUTCOME_DIMENSIONS:
@@ -78,7 +132,7 @@ def _validate_string(value: str, key: str) -> str:
     return value
 
 
-def _validate_number(value: Any, key: str) -> float:
+def validate_outcome_number(value: Any, key: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ValueError(f"Outcome value '{key}' is not a number")
     if abs(value) > 2**53:
@@ -89,15 +143,19 @@ def _validate_number(value: Any, key: str) -> float:
     return numeric
 
 
-def _validate_datetime(value: Any, key: str) -> datetime:
+def validate_outcome_datetime(value: Any, key: str) -> datetime:
     if not isinstance(value, str):
         raise ValueError(f"Outcome value '{key}' is not an ISO datetime string")
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as exc:
         raise ValueError(
             f"Outcome value '{key}' is not an ISO datetime string"
         ) from exc
+    try:
+        return to_utc(parsed)
+    except ValueError as exc:
+        raise ValueError(f"Outcome value '{key}': {exc}") from None
 
 
 def _validate_json_value(value: Any, key: str) -> Any:
@@ -123,7 +181,7 @@ def _typed_columns(
         "json_value": None,
     }
     if value_type == "number":
-        columns["numeric_value"] = _validate_number(value, key)
+        columns["numeric_value"] = validate_outcome_number(value, key)
     elif value_type == "string":
         if not isinstance(value, str):
             raise ValueError(f"Outcome value '{key}' is not a string")
@@ -133,7 +191,7 @@ def _typed_columns(
             raise ValueError(f"Outcome value '{key}' is not a boolean")
         columns["boolean_value"] = value
     elif value_type == "datetime":
-        columns["datetime_value"] = _validate_datetime(value, key)
+        columns["datetime_value"] = validate_outcome_datetime(value, key)
     elif value_type == "json":
         columns["json_value"] = _validate_json_value(value, key)
     else:
@@ -147,7 +205,7 @@ def _flat_value_type(value: Any, key: str) -> OutcomeValueType:
     if isinstance(value, bool):
         return "boolean"
     if isinstance(value, int | float):
-        _validate_number(value, key)
+        validate_outcome_number(value, key)
         return "number"
     if isinstance(value, str):
         _validate_string(value, key)

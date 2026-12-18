@@ -6,7 +6,7 @@ credential used to mint a run's API key in ``utils/api_key.py``.
 
 import logging
 import uuid
-from typing import Literal
+from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -135,3 +135,27 @@ async def notify_factory_deleted(
             url,
             response.status_code,
         )
+
+
+AUDIT_EVENTS_PATH = "/api/service/audit-events"
+
+
+async def send_audit_event(client: httpx.AsyncClient, event: dict[str, Any]) -> int:
+    """Send one event to the OpenHands server's Audit Log; return the HTTP status.
+
+    204 means the Audit Log has the event. The server ignores an ``event_id``
+    it already has, so an event can be sent again.
+
+    Raises:
+        EnterpriseClientError: The request could not be sent.
+    """
+    config = get_config().service
+    url = config.openhands_api_base_url.rstrip("/") + AUDIT_EVENTS_PATH
+    # Not just httpx.HTTPError: a malformed base URL raises httpx.InvalidURL.
+    try:
+        response = await client.post(
+            url, json=event, headers={"X-Service-API-Key": config.service_key}
+        )
+    except Exception as exc:
+        raise EnterpriseClientError(type(exc).__name__) from exc
+    return response.status_code

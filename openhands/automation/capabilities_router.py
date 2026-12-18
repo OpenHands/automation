@@ -24,10 +24,11 @@ from openhands.automation.draft_schemas import (
 from openhands.automation.event_schemas import parse_event
 from openhands.automation.event_schemas.catalog import (
     SOURCE_LABELS,
+    event_options,
     pattern_can_match,
     supported_event_patterns,
 )
-from openhands.automation.factory_router import authorize_factory_change
+from openhands.automation.factory.router import authorize_factory_change
 from openhands.automation.filter_eval import FilterFunctions
 from openhands.automation.providers import builtin_sources
 from openhands.automation.scheduler import POLL_INTERVAL_SECONDS
@@ -37,6 +38,7 @@ from openhands.automation.schemas import (
     CronTrigger,
     DraftValidationError,
     EventCapabilities,
+    EventOption,
     EventTrigger,
     TriggerCapabilities,
     ValidateDraftRequest,
@@ -54,6 +56,7 @@ from openhands.automation.utils.model_profiles import (
     validate_agent_profile_combination,
     validate_model_profile_for_user,
 )
+from openhands.automation.utils.timeout import get_max_automation_timeout_seconds
 from openhands.automation.webhook_policy import trigger_webhook_validation_errors
 from openhands.workspace import GitProvider
 
@@ -114,7 +117,7 @@ async def get_capabilities(
     if not (config.service.is_local_mode or config.service.service_key):
         return CapabilitiesResponse(
             ready=False,
-            max_automation_timeout_seconds=config.sandbox.max_run_duration,
+            max_automation_timeout_seconds=get_max_automation_timeout_seconds(),
             trigger_kinds=[],
             event_sources=[],
             event_types=[],
@@ -144,10 +147,14 @@ async def get_capabilities(
         features.append("webhookDelivery")
     if config.kv.enabled:
         features.extend(["kvStore", "outcomes"])
+    # Runs with max_budget_per_run fail closed unless their agent server
+    # advertises the conversation budget contract. Prompt presets pass it to
+    # the conversation they start; custom SDK code receives it in the run env.
+    features.append("maxBudgetPerRun")
 
     return CapabilitiesResponse(
         ready=True,
-        max_automation_timeout_seconds=config.sandbox.max_run_duration,
+        max_automation_timeout_seconds=get_max_automation_timeout_seconds(),
         trigger_kinds=["cron", "event"] if event_sources else ["cron"],
         event_sources=event_sources,
         event_types=(
@@ -159,6 +166,11 @@ async def get_capabilities(
             source: patterns
             for source in event_sources
             if (patterns := supported_event_patterns(source)) is not None
+        },
+        event_options_by_source={
+            source: [EventOption.model_validate(option) for option in options]
+            for source in event_sources
+            if (options := event_options(source)) is not None
         },
         triggers=TriggerCapabilities(
             cron=CronCapabilities(

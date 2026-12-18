@@ -768,11 +768,8 @@ async def test_member_cannot_change_another_users_draft(readonly_client, async_s
     ]
 
     for response in responses:
-        assert response.status_code == 403, response.text
-        assert (
-            response.json()["detail"]
-            == "Only the draft creator can modify or dispatch it"
-        )
+        assert response.status_code == 404, response.text
+        assert response.json()["detail"] == "Automation draft not found"
     await async_session.refresh(draft)
     assert draft.name == "Another user's draft"
     assert draft.deleted_at is None
@@ -795,30 +792,37 @@ def _teammates_draft(**body) -> AutomationDraft:
     )
 
 
-async def test_member_does_not_see_another_users_private_draft(
-    readonly_client, async_session
-):
+async def test_member_sees_only_their_own_drafts(readonly_client, async_session):
+    own = AutomationDraft(
+        user_id=TEST_USER_ID,
+        org_id=TEST_ORG_ID,
+        endpoint="/v1/preset/prompt",
+        name="My draft",
+        draft_body={"name": "My draft"},
+    )
     shared = _teammates_draft()
     private = _teammates_draft(visibility="private")
-    async_session.add_all([shared, private])
+    async_session.add_all([own, shared, private])
     await async_session.commit()
 
     listed = await readonly_client.get("/api/automation/v1/drafts")
-    fetched = await readonly_client.get(f"/api/automation/v1/drafts/{private.id}")
+    fetched = [
+        await readonly_client.get(f"/api/automation/v1/drafts/{draft.id}")
+        for draft in (shared, private)
+    ]
 
     assert listed.json()["total"] == 1
-    assert [draft["id"] for draft in listed.json()["drafts"]] == [str(shared.id)]
-    assert fetched.status_code == 404
+    assert [draft["id"] for draft in listed.json()["drafts"]] == [str(own.id)]
+    assert [response.status_code for response in fetched] == [404, 404]
 
 
-async def test_manager_sees_another_users_private_draft(async_client, async_session):
-    private = _teammates_draft(visibility="private")
-    async_session.add(private)
+async def test_manager_does_not_see_another_users_draft(async_client, async_session):
+    async_session.add(_teammates_draft())
     await async_session.commit()
 
     response = await async_client.get("/api/automation/v1/drafts")
 
-    assert [draft["id"] for draft in response.json()["drafts"]] == [str(private.id)]
+    assert response.json() == {"drafts": [], "total": 0}
 
 
 async def test_private_draft_test_run_automation_is_private(

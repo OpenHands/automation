@@ -212,7 +212,8 @@ class SandboxSettings(BaseSettings):
         AUTOMATION_SANDBOX_POLL_INTERVAL: Status check interval (default: 5)
         AUTOMATION_SANDBOX_READY_TIMEOUT: Max wait for ready (default: 300)
         AUTOMATION_SANDBOX_PROVISION_MAX_ATTEMPTS: Sandboxes tried per run when
-            one fails to start before the entrypoint runs; 1 disables retries
+            one fails to start, or the sandbox API or key mint fails
+            transiently, before the entrypoint runs; 1 disables retries
             (default: 3)
         AUTOMATION_SANDBOX_PROVISION_RETRY_DELAY: Base delay in seconds before
             the next attempt, doubled per attempt with +/-50% jitter
@@ -537,10 +538,23 @@ class ServiceSettings(BaseSettings):
         # Database URL (alternative to host/port config, supports SQLite for local mode)
         AUTOMATION_DB_URL: Full database URL (e.g., sqlite+aiosqlite:////data/automations.db)
 
+        # Optional read-only/read-replica database. When unset, read-only
+        # dependencies use the primary database connection.
+        AUTOMATION_READ_DB_URL: Full database URL for heavy read-only queries
+        AUTOMATION_READ_DB_HOST: Read database host
+        AUTOMATION_READ_DB_PORT: Read database port
+        AUTOMATION_READ_DB_NAME: Read database name
+        AUTOMATION_READ_DB_USER: Read database user
+        AUTOMATION_READ_DB_PASS: Read database password
+        AUTOMATION_READ_DB_SSL_MODE: Read database SSL mode
+
         # GCP Cloud SQL
         AUTOMATION_GCP_DB_INSTANCE: Cloud SQL instance (optional)
         AUTOMATION_GCP_PROJECT: GCP project (optional)
         AUTOMATION_GCP_REGION: GCP region (optional)
+        AUTOMATION_GCP_READ_DB_INSTANCE: Cloud SQL read replica instance (optional)
+        AUTOMATION_GCP_READ_PROJECT: Cloud SQL read replica project (optional)
+        AUTOMATION_GCP_READ_REGION: Cloud SQL read replica region (optional)
 
         # Local agent-server mode (self-hosted deployments)
         AUTOMATION_AGENT_SERVER_URL: Local agent server URL (e.g., localhost:3000)
@@ -592,6 +606,8 @@ class ServiceSettings(BaseSettings):
             can be resumed (default: 0 — delete immediately).
 
         # API pagination
+        AUTOMATION_EXPENSIVE_READS_ENABLED: Enable expensive read APIs such as
+            installed factory metric card reads (default: true).
         AUTOMATION_API_DEFAULT_PAGE_SIZE: Default page size (default: 50)
         AUTOMATION_API_MAX_PAGE_SIZE: Max page size (default: 100)
 
@@ -603,9 +619,14 @@ class ServiceSettings(BaseSettings):
 
         # Auth
         AUTOMATION_SERVICE_KEY: Service key for SaaS API (required in cloud mode)
+        AUTOMATION_RUNTIME_TIMEOUT_POLICY_ENABLED: Set to false to use only
+            deployment timeouts. Enabled by default for workers configured with
+            an app service key. Local mode always uses deployment timeouts.
         AUTOMATION_FACTORY_TOKEN_TTL_SECONDS: Lifetime of the factory run token
             (default: 86400, the shared contract's 24 hours). Keep it above the
             longest possible run, or the token expires mid-run.
+        AUTOMATION_FACTORY_SPEC_MAX_AUTOMATIONS: Maximum factory automations a factory
+            spec preflight accepts (default: 20).
         AUTOMATION_WEBHOOK_SECRET: Webhook signature secret (optional)
         AUTOMATION_OPENHANDS_API_BASE_URL: OpenHands API URL (default: https://app.all-hands.dev)
 
@@ -636,10 +657,26 @@ class ServiceSettings(BaseSettings):
     #   - postgresql+asyncpg://user:pass@host/db (PostgreSQL)
     db_url: str = ""
 
+    # Optional read-only/read-replica database. When no read target is set,
+    # read-only session dependencies use the primary session factory. Read
+    # credentials fall back to the primary credentials, which lets deployments
+    # opt in with only AUTOMATION_GCP_READ_DB_INSTANCE when the replica shares
+    # the primary Cloud SQL users.
+    read_db_url: str = ""
+    read_db_host: str = ""
+    read_db_port: int | None = None
+    read_db_name: str = ""
+    read_db_user: str = ""
+    read_db_pass: str = ""
+    read_db_ssl_mode: str = ""
+
     # GCP Cloud SQL (if set, takes precedence over host/port)
     gcp_db_instance: str | None = None
     gcp_project: str | None = None
     gcp_region: str | None = None
+    gcp_read_db_instance: str | None = None
+    gcp_read_project: str | None = None
+    gcp_read_region: str | None = None
 
     # Maximum seconds to wait for a connection from the pool.
     # Prevents indefinite hangs when pool is exhausted due to slow operations.
@@ -735,7 +772,10 @@ class ServiceSettings(BaseSettings):
     # Well past any provider's own retry horizon -- GitHub gives up after ~3 days.
     integration_event_retention_days: int = 14
 
-    # API pagination
+    # API pagination and read-heavy endpoints
+    expensive_reads_enabled: bool = True
+    metric_card_stream_poll_seconds: float = Field(default=1.0, ge=0)
+
     api_default_page_size: int = 50
     api_max_page_size: int = 100
 
@@ -744,9 +784,24 @@ class ServiceSettings(BaseSettings):
     # Required in cloud mode, not needed in local mode.
     service_key: str = ""
 
+    # Discover installation-wide timeout overrides from the configured app API.
+    # Keep false as a deployment-level opt-out.
+    runtime_timeout_policy_enabled: bool = True
+
+    @property
+    def uses_runtime_timeout_policy(self) -> bool:
+        return (
+            self.runtime_timeout_policy_enabled
+            and not self.is_local_mode
+            and bool(self.service_key)
+        )
+
     # Lifetime of AUTOMATION_FACTORY_TOKEN. Enterprise checks only `exp`, so
     # this can change without a contract change.
     factory_token_ttl_seconds: int = Field(default=24 * 60 * 60, gt=0)
+
+    # Maximum factory automations allowed in one factory spec preflight.
+    factory_spec_max_automations: int = Field(default=20, ge=1)
 
     # Public base URL where this service is reachable (without /api/automation).
     # Example: https://app.all-hands.dev or https://domain/acmecorp
@@ -786,7 +841,31 @@ class ServiceSettings(BaseSettings):
         """Match migration env fallback for standard Postgres SSL variables."""
         if "db_ssl_mode" not in self.model_fields_set:
             self.db_ssl_mode = os.getenv("DB_SSL_MODE", os.getenv("PGSSLMODE", ""))
+        if "read_db_ssl_mode" not in self.model_fields_set:
+            self.read_db_ssl_mode = self.db_ssl_mode
         return self
+
+    @property
+    def read_database_configured(self) -> bool:
+        """Whether a separate read-only database target is configured."""
+        return bool(self.read_db_url or self.gcp_read_db_instance or self.read_db_host)
+
+    def read_database_settings(self) -> "ServiceSettings":
+        """Return settings for the optional read-only database connection."""
+        return self.model_copy(
+            update={
+                "db_url": self.read_db_url,
+                "db_host": self.read_db_host or self.db_host,
+                "db_port": self.read_db_port or self.db_port,
+                "db_name": self.read_db_name or self.db_name,
+                "db_user": self.read_db_user or self.db_user,
+                "db_pass": self.read_db_pass or self.db_pass,
+                "db_ssl_mode": self.read_db_ssl_mode or self.db_ssl_mode,
+                "gcp_db_instance": self.gcp_read_db_instance,
+                "gcp_project": self.gcp_read_project or self.gcp_project,
+                "gcp_region": self.gcp_read_region or self.gcp_region,
+            }
+        )
 
     @property
     def is_local_mode(self) -> bool:

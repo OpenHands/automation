@@ -408,6 +408,40 @@ class TestSetupScriptPathWiring:
         assert f"&& {_setup_step('scripts/install.sh')} && python3 main.py" in command
 
 
+@pytest.mark.skipif(os.name == "nt", reason="runs the POSIX command with bash")
+class TestWorkDirRemoval:
+    @pytest.mark.asyncio
+    @patch("openhands.automation.execution._upload", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._start_bash", new_callable=AsyncMock)
+    async def test_the_command_removes_its_work_dir_on_exit_when_asked(
+        self, mock_start_bash, mock_upload, tmp_path, monkeypatch
+    ):
+        """A run in a sandbox that outlives it leaves no files behind."""
+        tarball = tmp_path / "run.tar.gz"
+        tarball.write_bytes(build_tarball({"main.sh": "printf RAN"}))
+        monkeypatch.setattr("openhands.automation.execution.TARBALL_PATH", str(tarball))
+        work_dir = tmp_path / "runs" / "run-1"
+        mock_start_bash.return_value = "cmd-1"
+
+        await execute_in_context(
+            agent_url="https://agent.example.com",
+            session_key="key",
+            entrypoint="bash main.sh",
+            tarball_source=b"uploaded by the mock",
+            work_dir=str(work_dir),
+            remove_work_dir_on_exit=True,
+        )
+        result = subprocess.run(
+            ["bash", "-c", mock_start_bash.await_args.args[1]],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        assert result.stdout == "RAN"
+        assert not work_dir.exists()
+
+
 @pytest.mark.skipif(
     os.name == "nt",
     reason="runs the POSIX env-file prefix with bash; Windows uses windows_runner.py",

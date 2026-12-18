@@ -1,0 +1,6 @@
+install_status 201
+factory_id 8cb0328c-faf1-4b55-b060-b62960c78858
+metric_cards [{"default_view": {"headline": "window_total"}, "display": {"format": "number", "unit": "PRs"}, "id": "merged-prs", "title": "Merged PRs", "type": "metric"}]
+outcome_keys {"merged_prs": {"columns": null, "contract": 0, "grain": null, "kind": "flow", "reporting": "events", "shape": null, "type": "number"}}
+detail_status 200
+QA_PASS

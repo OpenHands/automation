@@ -8,9 +8,9 @@ contract between a dispatched run and the Agent Server it runs on. Read this
 index before driving the service, then use the matching family file as the
 recipe.
 
-Maintenance baseline: `7cda26ab0f60158a2a6dc74964e9aaf84008e04a` (first pass, 2026-10-12).
+Maintenance baseline: `6fd57ca10fe086892049482fae0b6aa7701e18d3` (1.39.0, pass of 2026-12-06).
 
-The map has **290 sub-features**.
+The map has **296 sub-features**.
 
 ## Baseline preconditions
 
@@ -76,12 +76,12 @@ them honest: [../maintenance.md](../maintenance.md).
 
 | ID | Family | What it covers | Entry points | Needs | Sub-features |
 |---|---|---|---|---|---|
-| F01 | [Service status, version and API contract](F01-service-status.md) | liveness, readiness, SDK and service versions, OpenAPI document, router order, base path | `GET /health`, `/ready`, `/sdk-version`, `/server_info`, `/api/automation/openapi.json` | baseline | 7 |
+| F01 | [Service status, version and API contract](F01-service-status.md) | liveness, readiness, SDK and service versions, deployment timeouts, OpenAPI document, router order, base path | `GET /health`, `/ready`, `/sdk-version`, `/server_info`, `/api/automation/openapi.json`, `/v1/service/deployment-timeouts` | baseline | 8 |
 | F02 | [Authentication and CORS](F02-auth-and-cors.md) | local key in header and bearer forms, session-key rotation, public routes, org scoping, permissions, auth cache, upstream errors, CORS | every `/v1` route | baseline | 18 |
 | F03 | [Capabilities and preflight validation](F03-capabilities-and-validate.md) | capabilities by configuration and readiness, schedule, trigger, sample-event and profile validation | `GET /v1/capabilities`, `POST /v1/validate` | baseline | 17 |
 | F04 | [Tarball uploads](F04-uploads.md) | upload, size and type limits, list, get, delete, use by an automation | `/v1/uploads` | baseline | 13 |
 | F05 | [Automation CRUD and tarball download](F05-automation-crud.md) | create, list and filters, get, patch, delete, change audit, run-as change, tarball download, template reuse | `/v1`, `/v1/{id}`, `/v1/{id}/tarball`, `/v1/{id}/run-as`, `/v1/{id}/changes` | baseline | 25 |
-| F06 | [Prompt and plugin presets](F06-presets.md) | prompt, plugin and plugin-spec presets, generated tarball, repos, shared templates, continue-conversation rules | `/v1/preset/prompt`, `/v1/preset/plugin`, `/v1/plugin-spec` | baseline | 16 |
+| F06 | [Prompt and plugin presets](F06-presets.md) | prompt, plugin and plugin-spec presets, factory-spec preflight, install and lifecycle, generated tarball, repos, shared templates, continue-conversation rules | `/v1/preset/prompt`, `/v1/preset/plugin`, `/v1/plugin-spec`, `/v1/factory-spec/preflight`, `/v1/factory-spec`, `/v1/factory-spec/{factory_id}/update`, `DELETE /v1/factory-spec/{factory_id}` | baseline | 19 |
 | F07 | [Dispatch and run lifecycle](F07-dispatch-and-runs.md) | dispatch, run environment, phases, callbacks, cancel, runs list, a real preset run | `/v1/{id}/dispatch`, `/v1/{id}/runs`, `/v1/runs/{run_id}/...` | baseline; `llm`, `pypi` for the preset run | 16 |
 | F08 | [Cron scheduling](F08-cron-scheduling.md) | scheduler fires, run environment, timezones, no catch-up, poll floor, disabled automations | the scheduler loop (no route) | baseline; `map run --timeout 400` | 7 |
 | F09 | [Drafts](F09-drafts.md) | draft create from prompt, raw or plugin, validation, patch, test dispatch, delete | `/v1/drafts` | baseline | 20 |
@@ -95,7 +95,7 @@ them honest: [../maintenance.md](../maintenance.md).
 | F17 | [Stream sources (Slack Socket Mode)](F17-stream-sources.md) | stream supervisor, config parsing, retries, kill switch, Socket Mode delivery | the stream supervisor (no route) | baseline; a real Slack app for two blocked bullets | 7 |
 | F18 | [Usage totals for the OpenHands server](F18-usage-report.md) | instance-wide automation count behind the service key, unconfigured and wrong-key refusals | `GET /v1/usage` | baseline | 3 |
 | F19 | [Factories](F19-factories.md) | factory create, rename, outcome-key registry, create or assign an automation, list filters (`factory_id`, `in_factory`), delete, factory lookup, change audit | `/v1/factories`, `/v1/factories/{factory_id}/outcome-keys`, `factory_id` and `in_factory` on `GET /v1`, `factory_id` on `/v1/{id}`, `GET /v1/service/factories` | baseline | 9 |
-| F20 | [Outcome values](F20-outcomes.md) | factory-scoped typed submissions, provenance, values and aggregates | `POST /v1/outcomes`, `GET /v1/factories/{factory_id}/outcomes/values`, `GET /v1/factories/{factory_id}/outcomes/aggregate` | baseline | 7 |
+| F20 | [Outcome values](F20-outcomes.md) | factory-scoped typed submissions, provenance, values and aggregates | `POST /v1/outcomes`, `GET /v1/factories/{factory_id}/outcomes/values`, `GET /v1/factories/{factory_id}/outcomes/aggregate`, `POST /v1/factories/{factory_id}/pages/default/reads` | baseline | 9 |
 | F21 | [All Hands Mode](F21-all-hands-mode.md) | the `all_hands_mode` setting, its service-account rule, the lookup the OpenHands server reads | `all_hands_mode` on the create endpoints and `PATCH /v1/{id}`, `GET /v1/service/all-hands` | baseline; a service account for one blocked bullet | 4 |
 
 ## Not mapped

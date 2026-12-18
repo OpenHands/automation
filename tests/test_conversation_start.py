@@ -233,7 +233,23 @@ class TestCloudBackendStartsTheConversation:
         assert "llm_profile" not in body
         assert "plugins" not in body
         assert "conversation_id" not in body
+        # An uncapped run's request is unchanged.
+        assert "max_budget_per_run" not in body
         assert started.agent_profile_id is None
+
+    @pytest.mark.asyncio
+    async def test_a_capped_run_sends_the_cap_at_the_top_level(self):
+        """Enterprise reads ``max_budget_per_run`` from the start request; the
+        request still carries no prompt."""
+        server = AppServer()
+        async with server.client() as client:
+            await _backend().start_conversation(
+                client, _ctx(), _start(max_budget_per_run=2.5)
+            )
+
+        body = server.posted_body()
+        assert body["max_budget_per_run"] == 2.5
+        assert "initial_message" not in body
 
     @pytest.mark.asyncio
     async def test_passes_the_derived_conversation_id_for_subject_runs(self):
@@ -405,6 +421,52 @@ class TestCloudBackendStartsTheConversation:
         assert "requested organization" in str(exc)
 
     @pytest.mark.asyncio
+    async def test_a_capped_start_the_producer_refuses_fails_the_run(self):
+        """Enterprise 1.107.0 refuses a cap on an ACP launch with a 400. It is
+        a refusal, not a missing contract, so nothing falls back to the runner."""
+        server = AppServer()
+        server.post_status = 400
+        server.post_detail = (
+            "max_budget_per_run is not supported for ACP agent launches"
+        )
+        async with server.client() as client:
+            with pytest.raises(ConversationStartError) as exc_info:
+                await _backend().start_conversation(
+                    client, _ctx(), _start(max_budget_per_run=2.5)
+                )
+
+        exc = exc_info.value
+        assert not isinstance(exc, ConversationStartUnavailable)
+        assert exc.status_code == 400
+        assert not exc.transient
+        assert "not supported for ACP agent launches" in str(exc)
+        assert len(server.requests) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_capped_start_on_a_sandbox_that_cannot_enforce_it_fails(self):
+        """Enterprise 1.107.0 fails the start task when the sandbox's SDK is
+        older than 1.59.0; no conversation is read or returned."""
+        server = AppServer()
+        server.task_statuses = ["ERROR"]
+        server.task_detail = (
+            "This sandbox requires openhands-sdk >=1.59.0 to enforce max_budget_per_run"
+        )
+        async with server.client() as client:
+            with pytest.raises(ConversationStartError) as exc_info:
+                await _backend().start_conversation(
+                    client, _ctx(), _start(max_budget_per_run=2.5)
+                )
+
+        exc = exc_info.value
+        assert exc.code == "start_task_error"
+        assert not exc.transient
+        assert "openhands-sdk >=1.59.0" in str(exc)
+        assert [r.url.path for r in server.requests] == [
+            "/api/v1/app-conversations",
+            "/api/v1/app-conversations/start-tasks",
+        ]
+
+    @pytest.mark.asyncio
     async def test_a_start_task_that_never_finishes_is_transient(self):
         server = AppServer()
         server.task_statuses = []  # WORKING forever
@@ -538,7 +600,16 @@ def _automation(**overrides: Any) -> Automation:
 
 
 _RUN = cast(
-    AutomationRun, SimpleNamespace(id=uuid.UUID("bbbbbbbb-0000-4000-8000-000000000002"))
+    AutomationRun,
+    SimpleNamespace(
+        id=uuid.UUID("bbbbbbbb-0000-4000-8000-000000000002"), max_budget_per_run=None
+    ),
+)
+_CAPPED_RUN = cast(
+    AutomationRun,
+    SimpleNamespace(
+        id=uuid.UUID("bbbbbbbb-0000-4000-8000-000000000003"), max_budget_per_run=2.5
+    ),
 )
 
 
@@ -561,6 +632,34 @@ class TestWhichRunsStartThroughTheAppServer:
                 "automationrunid": "bbbbbbbb-0000-4000-8000-000000000002",
             },
         )
+
+    def test_a_capped_prompt_preset_carries_the_runs_cap(self):
+        start = _conversation_start(_automation(), _CAPPED_RUN, None, [], {})
+        assert start is not None
+        assert start.max_budget_per_run == 2.5
+
+    def test_the_cap_comes_from_the_run_not_the_automation(self):
+        start = _conversation_start(
+            _automation(max_budget_per_run=9.0), _RUN, None, [], {}
+        )
+        assert start is not None
+        assert start.max_budget_per_run is None
+
+    def test_a_plugin_preset_sends_the_run_cap_when_the_service_starts_it(self):
+        start = _conversation_start(
+            _automation(
+                preset_metadata={
+                    "preset_type": "plugin",
+                    "plugins": [{"source": "github:acme/p"}],
+                }
+            ),
+            _CAPPED_RUN,
+            None,
+            [],
+            {},
+        )
+        assert start is not None
+        assert start.max_budget_per_run == 2.5
 
     def test_prompt_preset_without_a_profile_uses_the_owners_active_one(self):
         start = _conversation_start(
@@ -715,6 +814,31 @@ def _tarball(files: dict[str, str]) -> bytes:
     return buffer.getvalue()
 
 
+def _tar_names(tarball: bytes | str) -> set[str]:
+    assert isinstance(tarball, bytes)
+    with tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as tar:
+        return {m.name for m in tar.getmembers() if m.isfile()}
+
+
+def _tar_text(tarball: bytes | str, name: str) -> str:
+    assert isinstance(tarball, bytes)
+    with tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as tar:
+        extracted = tar.extractfile(name)
+        assert extracted is not None
+        return extracted.read().decode()
+
+
+def _with_members(tarball: bytes, extra: dict[str, str]) -> bytes:
+    """``tarball`` with ``extra`` added, replacing members of the same name."""
+    with tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as tar:
+        files = {
+            m.name: cast(Any, tar.extractfile(m)).read().decode()
+            for m in tar.getmembers()
+            if m.isfile()
+        }
+    return _tarball({**files, **extra})
+
+
 _RECORDED_REPOS = [
     {"url": "https://github.com/acme/api"},
     {"url": "git@github.com:acme/ssh.git"},
@@ -804,6 +928,9 @@ class TestExecuteRunStartsTheConversation:
         agent_profile_id: uuid.UUID | None = PROFILE_UUID,
         subject_key: str | None = None,
         tarball_path: str = "https://example.com/code.tar.gz",
+        max_budget_per_run: float | None = None,
+        entrypoint: str = "uv run main.py",
+        setup_script_path: str | None = None,
     ) -> AutomationRun:
         async with async_session_factory() as session:
             automation = Automation(
@@ -815,8 +942,10 @@ class TestExecuteRunStartsTheConversation:
                 preset_metadata=preset_metadata,
                 trigger={"type": "event", "source": "github-events", "on": "*"},
                 tarball_path=tarball_path,
-                entrypoint="uv run main.py",
+                entrypoint=entrypoint,
+                setup_script_path=setup_script_path,
                 enabled=True,
+                max_budget_per_run=max_budget_per_run,
             )
             session.add(automation)
             await session.commit()
@@ -825,6 +954,7 @@ class TestExecuteRunStartsTheConversation:
                 status=AutomationRunStatus.RUNNING,
                 started_at=utcnow(),
                 subject_key=subject_key,
+                max_budget_per_run=max_budget_per_run,
             )
             session.add(run)
             await session.commit()
@@ -863,6 +993,28 @@ class TestExecuteRunStartsTheConversation:
         else:
             backend.start_conversation = AsyncMock(return_value=start_result)
         return backend
+
+    @staticmethod
+    def _stock_prompt(**overrides: Any) -> dict[str, Any]:
+        """A capped prompt preset as the create endpoint and drafts store it."""
+        return {
+            "preset_metadata": {"preset_type": "prompt", "prompt": "hi"},
+            "tarball_path": build_internal_url(uuid.uuid4()),
+            "entrypoint": ".venv/bin/python main.py",
+            "setup_script_path": "setup.sh",
+            "max_budget_per_run": 2.5,
+            **overrides,
+        }
+
+    @pytest.fixture
+    def stored_tarball(self):
+        """The internal upload the dispatcher reads for a capped run."""
+        with patch(
+            "openhands.automation.dispatcher._download_internal_tarball",
+            new_callable=AsyncMock,
+            return_value=_generate_tarball("hi"),
+        ) as download:
+            yield download
 
     async def _reload(self, async_session_factory, run_id) -> AutomationRun:
         async with async_session_factory() as session:
@@ -1089,6 +1241,348 @@ class TestExecuteRunStartsTheConversation:
 
         env_vars = mock_execute.await_args.kwargs["env_vars"]
         assert env_vars["AUTOMATION_CONVERSATION_STARTED"] == "app_server"
+
+    @patch("openhands.automation.dispatcher.verify_agent_server_budget_capability")
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_a_capped_run_is_verified_on_the_agent_server_before_the_prompt(
+        self,
+        mock_execute,
+        mock_verify,
+        stored_tarball,
+        async_session_factory,
+        mock_settings,
+        mock_client,
+    ):
+        """Start with the cap, read it back from the sandbox's agent server with
+        its session key, and only then run the runner, which sends the prompt."""
+        order: list[str] = []
+        mock_verify.side_effect = lambda *args, **kwargs: order.append("verify")
+        mock_execute.side_effect = lambda *args, **kwargs: (
+            order.append("execute")
+            or MagicMock(success=True, bash_command_id="cmd-1", error=None)
+        )
+        run = await self._run(async_session_factory, **self._stock_prompt())
+        backend = self._backend(
+            StartedConversation(
+                conversation_id=CONVERSATION_ID, agent_profile_id=PROFILE_ID
+            )
+        )
+
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        start = backend.start_conversation.await_args.args[2]
+        assert start.max_budget_per_run == 2.5
+        mock_verify.assert_awaited_once_with(mock_client, "http://agent.test", "sk-1")
+        assert order == ["verify", "execute"]
+        env_vars = mock_execute.await_args.kwargs["env_vars"]
+        assert env_vars["AUTOMATION_CONVERSATION_STARTED"] == "app_server"
+        assert env_vars["AUTOMATION_MAX_BUDGET_PER_RUN"] == "2.5"
+        backend.release_context.assert_not_awaited()
+        stored_tarball.assert_awaited_once()
+        assert _tar_names(mock_execute.await_args.kwargs["tarball_source"]) == {
+            "main.py",
+            "outcome_prompt.py",
+            "finish_tool_hook.py",
+            "setup.sh",
+            "prompt.txt",
+        }
+        # The completion callback looks up a budget stop on this conversation.
+        reloaded = await self._reload(async_session_factory, run.id)
+        assert (reloaded.run_metadata or {})["capped_conversation_id"] == (
+            CONVERSATION_ID
+        )
+
+    @patch("openhands.automation.dispatcher.verify_agent_server_budget_capability")
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_an_unconfirmed_cap_fails_the_run_before_the_prompt(
+        self,
+        mock_execute,
+        mock_verify,
+        stored_tarball,
+        async_session_factory,
+        mock_settings,
+        mock_client,
+    ):
+        """An Enterprise that ignores the field starts an uncapped conversation;
+        the capability gate catches it and the run never sends its prompt."""
+        mock_verify.side_effect = ConversationStartError(
+            "The agent server does not advertise conversation budget support",
+            code="budget_unsupported",
+        )
+        run = await self._run(async_session_factory, **self._stock_prompt())
+        backend = self._backend(
+            StartedConversation(
+                conversation_id=CONVERSATION_ID, agent_profile_id=PROFILE_ID
+            )
+        )
+
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        mock_execute.assert_not_awaited()
+        backend.release_context.assert_awaited_once()
+        reloaded = await self._reload(async_session_factory, run.id)
+        assert reloaded.status == AutomationRunStatus.FAILED
+        detail = cast(dict, reloaded.status_detail)
+        assert detail["code"] == "budget_unsupported"
+        assert detail["source"] == "agent_server"
+        assert detail["operation"] == "start_conversation"
+        assert detail["transient"] is False
+
+    @patch("openhands.automation.dispatcher.verify_agent_server_budget_capability")
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_a_capped_run_never_falls_back_to_the_runner(
+        self,
+        mock_execute,
+        mock_verify,
+        stored_tarball,
+        async_session_factory,
+        mock_settings,
+        mock_client,
+    ):
+        """Without the start contract the runner would create an uncapped
+        conversation, so a capped run fails instead of falling back."""
+        run = await self._run(
+            async_session_factory, agent_profile_id=None, **self._stock_prompt()
+        )
+        backend = self._backend(
+            ConversationStartUnavailable("no route", status_code=404)
+        )
+
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        mock_execute.assert_not_awaited()
+        mock_verify.assert_awaited_once()
+        backend.release_context.assert_awaited_once()
+        reloaded = await self._reload(async_session_factory, run.id)
+        assert reloaded.status == AutomationRunStatus.FAILED
+        detail = cast(dict, reloaded.status_detail)
+        assert detail["code"] == "budget_unsupported"
+        assert detail["transient"] is False
+
+    @pytest.mark.parametrize(
+        ("refusal", "status_code", "code"),
+        [
+            (
+                ConversationStartError(
+                    "OpenHands API refused to start the conversation (HTTP 400): "
+                    "max_budget_per_run is not supported for ACP agent launches",
+                    status_code=400,
+                ),
+                400,
+                "ConversationStartError",
+            ),
+            (
+                ConversationStartError(
+                    "OpenHands API failed to start the conversation: This sandbox "
+                    "requires openhands-sdk >=1.59.0 to enforce max_budget_per_run",
+                    code="start_task_error",
+                ),
+                None,
+                "start_task_error",
+            ),
+        ],
+        ids=["acp-refusal", "old-sandbox-sdk"],
+    )
+    @patch("openhands.automation.dispatcher.verify_agent_server_budget_capability")
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_a_cap_the_producer_refuses_fails_before_the_prompt(
+        self,
+        mock_execute,
+        mock_verify,
+        refusal,
+        status_code,
+        code,
+        stored_tarball,
+        async_session_factory,
+        mock_settings,
+        mock_client,
+    ):
+        """The producer's own refusal is final and kept as it said it: no
+        no runner, no prompt, and the sandbox is released."""
+        run = await self._run(async_session_factory, **self._stock_prompt())
+        backend = self._backend(refusal)
+
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        mock_execute.assert_not_awaited()
+        mock_verify.assert_awaited_once()
+        backend.release_context.assert_awaited_once()
+        reloaded = await self._reload(async_session_factory, run.id)
+        assert reloaded.status == AutomationRunStatus.FAILED
+        assert reloaded.bash_command_id is None
+        detail = cast(dict, reloaded.status_detail)
+        assert detail["code"] == code
+        assert detail.get("status_code") == status_code
+        assert detail["source"] == "openhands_api"
+        assert detail["operation"] == "start_conversation"
+        assert detail["transient"] is False
+        assert str(refusal) in (reloaded.error_detail or "")
+        # No conversation was verified, so no callback can mark a budget stop.
+        assert "capped_conversation_id" not in (reloaded.run_metadata or {})
+
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_a_capped_continue_conversation_run_fails_before_a_sandbox(
+        self,
+        mock_execute,
+        async_session_factory,
+        mock_settings,
+        mock_client,
+    ):
+        run = await self._run(
+            async_session_factory,
+            preset_metadata={"preset_type": "prompt", "prompt": "hi"},
+            subject_key="acme/repo/1",
+            max_budget_per_run=2.5,
+        )
+        backend = self._backend(None)
+
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        backend.get_execution_context.assert_not_awaited()
+        backend.start_conversation.assert_not_awaited()
+        mock_execute.assert_not_awaited()
+        reloaded = await self._reload(async_session_factory, run.id)
+        assert reloaded.status == AutomationRunStatus.FAILED
+        detail = cast(dict, reloaded.status_detail)
+        assert detail["code"] == "budget_unsupported_mode"
+        assert detail["kind"] == "blocked"
+        assert detail["transient"] is False
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"entrypoint": "bash run.sh"},
+            {"setup_script_path": "scripts/setup.sh"},
+            {"setup_script_path": None},
+            {"tarball_path": "https://example.com/code.tar.gz"},
+        ],
+        ids=["entrypoint", "setup-script", "no-setup-script", "external-tarball"],
+    )
+    @patch("openhands.automation.dispatcher.verify_agent_server_budget_capability")
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_a_capped_custom_runner_receives_the_budget_env(
+        self,
+        mock_execute,
+        mock_verify,
+        overrides,
+        stored_tarball,
+        async_session_factory,
+        mock_settings,
+        mock_client,
+    ):
+        mock_execute.return_value = MagicMock(
+            success=True, bash_command_id="cmd-1", error=None
+        )
+        run = await self._run(async_session_factory, **self._stock_prompt(**overrides))
+        backend = self._backend(None)
+
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        mock_verify.assert_awaited_once()
+        mock_execute.assert_awaited_once()
+        env_vars = mock_execute.await_args.kwargs["env_vars"]
+        assert env_vars["AUTOMATION_MAX_BUDGET_PER_RUN"] == "2.5"
+
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_an_uncapped_custom_runner_is_unchanged(
+        self, mock_execute, async_session_factory, mock_settings, mock_client
+    ):
+        """The stock runner requirement is for capped runs only."""
+        mock_execute.return_value = MagicMock(
+            success=True, bash_command_id="cmd-1", error=None
+        )
+        run = await self._run(
+            async_session_factory,
+            **self._stock_prompt(
+                max_budget_per_run=None,
+                tarball_path="https://example.com/code.tar.gz",
+                entrypoint="bash run.sh",
+                setup_script_path="scripts/setup.sh",
+            ),
+        )
+        backend = self._backend(
+            StartedConversation(
+                conversation_id=CONVERSATION_ID, agent_profile_id=PROFILE_ID
+            )
+        )
+
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        kwargs = mock_execute.await_args.kwargs
+        assert kwargs["entrypoint"] == "bash run.sh"
+        assert kwargs["setup_script_path"] == "scripts/setup.sh"
+        assert kwargs["tarball_source"] == "https://example.com/code.tar.gz"
+        assert "AUTOMATION_MAX_BUDGET_PER_RUN" not in kwargs["env_vars"]
+
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_an_uncapped_preset_keeps_its_other_members(
+        self,
+        mock_execute,
+        stored_tarball,
+        async_session_factory,
+        mock_settings,
+        mock_client,
+    ):
+        """Uncapped runs still get ``with_current_preset_runner``, which copies
+        members other than the runner files through."""
+        stored_tarball.return_value = _with_members(
+            _generate_tarball("hi"), {"notes.md": "kept"}
+        )
+        mock_execute.return_value = MagicMock(
+            success=True, bash_command_id="cmd-1", error=None
+        )
+        run = await self._run(
+            async_session_factory, **self._stock_prompt(max_budget_per_run=None)
+        )
+        backend = self._backend(
+            StartedConversation(
+                conversation_id=CONVERSATION_ID, agent_profile_id=PROFILE_ID
+            )
+        )
+
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        sent = mock_execute.await_args.kwargs["tarball_source"]
+        assert _tar_text(sent, "notes.md") == "kept"
+
+    @patch("openhands.automation.dispatcher.verify_agent_server_budget_capability")
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_an_uncapped_run_is_not_read_back(
+        self,
+        mock_execute,
+        mock_verify,
+        async_session_factory,
+        mock_settings,
+        mock_client,
+    ):
+        run = await self._run(
+            async_session_factory,
+            preset_metadata={"preset_type": "prompt", "prompt": "hi"},
+        )
+        backend = self._backend(
+            StartedConversation(
+                conversation_id=CONVERSATION_ID, agent_profile_id=PROFILE_ID
+            )
+        )
+        mock_execute.return_value = MagicMock(
+            success=True, bash_command_id="cmd-1", error=None
+        )
+
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(run, mock_settings, async_session_factory, mock_client)
+
+        mock_verify.assert_not_awaited()
+        assert backend.start_conversation.await_args.args[2].max_budget_per_run is None
+        env_vars = mock_execute.await_args.kwargs["env_vars"]
+        assert "AUTOMATION_MAX_BUDGET_PER_RUN" not in env_vars
 
     @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
     async def test_the_finish_plugin_is_in_the_sandbox_before_the_start(
@@ -1647,6 +2141,13 @@ class TestRunnersAttachToTheStartedConversation:
         source = (PRESETS_DIR / preset_name / "sdk_main.py").read_text()
         assert "RemoteConversation.attach(" in source
 
+    @pytest.mark.parametrize("preset_name", PRESETS)
+    def test_source_works_in_the_folder_the_service_names(self, preset_name):
+        """In a shared sandbox that is the conversation's own folder."""
+        source = (PRESETS_DIR / preset_name / "sdk_main.py").read_text()
+        assert 'workspace_dir = os.environ.get("AUTOMATION_WORKSPACE_DIR")' in source
+        assert '**({"working_dir": workspace_dir} if workspace_dir else {}),' in source
+
     @pytest.mark.parametrize("preset_name", ["prompt", "plugin"])
     def test_repository_instructions_ride_in_the_task_message(self, preset_name):
         """The app server built the system prompt before the runner cloned the
@@ -1803,3 +2304,15 @@ class TestPresetRunnersLaunchTheProfileLocally:
         )
         assert "workspace.get_secrets(agent_profile_id=LAUNCH_PROFILE_ID)" in source
         assert "    elif LAUNCH_PROFILE_ID:\n" in source
+
+
+def test_the_prompt_runner_passes_a_cap_to_conversations_it_creates():
+    """Local and custom SDK runs create their own conversations with the env cap."""
+    source = (PRESETS_DIR / "prompt" / "sdk_main.py").read_text()
+
+    parser = 'max_budget_env = os.environ.get("AUTOMATION_MAX_BUDGET_PER_RUN")'
+    assert parser in source
+    assert 'request_kwargs["max_budget_per_run"] = max_budget_per_run' in source
+    assert 'conversation_kwargs["max_budget_per_run"] = max_budget_per_run' in source
+    assert source.index(parser) < source.index("conversation = Conversation(")
+    assert source.index(parser) < source.index("conversation.send_message(USER_PROMPT)")

@@ -188,6 +188,13 @@ async def skip_pending_runs_for_disabled_automation(
             completed_at=completed_at,
             error_detail="Automation disabled",
             status_detail=status_detail,
+            # These runs never start, so they must not keep holding their
+            # subject: later events would fold into them instead of opening a
+            # run once the automation is enabled again.
+            subject_released_at=case(
+                (AutomationRun.subject_key.is_not(None), completed_at),
+                else_=AutomationRun.subject_released_at,
+            ),
         )
     )
     return result.rowcount or 0
@@ -233,6 +240,7 @@ async def create_pending_run(
             telemetry_distinct_id or automation.telemetry_distinct_id
         ),
         observability_parent_span_context=observability_parent_span_context,
+        max_budget_per_run=automation.max_budget_per_run,
     )
     session.add(run)
 
@@ -328,20 +336,30 @@ async def update_sandbox_id(
     session_factory: async_sessionmaker[AsyncSession],
     run_id: uuid.UUID,
     sandbox_id: str,
+    shared: bool = False,
+    conversation_id: str | None = None,
 ) -> None:
     """Store the sandbox ID on the automation run for later verification.
+
+    For a ``shared`` sandbox the same write records that, with the run's
+    conversation: ending the run then stops its work and leaves the sandbox.
 
     Args:
         session_factory: Async session factory
         run_id: The run ID to update
         sandbox_id: The sandbox ID to store
+        shared: Whether other conversations may use the sandbox
+        conversation_id: The run's conversation in a shared sandbox
     """
+    values: dict[str, Any] = {"sandbox_id": sandbox_id}
+    if shared:
+        values["sandbox_shared"] = True
+        if conversation_id:
+            values["conversation_id"] = conversation_id
     try:
         async with session_factory() as session:
             await session.execute(
-                update(AutomationRun)
-                .where(AutomationRun.id == run_id)
-                .values(sandbox_id=sandbox_id)
+                update(AutomationRun).where(AutomationRun.id == run_id).values(**values)
             )
             await session.commit()
     except Exception:
@@ -389,6 +407,23 @@ async def update_run_resolved_runtime(
             await session.commit()
     except Exception:
         logger.exception("Failed to update resolved_runtime for run %s", run_id)
+
+
+async def record_run_metadata(
+    session_factory: async_sessionmaker[AsyncSession],
+    run_id: uuid.UUID,
+    values: dict[str, Any],
+) -> None:
+    """Merge ``values`` into a run's ``run_metadata`` (best effort)."""
+    try:
+        async with session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            if run is None:
+                return
+            run.run_metadata = {**(run.run_metadata or {}), **values}
+            await session.commit()
+    except Exception:
+        logger.exception("Failed to update run_metadata for run %s", run_id)
 
 
 async def update_run_timeout_at(
@@ -543,6 +578,7 @@ async def expire_aged_deferred_runs(
     *,
     max_age_seconds: int,
     status_detail: dict,
+    claim_grace_seconds: int = 0,
     limit: int = 100,
 ) -> int:
     """Terminally SKIP deferred runs whose max deferral age has passed.
@@ -552,6 +588,11 @@ async def expire_aged_deferred_runs(
     dispatch attempt, but a poll that finds every slot occupied returns before
     claiming, so a deferred run can sit PENDING indefinitely behind a full cap.
     This sweep reaps those rows on every poll regardless of available capacity.
+
+    A run is only reaped once its retry date is ``claim_grace_seconds`` old.
+    The last deferral is capped at the max age, so the run comes due at the
+    same moment it ages out; the grace lets a dispatch poll claim it for its
+    final attempt before the sweep, which runs first, takes it.
 
     Selects PENDING runs whose retry date and max age have both passed and
     updates them in one guarded statement, so a run cancelled or claimed
@@ -577,7 +618,8 @@ async def expire_aged_deferred_runs(
             .where(
                 AutomationRun.status == AutomationRunStatus.PENDING,
                 AutomationRun.deferred_until.is_not(None),
-                AutomationRun.deferred_until <= now,
+                AutomationRun.deferred_until
+                <= now - timedelta(seconds=claim_grace_seconds),
                 AutomationRun.created_at <= deadline,
             )
             .order_by(AutomationRun.created_at.asc())

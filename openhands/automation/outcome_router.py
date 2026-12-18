@@ -3,16 +3,16 @@
 import logging
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import ColumnElement, func, select
+from sqlalchemy import ColumnElement, exists, func, select
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.auth import AuthenticatedUser, require_permission
-from openhands.automation.db import get_session
-from openhands.automation.factory_router import get_org_factory
+from openhands.automation.db import get_read_session, get_session
+from openhands.automation.factory.router import get_org_factory
 from openhands.automation.kv_router import KVAuthContext, get_kv_auth_context
 from openhands.automation.models import (
     Automation,
@@ -20,27 +20,39 @@ from openhands.automation.models import (
     AutomationRun,
     Factory,
 )
-from openhands.automation.outcome_aggregation import aggregate_buckets, aggregate_total
+from openhands.automation.outcome_aggregation import aggregate_points, aggregate_total
+from openhands.automation.outcome_key_registry import unsupported_outcome_key_reason
 from openhands.automation.outcome_parsers import parse_outcome_payload
 from openhands.automation.outcome_periods import resolve_effective_at
 from openhands.automation.outcome_schemas import (
-    OutcomeAggregateBucket,
+    OutcomeAggregatePoint,
     OutcomeAggregateResponse,
     OutcomeValueResponse,
     OutcomeValuesResponse,
     SubmitOutcomeRequest,
     SubmitOutcomeResponse,
 )
+from openhands.automation.outcome_shapes import validate_shape_value
 from openhands.automation.outcome_values import (
+    MAX_OUTCOME_STREAM_NAME_LENGTH,
+    OUTCOME_STREAM_NAME_PATTERN,
     OutcomeAggregation,
+    check_aggregation,
     extract_outcome_value_columns,
     normalize_outcome_values,
 )
-from openhands.automation.utils import utcnow
+from openhands.automation.utils import UtcInstant, utcnow
+from openhands.automation.utils.visibility import visible_to
 
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1", tags=["Outcomes"])
+StreamNameQuery = Annotated[
+    str | None,
+    Query(
+        max_length=MAX_OUTCOME_STREAM_NAME_LENGTH, pattern=OUTCOME_STREAM_NAME_PATTERN
+    ),
+]
 _require_view_automations = require_permission("view_automations")
 MAX_OUTCOME_ROWS_PER_RUN = 1000
 
@@ -120,15 +132,24 @@ async def submit_outcome(
         else:
             raise ValueError("An outcome submission needs values or payload")
         for columns in columns_list:
+            if reason := unsupported_outcome_key_reason(factory, columns["key"]):
+                raise ValueError(
+                    f"Outcome key {columns['key']!r} is not supported: {reason}"
+                )
             if factory.outcome_key_types.get(columns["key"]) != columns["value_type"]:
                 raise ValueError(
                     f"Outcome key {columns['key']!r} is not registered "
                     f"with type {columns['value_type']!r}"
                 )
-            semantics, grain = factory.outcome_semantics(columns["key"])
+            shape, shape_columns = factory.outcome_shape(columns["key"])
+            if shape is not None:
+                validate_shape_value(
+                    shape, shape_columns, columns["json_value"], columns["key"]
+                )
+            _, reporting, grain = factory.outcome_contract(columns["key"])
             columns["effective_at"] = resolve_effective_at(
                 columns["key"],
-                semantics,
+                reporting,
                 grain,
                 period=body.period,
                 effective_at=body.effective_at,
@@ -162,6 +183,7 @@ async def submit_outcome(
             automation_id=automation.id,
             run_id=run_id,
             source=source,
+            stream_name=automation.outcome_stream_name,
             created_at=now,
             dedupe_key=body.dedupe_key,
             dimensions=body.dimensions,
@@ -189,7 +211,7 @@ async def submit_outcome(
 
 
 def _fact_conditions(
-    org_id: uuid.UUID,
+    user: AuthenticatedUser,
     factory_id: uuid.UUID,
     *,
     key: str | None,
@@ -199,9 +221,18 @@ def _fact_conditions(
     since: datetime | None,
     until: datetime | None,
 ) -> list[ColumnElement[bool]]:
+    # A private automation's facts are as hidden as the automation itself
+    # (``visible_to``), so a hidden ``automation_id`` reads as no rows. Only an
+    # automation that exists can hide a fact: soft-deleted visible automations
+    # and facts with no automation row read as before. One primary-key probe
+    # per fact.
     conditions = [
         AutomationOutcomeValue.factory_id == factory_id,
-        AutomationOutcomeValue.org_id == org_id,
+        AutomationOutcomeValue.org_id == user.org_id,
+        ~exists().where(
+            Automation.id == AutomationOutcomeValue.automation_id,
+            ~visible_to(user),
+        ),
     ]
     if key is not None:
         conditions.append(AutomationOutcomeValue.key == key)
@@ -225,14 +256,15 @@ async def list_factory_outcome_values(
     key: str | None = Query(default=None, min_length=1, max_length=100),
     run_id: uuid.UUID | None = None,
     source: Literal["agent", "user", "platform"] | None = None,
-    since: datetime | None = Query(
+    stream_name: StreamNameQuery = None,
+    since: UtcInstant | None = Query(
         default=None,
         description=(
             "Inclusive lower bound on the time a fact counts at: the start of its "
             "period, the time it happened, or the time it was received."
         ),
     ),
-    until: datetime | None = Query(
+    until: UtcInstant | None = Query(
         default=None,
         description=(
             "Exclusive upper bound on the time a fact counts at, so adjacent windows "
@@ -243,11 +275,12 @@ async def list_factory_outcome_values(
     offset: int = Query(default=0, ge=0),
     user: AuthenticatedUser = Depends(_require_view_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
+    read_session: AsyncSession = Depends(get_read_session),
 ) -> OutcomeValuesResponse:
     await get_org_factory(session, user.org_id, factory_id)
 
     conditions = _fact_conditions(
-        user.org_id,
+        user,
         factory_id,
         key=key,
         automation_id=automation_id,
@@ -256,12 +289,14 @@ async def list_factory_outcome_values(
         since=since,
         until=until,
     )
+    if stream_name is not None:
+        conditions.append(AutomationOutcomeValue.stream_name == stream_name)
 
-    total_result = await session.execute(
+    total_result = await read_session.execute(
         select(func.count()).select_from(AutomationOutcomeValue).where(*conditions)
     )
     total = total_result.scalar_one()
-    result = await session.execute(
+    result = await read_session.execute(
         select(AutomationOutcomeValue)
         .where(*conditions)
         .order_by(
@@ -287,29 +322,39 @@ async def aggregate_factory_outcome_values(
     automation_id: uuid.UUID | None = None,
     run_id: uuid.UUID | None = None,
     source: Literal["agent", "user", "platform"] | None = None,
-    since: datetime | None = Query(
+    stream_name: StreamNameQuery = None,
+    since: UtcInstant | None = Query(
         default=None,
         description=(
             "Inclusive lower bound on the time a fact counts at: the start of its "
             "period, the time it happened, or the time it was received."
         ),
     ),
-    until: datetime | None = Query(
+    until: UtcInstant | None = Query(
         default=None,
         description=(
             "Exclusive upper bound on the time a fact counts at, so adjacent windows "
             "never count the same row."
         ),
     ),
-    group_by: Literal["none", "day", "week", "month"] = "none",
+    group_by: Literal["none", "hour", "day", "week", "month"] = "none",
     user: AuthenticatedUser = Depends(_require_view_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
+    read_session: AsyncSession = Depends(get_read_session),
 ) -> OutcomeAggregateResponse:
     factory = await get_org_factory(session, user.org_id, factory_id)
-    semantics, _ = factory.outcome_semantics(key)
+    if reason := unsupported_outcome_key_reason(factory, key):
+        raise HTTPException(422, f"Outcome key {key!r} is not supported: {reason}")
+    kind, reporting, _ = factory.outcome_contract(key)
+    value_type = factory.outcome_key_types.get(key)
+    if value_type is not None:
+        try:
+            check_aggregation(key, value_type, kind, reporting, operation)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
 
     conditions = _fact_conditions(
-        user.org_id,
+        user,
         factory_id,
         key=key,
         automation_id=automation_id,
@@ -319,7 +364,9 @@ async def aggregate_factory_outcome_values(
         until=until,
     )
     if group_by == "none":
-        total = await aggregate_total(session, conditions, operation, semantics)
+        total = await aggregate_total(
+            read_session, conditions, operation, reporting, stream_name
+        )
         return OutcomeAggregateResponse(
             key=key,
             operation=operation,
@@ -328,8 +375,8 @@ async def aggregate_factory_outcome_values(
             since=since,
             until=until,
         )
-    buckets = await aggregate_buckets(
-        session, conditions, operation, group_by, semantics
+    points = await aggregate_points(
+        read_session, conditions, operation, group_by, reporting, stream_name
     )
     return OutcomeAggregateResponse(
         key=key,
@@ -337,10 +384,8 @@ async def aggregate_factory_outcome_values(
         group_by=group_by,
         since=since,
         until=until,
-        buckets=[
-            OutcomeAggregateBucket(
-                bucket=item.bucket, value=item.value, count=item.count
-            )
-            for item in buckets
+        points=[
+            OutcomeAggregatePoint(time=item.time, value=item.value, count=item.count)
+            for item in points
         ],
     )

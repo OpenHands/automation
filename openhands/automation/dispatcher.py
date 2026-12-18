@@ -43,6 +43,7 @@ from openhands.automation.config import ServiceSettings, get_config
 from openhands.automation.conversations import COALESCED_TURNS_KEY
 from openhands.automation.db import using_sqlite
 from openhands.automation.exceptions import (
+    AgentProfileSandboxError,
     ConcurrencyLimitReachedError,
     ConversationStartError,
     ConversationStartUnavailable,
@@ -53,6 +54,7 @@ from openhands.automation.exceptions import (
     TarballNotFoundError,
 )
 from openhands.automation.execution import execute_in_context, upload_files
+from openhands.automation.factory.token import create_factory_token
 from openhands.automation.models import (
     Automation,
     AutomationRun,
@@ -72,8 +74,14 @@ from openhands.automation.plugin_specs import (
     PluginSpecError,
     build_execution_payload,
     plugin_secret_names,
+    runtime_metadata_env,
 )
-from openhands.automation.preset_router import with_current_preset_runner
+from openhands.automation.preset_router import (
+    is_stock_preset_invocation,
+    preset_runner_kind,
+    with_current_preset_runner,
+)
+from openhands.automation.runtime_policy import RUN_TIMEOUT_METADATA_KEY
 from openhands.automation.subjects import conversation_id_for, service_account_id_of
 from openhands.automation.telemetry import (
     capture_automation_event,
@@ -85,7 +93,13 @@ from openhands.automation.utils.app_server_repos import (
     RepositorySplit,
     split_repositories,
 )
-from openhands.automation.utils.factory_token import create_factory_token
+from openhands.automation.utils.conversation_budget import (
+    BUDGET_UNSUPPORTED,
+    BUDGET_UNSUPPORTED_MODE,
+    CAPPED_CONVERSATION_KEY,
+    MAX_BUDGET_PER_RUN_ENV,
+    verify_agent_server_budget_capability,
+)
 from openhands.automation.utils.finish_plugin import (
     finish_plugin_dir,
     finish_plugin_files,
@@ -100,6 +114,7 @@ from openhands.automation.utils.run import (
     expire_aged_deferred_runs,
     mark_run_status,
     mark_run_terminal,
+    record_run_metadata,
     requeue_deferred_run,
     run_is_running,
     update_bash_command_id,
@@ -121,6 +136,7 @@ from openhands.automation.utils.tarball_validation import (
 )
 from openhands.automation.utils.time import utcnow
 from openhands.automation.utils.timeout import resolve_automation_timeout_seconds
+from openhands.automation.utils.transient import classify_httpx_transient_error
 from openhands.automation.utils.unhealthy import (
     maybe_disable_unhealthy_automation_after_run,
 )
@@ -173,6 +189,13 @@ _RUN_AS_API_KEY_STATUS_CODES = frozenset({403, 404})
 _SERVICE_KEY_API_KEY_STATUS_CODES = frozenset({401})
 
 
+def _api_key_error_is_transient(exc: APIKeyError) -> bool:
+    """A 5xx, 408, 429 or network failure of the key mint may pass on retry."""
+    if exc.status_code is not None:
+        return _is_retryable_http_status(exc.status_code)
+    return isinstance(exc.__cause__, httpx.RequestError)
+
+
 def _api_key_error_status_detail(
     exc: APIKeyError, *, operation: str, error: str
 ) -> dict[str, Any]:
@@ -190,10 +213,13 @@ def _api_key_error_status_detail(
         kind, transient = RunStatusDetailKind.AUTH, False
     elif status_code in _SERVICE_KEY_API_KEY_STATUS_CODES:
         kind, transient = RunStatusDetailKind.UNKNOWN, False
-    elif status_code is not None and _is_retryable_http_status(status_code):
-        kind, transient = _run_status_kind_for_http_status(status_code), True
-    elif isinstance(exc.__cause__, httpx.RequestError):
-        kind, transient = RunStatusDetailKind.TRANSPORT, True
+    elif _api_key_error_is_transient(exc):
+        kind = (
+            RunStatusDetailKind.TRANSPORT
+            if status_code is None
+            else _run_status_kind_for_http_status(status_code)
+        )
+        transient = True
     else:
         kind, transient = RunStatusDetailKind.UNKNOWN, False
     return make_run_status_detail(
@@ -242,6 +268,16 @@ def _conversation_tags(automation: Automation, run: AutomationRun) -> dict[str, 
     }
 
 
+def _run_agent_profile_id(
+    automation: Automation, resolved_runtime: dict[str, Any] | None
+) -> str | None:
+    """The agent profile a run selects, for its sandbox and its conversation."""
+    agent_profile_id = (resolved_runtime or {}).get(
+        "agent_profile_id"
+    ) or automation.agent_profile_id
+    return str(agent_profile_id) if agent_profile_id else None
+
+
 def _conversation_start(
     automation: Automation,
     run: AutomationRun,
@@ -250,6 +286,8 @@ def _conversation_start(
     env_vars: dict[str, str],
     runner_takes_repository_list: bool = False,
     git_connections: Mapping[str, str | None] | None = None,
+    preset_kind: str | None = None,
+    require_matching_preset_runner: bool = False,
 ) -> ConversationStart | None:
     """What the app server needs to start this run's conversation, or None.
 
@@ -267,9 +305,6 @@ def _conversation_start(
     if resolved_runtime is not None:
         if resolved_runtime.get("runner") != "conversation":
             return None
-        agent_profile_id = (
-            resolved_runtime.get("agent_profile_id") or automation.agent_profile_id
-        )
         # The agent profile owns the model for plugin-spec runs.
         llm_profile = None
         plugins = [
@@ -278,6 +313,8 @@ def _conversation_start(
         ]
         repositories: list[dict[str, Any]] = []
     elif preset_type in _STOCK_PRESET_TYPES:
+        if require_matching_preset_runner and preset_kind != preset_type:
+            return None
         preset_plugins: list[dict[str, Any]] = []
         if preset_type == "plugin":
             preset_plugins = (automation.preset_metadata or {}).get("plugins") or []
@@ -288,7 +325,6 @@ def _conversation_start(
         # The presets require the finish tool; the app server's start request
         # takes that requirement as a plugin (see utils/finish_plugin.py).
         plugins = [{"source": finish_plugin_dir(str(run.id))}, *preset_plugins]
-        agent_profile_id = automation.agent_profile_id
         llm_profile = automation.model
         repositories = (
             [
@@ -305,13 +341,36 @@ def _conversation_start(
     else:
         return None
     return ConversationStart(
-        agent_profile_id=str(agent_profile_id) if agent_profile_id else None,
+        agent_profile_id=_run_agent_profile_id(automation, resolved_runtime),
         llm_profile=llm_profile or None,
         conversation_id=env_vars.get("AUTOMATION_CONVERSATION_ID"),
         plugins=plugins,
         tags=_conversation_tags(automation, run),
         repositories=repositories,
+        # If the service starts the conversation, the cap belongs in that
+        # start request. Otherwise the run env carries it for SDK code to pass
+        # to conversations it creates.
+        max_budget_per_run=run.max_budget_per_run,
     )
+
+
+def _budget_mode_conflict(run: AutomationRun) -> str | None:
+    """Why a capped run cannot run capped here, or None (uncapped runs too).
+
+    A run that continues an existing subject conversation has no fresh
+    conversation start where the cap can be applied. Other run shapes are
+    allowed: stock presets pass the cap to the conversation they create, while
+    custom SDK code receives it in ``AUTOMATION_MAX_BUDGET_PER_RUN`` and must
+    apply it to the conversations it starts.
+    """
+    if run.max_budget_per_run is None:
+        return None
+    if run.subject_key:
+        return (
+            "max_budget_per_run cannot apply to a continue_conversation run: its "
+            "events reach an existing conversation"
+        )
+    return None
 
 
 def _repository_split(
@@ -368,21 +427,48 @@ async def _owner_git_connections(
         return None
 
 
+def _runner_source(tarball_source: bytes | str | None) -> bytes:
+    """The runner (``main.py``) of a tarball the service holds, else empty."""
+    if not isinstance(tarball_source, bytes):
+        return b""
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tarball_source), mode="r:*") as tar:
+            member = tar.extractfile("main.py")
+            return member.read() if member is not None else b""
+    except (tarfile.TarError, KeyError, OSError):
+        return b""
+
+
 def _runner_takes_repository_list(tarball_source: bytes | str | None) -> bool:
     """Whether a preset tarball's runner clones only ``AUTOMATION_RUNNER_REPOS``.
 
     A preset tarball keeps the runner it was created with, so an automation
     created before this support still clones every recorded repository itself.
     """
-    if not isinstance(tarball_source, bytes):
-        return False
-    try:
-        with tarfile.open(fileobj=io.BytesIO(tarball_source), mode="r:*") as tar:
-            member = tar.extractfile("main.py")
-            source = member.read() if member is not None else b""
-    except (tarfile.TarError, KeyError, OSError):
-        return False
-    return b"AUTOMATION_RUNNER_REPOS" in source
+    return b"AUTOMATION_RUNNER_REPOS" in _runner_source(tarball_source)
+
+
+def _check_shared_sandbox_run(
+    started: StartedConversation | None, tarball_source: bytes | str | None
+) -> None:
+    """Fail a run that cannot keep to a folder of its own in a shared sandbox.
+
+    It needs the folder the app server gave its conversation, and a runner
+    that works there (``AUTOMATION_WORKSPACE_DIR``). Without either it would
+    clone into the sandbox's project root, next to other conversations.
+    """
+    if started is None or not started.workspace_dir:
+        raise ConversationStartError(
+            "The OpenHands API did not report the folder of the run's "
+            "conversation in its shared sandbox",
+            code="shared_sandbox_folder_missing",
+        )
+    if b"AUTOMATION_WORKSPACE_DIR" not in _runner_source(tarball_source):
+        raise ConversationStartError(
+            "This automation's runner cannot work in a sandbox shared with "
+            "other conversations. Set its Agent Profile to start a new sandbox.",
+            code="shared_sandbox_runner_unsupported",
+        )
 
 
 def _check_launched_profile(
@@ -421,7 +507,7 @@ def _conversation_start_status_detail(exc: Exception) -> dict[str, Any]:
             transient=exc.transient,
             source=(
                 "agent_server"
-                if exc.code == "finish_plugin_upload"
+                if exc.code in ("finish_plugin_upload", BUDGET_UNSUPPORTED)
                 else "openhands_api"
             ),
             operation="start_conversation",
@@ -720,6 +806,23 @@ def _provisioning_deadline_seconds(run_timeout_seconds: int) -> int:
     )
 
 
+def _is_transient_provisioning_error(exc: BaseException) -> bool:
+    """Whether a fresh attempt may get the sandbox this attempt failed to get.
+
+    Raised before the entrypoint starts, so no automation code has run.
+    """
+    if isinstance(exc, SandboxProvisioningError):
+        return True
+    if isinstance(exc, APIKeyError):
+        return _api_key_error_is_transient(exc)
+    return (
+        classify_httpx_transient_error(
+            exc, source="sandbox_api", operation="get_execution_context"
+        )
+        is not None
+    )
+
+
 async def _acquire_execution_context(
     run: AutomationRun,
     backend: ExecutionBackend,
@@ -727,11 +830,14 @@ async def _acquire_execution_context(
     session_factory: async_sessionmaker[AsyncSession],
     run_timeout_seconds: int,
     log_ctx: dict[str, Any],
+    agent_profile_id: str | None = None,
+    allow_shared_sandbox: bool = False,
 ) -> ExecutionContext | None:
     """Get an execution context, retrying sandboxes that fail to start.
 
-    Only ``SandboxProvisioningError`` is retried: no automation code has run
-    and the failed sandbox is already deleted. Before each retry the run must
+    Retries ``SandboxProvisioningError`` and transient sandbox-API or key-mint
+    errors: no automation code has run and a sandbox that never became ready
+    is already deleted. Before each retry the run must
     still be RUNNING; the same guarded write moves the watchdog deadline past
     the next attempt. Returns None if the run was cancelled or reaped while
     provisioning, after releasing any sandbox it got.
@@ -741,10 +847,19 @@ async def _acquire_execution_context(
     attempt = 1
     while True:
         try:
-            ctx = await backend.get_execution_context(client)
+            # Without a profile, the call keeps its original shape.
+            context_args: dict[str, Any] = {}
+            if agent_profile_id:
+                context_args["agent_profile_id"] = agent_profile_id
+            if allow_shared_sandbox:
+                context_args["allow_shared_sandbox"] = True
+            ctx = await backend.get_execution_context(client, **context_args)
             break
-        except SandboxProvisioningError as exc:
-            exc.attempts = attempt
+        except Exception as exc:
+            if not _is_transient_provisioning_error(exc):
+                raise
+            if isinstance(exc, SandboxProvisioningError):
+                exc.attempts = attempt
             if attempt >= max_attempts:
                 raise
             delay = (
@@ -769,6 +884,9 @@ async def _acquire_execution_context(
                 extra=log_ctx,
             )
             await asyncio.sleep(delay)
+            if not await run_is_running(session_factory, run.id):
+                logger.info("Run no longer RUNNING after retry backoff", extra=log_ctx)
+                return None
             attempt += 1
 
     if not await run_is_running(session_factory, run.id):
@@ -1016,7 +1134,33 @@ async def _execute_run(
 
     # 1. Calculate effective timeout (doesn't depend on ctx). This same value
     # drives both the bash command timeout and the watchdog cleanup deadline.
-    effective_timeout = resolve_automation_timeout_seconds(automation.timeout)
+    stored_timeout = (run.run_metadata or {}).get(RUN_TIMEOUT_METADATA_KEY)
+    effective_timeout = (
+        resolve_automation_timeout_seconds(automation.timeout)
+        if stored_timeout is None
+        else stored_timeout
+    )
+
+    # A capped run must run capped or not at all: fail before any
+    # preflight or sandbox when the cap cannot be applied here.
+    budget_conflict = _budget_mode_conflict(run)
+    if budget_conflict:
+        logger.error(
+            "Capped run cannot be dispatched: %s", budget_conflict, extra=_log_ctx()
+        )
+        await _fail(
+            budget_conflict,
+            status_detail=make_run_status_detail(
+                phase=RunStatusPhase.DISPATCH,
+                kind=RunStatusDetailKind.BLOCKED,
+                detail=budget_conflict,
+                transient=False,
+                source="automation_service",
+                operation="start_conversation",
+                code=BUDGET_UNSUPPORTED_MODE,
+            ),
+        )
+        return
 
     # 2. Preflight plugin automations before creating a sandbox. The agent server
     # performs the real fetch after it is ready, but this catches bad sources,
@@ -1033,7 +1177,7 @@ async def _execute_run(
         # the automation runs as.
         if not names:
             return {}
-        return (await backend.plugin_source_secrets(client, names)).preflight
+        return (await backend.plugin_preflight_secrets(client, names)).preflight
 
     try:
         if automation.plugin_spec:
@@ -1148,9 +1292,28 @@ async def _execute_run(
 
     # 3. Get execution context - if this fails, nothing to clean up
     # Note: This also initializes backend state (e.g., API key for cloud mode)
+    agent_profile_id = _run_agent_profile_id(automation, resolved_runtime)
+    # A run follows its Agent Profile's sandbox option when the app server
+    # starts its conversation, as it does for a chat: that is what gives the
+    # run a folder of its own in a sandbox it shares. A run that continues a
+    # conversation stays in that conversation's sandbox.
+    allow_shared_sandbox = (
+        not backend.is_local_mode
+        and agent_profile_id is not None
+        and run.subject_key is None
+        and _conversation_start(automation, run, resolved_runtime, plugin_fetches, {})
+        is not None
+    )
     try:
         ctx = await _acquire_execution_context(
-            run, backend, client, session_factory, effective_timeout, _log_ctx()
+            run,
+            backend,
+            client,
+            session_factory,
+            effective_timeout,
+            _log_ctx(),
+            agent_profile_id=agent_profile_id,
+            allow_shared_sandbox=allow_shared_sandbox,
         )
     except ConcurrencyLimitReachedError as exc:
         logger.warning(
@@ -1215,6 +1378,26 @@ async def _execute_run(
             },
         )
         return
+    except AgentProfileSandboxError as exc:
+        logger.warning(
+            "Sandbox refused for the run's agent profile: %s",
+            exc,
+            extra=_log_ctx(),
+        )
+        await _fail(
+            str(exc),
+            status_detail=make_run_status_detail(
+                phase=RunStatusPhase.DISPATCH,
+                kind=RunStatusDetailKind.UNKNOWN,
+                detail=str(exc),
+                transient=False,
+                source="sandbox_api",
+                operation="get_execution_context",
+                code=exc.code,
+                status_code=exc.status_code,
+            ),
+        )
+        return
     except SandboxProvisioningError as exc:
         logger.warning(
             "Sandbox failed to start after %d attempt(s): %s",
@@ -1276,6 +1459,32 @@ async def _execute_run(
         ctx.agent_url,
         extra=_log_ctx(sandbox_id=ctx.sandbox_id),
     )
+    shared_sandbox = ctx.shared is True
+    if shared_sandbox:
+        # Other conversations use this sandbox, so the run's files go in a
+        # directory of its own instead of the sandbox's project root.
+        work_dir = backend.get_work_dir(run_id, shared=True)
+        if automation.plugin_spec:
+            plugin_env.update(runtime_metadata_env(work_dir))
+
+    if run.max_budget_per_run is not None:
+        try:
+            await verify_agent_server_budget_capability(
+                client, ctx.agent_url, ctx.session_key
+            )
+        except Exception as exc:
+            logger.warning(
+                "Agent server budget capability check failed: %s",
+                exc,
+                exc_info=True,
+                extra=_log_ctx(sandbox_id=ctx.sandbox_id),
+            )
+            await backend.release_context(client, ctx)
+            await _fail(
+                str(exc),
+                status_detail=_conversation_start_status_detail(exc),
+            )
+            return
 
     # 4. Build env vars (must be after get_execution_context for cloud mode API key)
     callback_url = f"{settings.resolved_base_url.rstrip('/')}/v1/runs/{run_id}/complete"
@@ -1321,6 +1530,8 @@ async def _execute_run(
             )
     if automation.model:
         env_vars["AUTOMATION_MODEL"] = automation.model
+    if run.max_budget_per_run is not None:
+        env_vars[MAX_BUDGET_PER_RUN_ENV] = repr(run.max_budget_per_run)
     if ctx.sandbox_id:
         env_vars["SANDBOX_ID"] = ctx.sandbox_id
         env_vars["SESSION_API_KEY"] = ctx.session_key
@@ -1387,10 +1598,11 @@ async def _execute_run(
             assert isinstance(tarball_source, bytes)
             env_vars.update(plugin_env)
             # Fresh references: a cloud reference is short-lived, and the
-            # sandbox can take minutes to start after the preflight.
+            # sandbox can take minutes to start after the preflight. They are
+            # bound to this sandbox (OHE-4328), not to the preflight's service.
             secret_names = plugin_secret_names(plugin_fetches)
             fetch_secrets = (
-                await backend.plugin_source_secrets(client, secret_names)
+                await backend.plugin_fetch_secrets(client, secret_names, ctx)
                 if secret_names
                 else None
             )
@@ -1537,6 +1749,23 @@ async def _execute_run(
     # app server; a conversation the runner creates on the sandbox's own agent
     # server gets none of them. The stock runners attach to the one started here.
     runner_takes_repository_list = _runner_takes_repository_list(tarball_source)
+    preset_kind = (
+        preset_runner_kind(tarball_source)
+        if isinstance(tarball_source, bytes)
+        else None
+    )
+    require_matching_preset_runner = (
+        run.max_budget_per_run is not None
+        and (automation.preset_metadata or {}).get("preset_type") in _STOCK_PRESET_TYPES
+    )
+    if require_matching_preset_runner and not is_stock_preset_invocation(
+        automation.entrypoint, automation.setup_script_path
+    ):
+        # Preset metadata can survive a tarball or entrypoint patch. In that
+        # shape, pre-starting an app-server conversation would cap an orphaned
+        # conversation while the custom runner creates (or skips) its own. Leave
+        # preset_kind unset so custom SDK code gets AUTOMATION_MAX_BUDGET_PER_RUN.
+        preset_kind = None
     git_connections = None
     if (
         runner_takes_repository_list
@@ -1554,6 +1783,8 @@ async def _execute_run(
         env_vars,
         runner_takes_repository_list=runner_takes_repository_list,
         git_connections=git_connections,
+        preset_kind=preset_kind,
+        require_matching_preset_runner=require_matching_preset_runner,
     )
     if conversation_start is not None:
         started: StartedConversation | None = None
@@ -1577,6 +1808,14 @@ async def _execute_run(
                     client, ctx, conversation_start
                 )
             except ConversationStartUnavailable as exc:
+                # The runner's own conversation would run uncapped.
+                if conversation_start.max_budget_per_run is not None:
+                    raise ConversationStartError(
+                        f"{exc}. Only the OpenHands API can start a conversation "
+                        "with max_budget_per_run.",
+                        status_code=exc.status_code,
+                        code=BUDGET_UNSUPPORTED,
+                    ) from exc
                 # The sandbox's own agent server has no agent profiles.
                 if conversation_start.agent_profile_id is None:
                     raise
@@ -1588,6 +1827,18 @@ async def _execute_run(
                 ) from exc
             if started is not None:
                 _check_launched_profile(started, conversation_start.agent_profile_id)
+            if shared_sandbox:
+                _check_shared_sandbox_run(started, tarball_source)
+            if (
+                conversation_start.max_budget_per_run is not None
+                and started is None
+                and not backend.is_local_mode
+            ):
+                raise ConversationStartError(
+                    "This deployment did not start the run's conversation, so "
+                    "max_budget_per_run cannot be applied",
+                    code=BUDGET_UNSUPPORTED,
+                )
         except ConversationStartUnavailable as exc:
             # An app server without this contract, and no profile requested:
             # the runner creates the conversation as before.
@@ -1613,6 +1864,16 @@ async def _execute_run(
         if started is not None:
             env_vars["AUTOMATION_CONVERSATION_ID"] = started.conversation_id
             env_vars["AUTOMATION_CONVERSATION_STARTED"] = "app_server"
+            if shared_sandbox and started.workspace_dir:
+                # The runner clones and works in the conversation's own folder.
+                env_vars["AUTOMATION_WORKSPACE_DIR"] = started.workspace_dir
+                run.conversation_id = started.conversation_id
+            if conversation_start.max_budget_per_run is not None:
+                await record_run_metadata(
+                    session_factory,
+                    run.id,
+                    {CAPPED_CONVERSATION_KEY: started.conversation_id},
+                )
             if conversation_start.repositories:
                 env_vars["AUTOMATION_RUNNER_REPOS"] = json.dumps(
                     _runner_repositories(
@@ -1636,6 +1897,7 @@ async def _execute_run(
             work_dir=work_dir,
             env_vars=env_vars,
             timeout=effective_timeout,
+            timeout_is_resolved=stored_timeout is not None,
             run_id=run_id,
             sandbox_id=ctx.sandbox_id,
             # A plugin spec stores its manifest's setup script, which lives in
@@ -1643,6 +1905,7 @@ async def _execute_run(
             setup_script_path=(
                 None if automation.plugin_spec else automation.setup_script_path
             ),
+            **({"remove_work_dir_on_exit": True} if shared_sandbox else {}),
         )
     except PermanentDispatchError as exc:
         logger.error(
@@ -1697,7 +1960,19 @@ async def _execute_run(
             ),
         )
         await update_run_current_phase(session_factory, run.id, "Starting automation")
-        if ctx.sandbox_id:
+        if ctx.sandbox_id and shared_sandbox:
+            # Recorded on the row for the routes and the watchdog, and on this
+            # object for the backend that may stop the command below.
+            run.sandbox_id = ctx.sandbox_id
+            run.sandbox_shared = True
+            await update_sandbox_id(
+                session_factory,
+                run.id,
+                ctx.sandbox_id,
+                shared=True,
+                conversation_id=run.conversation_id,
+            )
+        elif ctx.sandbox_id:
             await update_sandbox_id(session_factory, run.id, ctx.sandbox_id)
         if result.bash_command_id:
             # Persist the BashCommand id so the verifier can filter
@@ -1776,11 +2051,13 @@ async def dispatch_pending_runs(
 
     # Expire deferred runs past their max age on every poll, independent of
     # available capacity: a poll that finds every slot occupied returns before
-    # claiming, so it must still reap aged deferred rows.
+    # claiming, so it must still reap aged deferred rows. Two poll intervals of
+    # grace leave a run that just came due to the claim below first.
     if config.service.defer_max_age_seconds > 0:
         await expire_aged_deferred_runs(
             session_factory,
             max_age_seconds=config.service.defer_max_age_seconds,
+            claim_grace_seconds=2 * config.service.dispatcher_interval_seconds,
             status_detail=make_run_status_detail(
                 phase=RunStatusPhase.DISPATCH,
                 kind=RunStatusDetailKind.DEFER_EXPIRED,
@@ -1825,6 +2102,16 @@ async def dispatch_pending_runs(
                 # runs that die during provisioning. Once the bash command
                 # actually starts, _execute_run resets timeout_at to
                 # bash-start + run budget + margin (phase 2).
+                # Freeze the budget even before the first policy arrives.
+                if config.service.uses_runtime_timeout_policy:
+                    run.run_metadata = {
+                        **(run.run_metadata or {}),
+                        RUN_TIMEOUT_METADATA_KEY: run_timeout_seconds,
+                    }
+                elif run.run_metadata and RUN_TIMEOUT_METADATA_KEY in run.run_metadata:
+                    metadata = dict(run.run_metadata)
+                    metadata.pop(RUN_TIMEOUT_METADATA_KEY)
+                    run.run_metadata = metadata
                 provisioning_deadline = _provisioning_deadline_seconds(
                     run_timeout_seconds
                 )

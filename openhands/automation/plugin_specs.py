@@ -11,6 +11,8 @@ import tarfile
 import tempfile
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
+from contextlib import nullcontext
+from copy import deepcopy
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, Literal
 from urllib.parse import urlparse
@@ -31,10 +33,16 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from referencing import Registry
 
+from openhands.automation.factory.metrics import AutomationOutcomeKeyDeclaration
 from openhands.automation.models import AutomationVisibility
 from openhands.automation.observability_associations import (
     validate_observability_associations as validate_observability_association_exprs,
+)
+from openhands.automation.outcome_values import (
+    validate_outcome_key,
+    validate_outcome_stream_name,
 )
 from openhands.automation.schemas import (
     ALL_HANDS_MODE_DESCRIPTION,
@@ -51,10 +59,14 @@ from openhands.automation.schemas import (
     require_service_account_for_all_hands,
     validate_command_string,
 )
+from openhands.automation.utils.conversation_budget import (
+    max_budget_per_run_field,
+)
 from openhands.automation.utils.timeout import validate_automation_timeout
 from openhands.sdk.extensions.fetch import SourceType, parse_extension_source
 from openhands.sdk.plugin import PluginSource, PluginSourceError, preflight_plugin
 from openhands.sdk.plugin.fetch import DEFAULT_CACHE_DIR, fetch_plugin_with_resolution
+from openhands.sdk.plugin.strict_fetch import fetch_plugin_strict
 from openhands.sdk.secret import SecretValue
 
 
@@ -374,6 +386,31 @@ class AutomationPluginDedupe(BaseModel):
     fields: list[str] = Field(default_factory=list)
 
 
+class AutomationPluginOutcomes(BaseModel):
+    """Outcome metadata declared by an automation plugin."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    stream_name: str
+    keys: dict[str, AutomationOutcomeKeyDeclaration] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
+
+    @field_validator("stream_name")
+    @classmethod
+    def validate_stream_name(cls, value: str) -> str:
+        return validate_outcome_stream_name(value)
+
+    @field_validator("keys")
+    @classmethod
+    def validate_keys(
+        cls, value: dict[str, AutomationOutcomeKeyDeclaration]
+    ) -> dict[str, AutomationOutcomeKeyDeclaration]:
+        for key in value:
+            validate_outcome_key(key)
+        return value
+
+
 class AutomationPluginDefinition(BaseModel):
     """Automation metadata embedded under .plugin/plugin.json's automation key."""
 
@@ -386,6 +423,11 @@ class AutomationPluginDefinition(BaseModel):
     suggested_trigger: Trigger | None = None
     suggested_trigger_template: dict[str, Any] | None = None
     dedupe: AutomationPluginDedupe | None = None
+    outcomes: AutomationPluginOutcomes | None = None
+
+    @property
+    def outcome_stream_name(self) -> str | None:
+        return self.outcomes.stream_name if self.outcomes is not None else None
 
     @model_validator(mode="after")
     def validate_config_schema(self) -> AutomationPluginDefinition:
@@ -409,11 +451,15 @@ class AutomationPluginDefinition(BaseModel):
         return self
 
 
-class AutomationPluginManifest(AutomationPluginDefinition):
-    """Complete automation plugin metadata resolved from a plugin manifest."""
+class PluginIdentity(BaseModel):
+    """The name and description every plugin manifest declares."""
 
     name: str = Field(..., min_length=1, max_length=100)
     description: str | None = Field(default=None, max_length=500)
+
+
+class AutomationPluginManifest(PluginIdentity, AutomationPluginDefinition):
+    """Complete automation plugin metadata resolved from a plugin manifest."""
 
 
 class CreatePluginSpecAutomationRequest(BaseModel):
@@ -443,6 +489,7 @@ class CreatePluginSpecAutomationRequest(BaseModel):
             "its default_name."
         ),
     )
+    max_budget_per_run: float | None = max_budget_per_run_field()
     observability_associations: dict[str, str] | None = None
     timeout: int | None = None
     keep_alive: bool | None = None
@@ -704,6 +751,8 @@ def preflight_manifest(
     *,
     allow_local_sources: bool = True,
     secrets: Mapping[str, SecretValue] | None = None,
+    checkout: Path | None = None,
+    check_metadata: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[str | None, AutomationPluginManifest]:
     """Strictly resolve a plugin source and parse its automation metadata.
 
@@ -712,23 +761,42 @@ def preflight_manifest(
     automation-plugin.json, and a catalog manifest.json (with a ``setup``
     key) whose setup.form.args are converted to a JSON Schema config_schema.
     ``secrets`` resolves the placeholders of a private source.
+
+    ``checkout`` is the root of ``plugin``'s repository when the caller already
+    has it at ``plugin.ref``; the plugin is then read from there and nothing is
+    fetched. ``check_metadata`` can reject the raw ``plugin.json`` by raising a
+    ``PluginSpecError``.
     """
     validate_plugin_source_allowed(plugin, allow_local_sources=allow_local_sources)
     try:
         try:
-            with preflight_plugin(
-                source=plugin.source,
-                ref=plugin.ref,
-                repo_path=plugin.repo_path,
-                secrets=_source_secrets(plugin, secrets),
-                allow_local=allow_local_sources,
-            ) as checked:
+            opened = (
+                preflight_plugin(
+                    source=plugin.source,
+                    ref=plugin.ref,
+                    repo_path=plugin.repo_path,
+                    secrets=_source_secrets(plugin, secrets),
+                    allow_local=allow_local_sources,
+                )
+                if checkout is None
+                else nullcontext(
+                    fetch_plugin_strict(
+                        source=str(checkout),
+                        repo_path=plugin.repo_path,
+                        allow_local=True,
+                    )
+                )
+            )
+            with opened as checked:
+                if check_metadata is not None:
+                    check_metadata(checked.manifest)
                 if checked.manifest.get(PLUGIN_AUTOMATION_KEY) is not None:
                     manifest = _read_manifest_from_plugin_metadata(checked.manifest)
                 else:
                     manifest = _read_manifest(checked.path)
                 _validate_manifest_paths(checked.path, manifest)
-                return checked.resolved_ref, manifest
+                resolved_ref = checked.resolved_ref if checkout is None else plugin.ref
+                return resolved_ref, manifest
         except PluginSourceError as exc:
             if exc.code != "invalid_plugin":
                 raise
@@ -740,6 +808,12 @@ def preflight_manifest(
             if "plugin.json not found" not in exc.message:
                 raise
             # Catalog plugins (no .plugin/plugin.json) fall through to here.
+            if checkout is not None:
+                plugin_path = _contained_path(checkout, plugin.repo_path or ".")
+                manifest = _read_manifest(plugin_path)
+                _validate_manifest_paths(plugin_path, manifest)
+                _check_bundle_files(checkout, manifest.entrypoint.bundle_files)
+                return plugin.ref, manifest
             # Use a throwaway temp dir for the checkout — the preflight is a
             # read-only operation that only reads the manifest, so it should
             # not write to the user persistence dir (which may be unset or
@@ -1031,14 +1105,34 @@ def _extend_with_default(validator_class: type[Draft202012Validator]) -> Any:
     ) -> Any:
         if isinstance(instance, dict):
             for property_name, subschema in properties.items():
-                if "default" in subschema:
-                    instance.setdefault(property_name, subschema["default"])
+                # A subschema can also be `true` or `false`.
+                if (
+                    isinstance(subschema, dict)
+                    and "default" in subschema
+                    and property_name not in instance
+                ):
+                    instance[property_name] = deepcopy(subschema["default"])
         yield from validate_properties(validator, properties, instance, schema)
 
     return jsonschema_validators.extend(validator_class, {"properties": set_defaults})
 
 
 _DEFAULTING_VALIDATOR = _extend_with_default(Draft202012Validator)
+
+
+def apply_defaults_and_validate(
+    schema: dict[str, Any], instance: dict[str, Any]
+) -> list[JSONSchemaValidationError]:
+    """Fill ``schema``'s defaults into ``instance`` and return its violations.
+
+    A ``$ref`` only resolves inside the schema: nothing is fetched or read from
+    disk. A schema that cannot be evaluated raises ``PluginSpecError``.
+    """
+    try:
+        validator = _DEFAULTING_VALIDATOR(schema, registry=Registry())
+        return list(validator.iter_errors(instance))
+    except Exception as exc:
+        raise PluginSpecError(f"JSON Schema cannot be evaluated: {exc}") from exc
 
 
 def validate_plugin_config(
@@ -1048,12 +1142,10 @@ def validate_plugin_config(
     """Apply JSON Schema defaults and validate install-time plugin config."""
     plugin_config = dict(config or {})
     schema = manifest.config_schema or {"type": "object"}
-    try:
-        _DEFAULTING_VALIDATOR(schema).validate(plugin_config)
-    except JSONSchemaValidationError as exc:
+    if errors := apply_defaults_and_validate(schema, plugin_config):
         raise PluginSpecError(
-            f"Plugin automation config is invalid: {exc.message}"
-        ) from exc
+            f"Plugin automation config is invalid: {errors[0].message}"
+        ) from errors[0]
     if manifest.entrypoint.runner == "conversation":
         conversation_prompt(manifest, plugin_config)
     return plugin_config
@@ -1259,12 +1351,7 @@ async def build_execution_payload(
             required_plugins=required_plugins,
             bundle_files=bundle_file_data,
         )
-    work_dir = work_dir.rstrip("/") or "/workspace/project"
-    env = {
-        "AUTOMATION_CONFIG_PATH": f"{work_dir}/.automation/config.json",
-        "AUTOMATION_EXECUTION_SPEC_PATH": f"{work_dir}/.automation/execution.json",
-        "AUTOMATION_REQUIRED_PLUGINS_PATH": f"{work_dir}/.automation/plugins.json",
-    }
+    env = runtime_metadata_env(work_dir)
     if agent_profile_id:
         env["AUTOMATION_AGENT_PROFILE_ID"] = agent_profile_id
     if agent_profile_name:
@@ -1302,20 +1389,24 @@ def _validate_bundle_file_sources(
             raise PluginSpecError(
                 f"Failed to fetch plugin repo for bundle file check: {exc}"
             ) from exc
-        for dest, src_path in bundle_files.items():
-            if not isinstance(src_path, str) or not src_path.strip():
-                raise PluginSpecError(
-                    f"Bundle file source for '{dest}' must be a non-empty string"
-                )
-            candidate = repo_root / src_path.strip("/")
-            try:
-                candidate.resolve().relative_to(repo_root.resolve())
-            except ValueError as exc:
-                raise PluginSpecError(
-                    f"Bundle file source escapes repo root: {src_path}"
-                ) from exc
-            if not candidate.is_file():
-                raise PluginSpecError(f"Bundle file not found in repo: {src_path}")
+        _check_bundle_files(repo_root, bundle_files)
+
+
+def _check_bundle_files(repo_root: Path, bundle_files: dict[str, str]) -> None:
+    for dest, src_path in bundle_files.items():
+        if not isinstance(src_path, str) or not src_path.strip():
+            raise PluginSpecError(
+                f"Bundle file source for '{dest}' must be a non-empty string"
+            )
+        candidate = repo_root / src_path.strip("/")
+        try:
+            candidate.resolve().relative_to(repo_root.resolve())
+        except ValueError as exc:
+            raise PluginSpecError(
+                f"Bundle file source escapes repo root: {src_path}"
+            ) from exc
+        if not candidate.is_file():
+            raise PluginSpecError(f"Bundle file not found in repo: {src_path}")
 
 
 def _fetch_bundle_files(
@@ -1362,6 +1453,16 @@ def _fetch_bundle_files(
                 raise PluginSpecError(f"Bundle file not found in repo: {src_path}")
             result[dest] = candidate.read_bytes()
         return result
+
+
+def runtime_metadata_env(work_dir: str) -> dict[str, str]:
+    """Where a run finds the runtime files its tarball unpacks in ``work_dir``."""
+    work_dir = work_dir.rstrip("/") or "/workspace/project"
+    return {
+        "AUTOMATION_CONFIG_PATH": f"{work_dir}/.automation/config.json",
+        "AUTOMATION_EXECUTION_SPEC_PATH": f"{work_dir}/.automation/execution.json",
+        "AUTOMATION_REQUIRED_PLUGINS_PATH": f"{work_dir}/.automation/plugins.json",
+    }
 
 
 def _build_runtime_metadata_tarball(

@@ -69,7 +69,8 @@ Common env vars:
   AUTOMATION_NAME            - automation name for observability correlation (optional)
   AUTOMATION_RUN_ID          - run ID for the callback payload (optional)
   AUTOMATION_USER_ID         - observability attribution ID (optional): the owner's
-                               user ID in cloud mode, this installation's ID in local mode
+                               user ID in cloud mode, this installation's ID
+                               in local mode
   AUTOMATION_ORG_ID          - owner org ID for observability context (optional)
   AUTOMATION_TRIGGER_SOURCE  - trigger source for observability context (optional)
   AUTOMATION_EVENT_PAYLOAD   - JSON with trigger info and event payload (optional)
@@ -81,6 +82,11 @@ Common env vars:
   AUTOMATION_RUNNER_REPOS    - JSON list of the repositories this script still
                                clones when the app server cloned the others
                                (optional; otherwise repos_config.json)
+  AUTOMATION_WORKSPACE_DIR   - the folder of this run's conversation in a sandbox
+                               shared with other conversations (optional;
+                               otherwise /workspace/project)
+  AUTOMATION_MAX_BUDGET_PER_RUN - optional USD cost cap to pass to
+                                any new conversation this run starts
 
 Runtime-injected secrets (via conversation.update_secrets after Conversation creation):
   AUTOMATION_SESSION_URL     - direct URL to this conversation in Agent Canvas
@@ -571,11 +577,15 @@ if IS_LOCAL_MODE:
 else:
     # Cloud mode: use OpenHandsCloudWorkspace connected to sandbox's agent server
     print(f"  using OpenHandsCloudWorkspace at {api_url}")
+    # In a sandbox shared with other conversations the service names the
+    # folder of this run's conversation. Repositories are cloned there.
+    workspace_dir = os.environ.get("AUTOMATION_WORKSPACE_DIR")
     workspace_ctx = OpenHandsCloudWorkspace(
         local_agent_server_mode=True,
         cloud_api_url=api_url,
         cloud_api_key=api_key,
         keep_alive=True,
+        **({"working_dir": workspace_dir} if workspace_dir else {}),
     )
 
 # Enter workspace context EARLY - any exception from here on triggers callback
@@ -705,6 +715,8 @@ More activity arrived on the same subject while this run was queued:
                     _live_phase["pending"] = redacted[:200]
 
     automation_conversation_id = os.environ.get("AUTOMATION_CONVERSATION_ID")
+    max_budget_env = os.environ.get("AUTOMATION_MAX_BUDGET_PER_RUN")
+    max_budget_per_run = float(max_budget_env) if max_budget_env else None
     secrets = {}
     if ATTACHES_TO_STARTED_CONVERSATION:
         # The app server started this conversation from the owner's agent
@@ -732,6 +744,8 @@ More activity arrived on the same subject while this run was queued:
             "hook_config": finish_tool_required_hook_config(SCRIPT_DIR),
             **automation_conversation_kwargs(),
         }
+        if max_budget_per_run is not None:
+            request_kwargs["max_budget_per_run"] = max_budget_per_run
         if automation_user_id and _conversation_supports_user_id():
             request_kwargs["user_id"] = automation_user_id
         if automation_conversation_id:
@@ -814,6 +828,8 @@ More activity arrived on the same subject while this run was queued:
             "delete_on_close": False,  # Keep conversation history after completion
             **automation_conversation_kwargs(),
         }
+        if max_budget_per_run is not None:
+            conversation_kwargs["max_budget_per_run"] = max_budget_per_run
         if automation_user_id and _conversation_supports_user_id():
             conversation_kwargs["user_id"] = automation_user_id
         # A `continue_conversation` run must use the derived id: RemoteConversation

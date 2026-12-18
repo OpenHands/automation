@@ -25,7 +25,12 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
-from openhands.automation.outcome_values import OutcomeGrain, OutcomeSemantics
+from openhands.automation.outcome_values import (
+    OutcomeGrain,
+    OutcomeKind,
+    OutcomeReporting,
+    OutcomeShape,
+)
 from openhands.automation.providers import DEFAULT_VERIFIER as DEFAULT_SIGNATURE_SCHEME
 from openhands.automation.utils import utcnow
 
@@ -98,6 +103,9 @@ class Factory(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     org_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    spec_identifier: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    spec_metadata: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     # key -> {"type": ...}; the object leaves room for more fields per key.
     outcome_keys: Mapped[dict[str, dict[str, Any]]] = mapped_column(
         JSON, nullable=False, default=dict, server_default=text("'{}'")
@@ -118,20 +126,50 @@ class Factory(Base):
 
     @property
     def outcome_key_types(self) -> dict[str, str]:
-        return {key: spec["type"] for key, spec in (self.outcome_keys or {}).items()}
+        return {
+            key: spec["type"]
+            for key, spec in (self.outcome_keys or {}).items()
+            if isinstance(spec, dict) and "type" in spec
+        }
 
-    def outcome_semantics(
+    def outcome_contract(
         self, key: str
-    ) -> tuple[OutcomeSemantics, OutcomeGrain | None]:
-        """How the key's facts combine, and the period grain of a total."""
+    ) -> tuple[OutcomeKind, OutcomeReporting, OutcomeGrain | None]:
+        """What the key's number means, how it is reported, and its period grain."""
         spec = (self.outcome_keys or {}).get(key, {})
-        return spec.get("semantics", "increment"), spec.get("grain")
+        return (
+            spec.get("kind", "flow"),
+            spec.get("reporting", "events"),
+            spec.get("grain"),
+        )
+
+    def outcome_shape(
+        self, key: str
+    ) -> tuple[OutcomeShape | None, list[dict[str, Any]] | None]:
+        """The named shape of a json key and its table columns, if declared."""
+        spec = (self.outcome_keys or {}).get(key, {})
+        return spec.get("shape"), spec.get("columns")
+
+
+Index(
+    "ix_factories_spec_identifier",
+    Factory.org_id,
+    Factory.spec_identifier,
+    unique=True,
+)
 
 
 class Automation(Base):
     """An automation definition: what to run and when to trigger it."""
 
     __tablename__ = "automations"
+    __table_args__ = (
+        Index(
+            "ix_automations_factory_spec_automation_key",
+            "factory_id",
+            "factory_spec_automation_key",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
@@ -186,6 +224,11 @@ class Automation(Base):
     # Profile IDs belong to the configured Agent Server, not to this database.
     agent_profile_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
 
+    # Hard ceiling in USD on the accumulated LLM cost of each run's fresh
+    # conversation. NULL means no cap. The agent server checks it after every
+    # agent step, so the final step can overshoot.
+    max_budget_per_run: Mapped[float | None] = mapped_column(Float, nullable=True)
+
     # Executable plugin-backed automation spec. When set, the dispatcher fetches
     # the plugin source at run time and packages it as the run tarball.
     plugin_spec: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
@@ -203,6 +246,7 @@ class Automation(Base):
     outcome_parsers: Mapped[list[dict[str, Any]] | None] = mapped_column(
         JSON, nullable=True
     )
+    outcome_stream_name: Mapped[str | None] = mapped_column(String(50), nullable=True)
 
     # User-facing labels for grouping and filtering, normalized by tags.py.
     # Never NULL, so the tag facet query can expand every row.
@@ -217,6 +261,12 @@ class Automation(Base):
         ForeignKey("factories.id", ondelete="SET NULL"),
         nullable=True,
         index=True,
+    )
+    factory_spec_automation_key: Mapped[str | None] = mapped_column(
+        String(100), nullable=True
+    )
+    factory_spec_metadata: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON, nullable=True
     )
 
     # Path to SDK code tarball (e.g., S3 or GCS URL)
@@ -315,6 +365,7 @@ class AutomationOutcomeValue(Base):
         String(20), nullable=False, default="agent", server_default="agent"
     )
     key: Mapped[str] = mapped_column(String(100), nullable=False)
+    stream_name: Mapped[str | None] = mapped_column(String(50), nullable=True)
     value_type: Mapped[str] = mapped_column(String(20), nullable=False)
     numeric_value: Mapped[float | None] = mapped_column(Float, nullable=True)
     text_value: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -357,6 +408,13 @@ class AutomationOutcomeValue(Base):
             name="outcome_key",
         ),
         CheckConstraint(
+            "stream_name IS NULL OR (length(stream_name) BETWEEN 1 AND 50 AND "
+            "stream_name NOT LIKE '-%' AND stream_name NOT LIKE '%-' AND "
+            "stream_name NOT LIKE '%--%' AND "
+            "trim(stream_name, 'abcdefghijklmnopqrstuvwxyz0123456789-') = '')",
+            name="outcome_stream_name",
+        ),
+        CheckConstraint(
             " OR ".join(
                 f"(value_type = '{kind}' AND "
                 + " AND ".join(
@@ -381,6 +439,13 @@ class AutomationOutcomeValue(Base):
             name="outcome_typed_value",
         ),
         Index("ix_outcomes_factory_key_created", "factory_id", "key", "created_at"),
+        Index(
+            "ix_outcomes_factory_key_stream_created",
+            "factory_id",
+            "key",
+            "stream_name",
+            "created_at",
+        ),
         Index("ix_outcomes_org_factory_created", "org_id", "factory_id", "created_at"),
         Index(
             "ix_outcomes_factory_automation_created",
@@ -456,6 +521,11 @@ class AutomationRun(Base):
     # force-terminated by the watchdog / cancelled so no callback ever fired.
     cost: Mapped[float | None] = mapped_column(Float, nullable=True)
 
+    # The automation's max_budget_per_run when the run was created, so a PATCH
+    # while the run waits for dispatch cannot change or drop the cap it runs
+    # with. NULL means the run is uncapped.
+    max_budget_per_run: Mapped[float | None] = mapped_column(Float, nullable=True)
+
     # Pre-computed deadline: started_at + max_duration. Set when transitioning
     # to RUNNING, used by the staleness watchdog for efficient indexed queries.
     timeout_at: Mapped[datetime | None] = mapped_column(
@@ -464,6 +534,10 @@ class AutomationRun(Base):
 
     # The sandbox ID used for execution (for status verification)
     sandbox_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # True when the sandbox may hold other conversations (the run's Agent
+    # Profile asks for a new workspace in an existing sandbox). The service
+    # then never deletes or pauses it for this run. Null for every other run.
+    sandbox_shared: Mapped[bool | None] = mapped_column(default=None, nullable=True)
 
     # The external subject this run is about (a Slack thread, a PR). Finds the
     # sandbox holding the conversation; the conversation id itself is derived.
@@ -724,6 +798,9 @@ class AutomationChangeEvent(Base):
     ``automation_id`` has no foreign key, so a row outlives its automation.
     ``org_id`` is copied from the automation, so reads stay org-scoped without
     a join.
+
+    A row is also what the enterprise Audit Log is fed from: it stays
+    ``audit_pending`` until ``audit_forwarder.py`` has sent it there.
     """
 
     __tablename__ = "automation_change_events"
@@ -732,6 +809,13 @@ class AutomationChangeEvent(Base):
             "ix_automation_change_events_automation_created",
             "automation_id",
             "created_at",
+        ),
+        # Partial on PostgreSQL: a row is pending only until the Audit Log
+        # has it.
+        Index(
+            "ix_automation_change_events_audit_pending",
+            "created_at",
+            postgresql_where=text("audit_pending"),
         ),
     )
 
@@ -748,6 +832,11 @@ class AutomationChangeEvent(Base):
     # for Git sync, or the label a session set (utils/change_events.py)
     action: Mapped[str] = mapped_column(String(32), nullable=False)
     changed_fields: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    # True until the enterprise Audit Log has this change. Never set for a row
+    # from before the forwarding existed, or for a draft's test-run automation.
+    audit_pending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     # Each flush sets its own microsecond value, so a create and an update in
     # the same second still list newest first (see Automation.created_at).
     created_at: Mapped[datetime] = mapped_column(
@@ -1145,9 +1234,15 @@ class AutomationGitSyncState(Base):
         DateTime(timezone=True), nullable=True
     )
 
-    # Set on every API create/update/delete, cleared once exported. While
-    # dirty, the DB side wins over a conflicting git-side change.
+    # Set on every API create/update/delete, cleared once the export is
+    # pushed. While dirty, the DB side wins over a conflicting git-side change.
     dirty: Mapped[bool] = mapped_column(default=True, nullable=False, index=True)
+
+    # Bumped whenever `dirty` is set, so clearing it after a push can tell
+    # whether the row was marked again while that push was running.
+    dirty_generation: Mapped[int] = mapped_column(
+        default=0, server_default=text("0"), nullable=False
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

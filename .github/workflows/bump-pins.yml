@@ -47,8 +47,9 @@ jobs:
             dry-run: ${{ inputs.dry-run || false }}
             uv: true
             # openhands-workspace is released with the SDK under the same version.
-            # --no-cache and --no-config are what the SDK's version-bump workflow
-            # passed here: the lock has to see a release published minutes ago.
+            # --no-cache lets the lock see a release published minutes ago.
+            # Keep project config: its named first-party exemptions allow these
+            # releases while third-party dependencies retain the seven-day cutoff.
             # PyPI does not show a new release to every runner at the same time,
             # so a lock that does not resolve is retried for five minutes before
             # the run fails. On v1.63.1 this runner still got the old index for
@@ -59,8 +60,8 @@ jobs:
                 sed -i -E 's/"openhands-workspace==[^"]*"/"openhands-workspace=='"$PIN_SDK"'"/' pyproject.toml
                 git diff --quiet && exit 0
                 for attempt in $(seq 1 10); do
-                    uv lock --no-cache --no-config && exit 0
+                    uv lock --no-cache && exit 0
                     echo "uv lock did not resolve (attempt $attempt); trying again in 30s"
                     sleep 30
                 done
-                uv lock --no-cache --no-config
+                uv lock --no-cache

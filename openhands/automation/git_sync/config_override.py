@@ -231,7 +231,10 @@ async def apply_git_sync_config_override(
         await session.execute(
             update(AutomationGitSyncState)
             .where(AutomationGitSyncState.org_id == org_id)
-            .values(dirty=True)
+            .values(
+                dirty=True,
+                dirty_generation=AutomationGitSyncState.dirty_generation + 1,
+            )
         )
     row.overrides = json.dumps(encrypt_secret_fields(overrides))
     row.configured_by_user_id = configured_by_user_id

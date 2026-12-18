@@ -186,15 +186,15 @@ async def test_only_draft_creator_can_mutate_or_dispatch_materialized_draft(
         f"/api/automation/v1/drafts/{draft_id}",
         json={"draft": _raw_body("second")},
     )
-    assert edited.status_code == 403, edited.text
+    assert edited.status_code == 404, edited.text
 
     dispatched = await async_client.post(
         f"/api/automation/v1/drafts/{draft_id}/dispatch"
     )
-    assert dispatched.status_code == 403, dispatched.text
+    assert dispatched.status_code == 404, dispatched.text
 
     deleted = await async_client.delete(f"/api/automation/v1/drafts/{draft_id}")
-    assert deleted.status_code == 403, deleted.text
+    assert deleted.status_code == 404, deleted.text
 
     await async_session.refresh(draft)
     await async_session.refresh(automation)
