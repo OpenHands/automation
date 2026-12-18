@@ -883,6 +883,41 @@ def _metric_operation_error(
     return None
 
 
+def _metric_outcome_location(factory_automation_key: str, outcome_key: str) -> str:
+    return (
+        f"factory.automations.{factory_automation_key}.plugin.automation."
+        f"outcomes.keys.{outcome_key}"
+    )
+
+
+def _record_metric_outcome_key(
+    keys: dict[str, tuple[dict[str, Any], list[str]]],
+    errors: list[FactorySpecPreflightError],
+    factory_automation_key: str,
+    key: str,
+    definition: dict[str, Any],
+) -> None:
+    location = _metric_outcome_location(factory_automation_key, key)
+    existing = keys.get(key)
+    if existing is None:
+        keys[key] = (definition, [location])
+        return
+    if existing[0] == definition:
+        existing[1].append(location)
+        return
+    errors.append(
+        FactorySpecPreflightError(
+            code="metric_outcome_key_conflict",
+            location=location,
+            message=f"Outcome key `{key}` is declared with conflicting definitions.",
+            hint=(
+                "Use the same outcome-key definition in every factory automation "
+                "that writes this key. Other declaration: " + ", ".join(existing[1])
+            ),
+        )
+    )
+
+
 def _factory_metrics_reference_errors(
     metrics: FactoryMetricsDefinition | None,
     automations: list[FactoryAutomationPreview],
@@ -893,37 +928,15 @@ def _factory_metrics_reference_errors(
     keys: dict[str, tuple[dict[str, Any], list[str]]] = {}
     stream_keys: set[tuple[str, str]] = set()
     errors: list[FactorySpecPreflightError] = []
-    for member in automations:
-        declarations = outcome_declarations_for_manifest(member.manifest)
-        outcomes = member.manifest.outcomes
+    for factory_automation in automations:
+        declarations = outcome_declarations_for_manifest(factory_automation.manifest)
+        outcomes = factory_automation.manifest.outcomes
         if outcomes is not None:
             stream_keys.update((outcomes.stream_name, key) for key in declarations)
         for key, definition in declarations.items():
-            location = (
-                f"factory.automations.{member.id}.plugin.automation.outcomes.keys.{key}"
+            _record_metric_outcome_key(
+                keys, errors, factory_automation.id, key, definition
             )
-            existing = keys.get(key)
-            if existing is None:
-                keys[key] = (definition, [location])
-                continue
-            if existing[0] != definition:
-                errors.append(
-                    FactorySpecPreflightError(
-                        code="metric_outcome_key_conflict",
-                        location=location,
-                        message=(
-                            f"Outcome key `{key}` is declared with conflicting "
-                            "definitions."
-                        ),
-                        hint=(
-                            "Use the same outcome-key definition in every factory "
-                            "automation that writes this key. Other declaration: "
-                            + ", ".join(existing[1])
-                        ),
-                    )
-                )
-            else:
-                existing[1].append(location)
 
     for index, card in enumerate(metrics.cards):
         query = card.query

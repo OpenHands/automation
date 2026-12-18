@@ -1698,15 +1698,6 @@ class FactorySpecMetricCardMetadata(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
 
-    def to_response(self) -> FactoryMetricCardResponse:
-        return FactoryMetricCardResponse(
-            id=self.id,
-            type=self.type,
-            title=self.title,
-            display=self.display,
-            default_view=self.default_view,
-        )
-
 
 class FactorySpecMetricsMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")

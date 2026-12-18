@@ -78,7 +78,13 @@ def _factory_metric_cards(factory: Factory) -> list[FactoryMetricCardResponse]:
     metadata = _factory_spec_metadata(factory)
     if metadata is None or metadata.metrics is None:
         return []
-    return [card.to_response() for card in metadata.metrics.cards]
+    response_fields = {"id", "type", "title", "display", "default_view"}
+    return [
+        FactoryMetricCardResponse.model_validate(
+            card.model_dump(include=response_fields)
+        )
+        for card in metadata.metrics.cards
+    ]
 
 
 def factory_response(factory: Factory, automation_count: int) -> FactoryResponse:
