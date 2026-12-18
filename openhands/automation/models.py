@@ -158,6 +158,29 @@ Index(
 )
 
 
+class FactoryPage(Base):
+    """The saved layout of one page of a factory. No row means nobody saved it."""
+
+    __tablename__ = "factory_pages"
+
+    factory_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("factories.id", ondelete="CASCADE"), primary_key=True
+    )
+    page_id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    # NULL: never arranged, or reset. []: emptied on purpose.
+    cards: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        server_default=text("CURRENT_TIMESTAMP"),
+        onupdate=utcnow,
+        nullable=False,
+    )
+
+
 class Automation(Base):
     """An automation definition: what to run and when to trigger it."""
 

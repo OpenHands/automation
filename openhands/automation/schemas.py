@@ -1768,6 +1768,60 @@ class Factory(BaseModel):
 FactoryResponse = Factory
 
 
+# A card the factory declares ("merged-prs") or a platform card ("platform:runs").
+# A declared id has no colon, so the two cannot clash.
+PLACED_CARD_ID_PATTERN: Final[str] = r"^(?:platform:)?[a-z0-9]+(?:-[a-z0-9]+)*$"
+MAX_PAGE_CARDS: Final[int] = 100
+
+
+class FactoryPagePlacement(BaseModel):
+    """One card on a page. ``view`` holds only the settings someone changed.
+
+    It has the fields of a declaration's ``default_view``, so a card is declared
+    and placed in the same words.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # 64 for a declared id, 9 more for the platform prefix.
+    card_id: str = Field(..., max_length=73, pattern=PLACED_CARD_ID_PATTERN)
+    view: FactoryMetricCardDefaultView = Field(
+        default_factory=FactoryMetricCardDefaultView
+    )
+
+
+class FactoryPageUpdate(BaseModel):
+    """The whole layout, in order. ``cards: null`` goes back to the default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cards: list[FactoryPagePlacement] | None = Field(..., max_length=MAX_PAGE_CARDS)
+    version: int = Field(..., ge=0, description="The version this edit started from")
+
+    @field_validator("cards")
+    @classmethod
+    def each_card_once(
+        cls, value: list[FactoryPagePlacement] | None
+    ) -> list[FactoryPagePlacement] | None:
+        ids = [card.card_id for card in value or []]
+        if len(ids) != len(set(ids)):
+            raise ValueError("a card can be placed only once on a page")
+        return value
+
+
+class FactoryPage(BaseModel):
+    """A page and its saved layout. ``cards`` is null until someone saves one.
+
+    The placements are returned as stored, so a setting this release no longer
+    knows does not fail the read. The caller skips what it cannot draw.
+    """
+
+    id: str
+    name: str
+    cards: list[dict[str, Any]] | None
+    version: int = Field(..., description="0 until the first save")
+
+
 class FactoryListResponse(BaseModel):
     factories: list[Factory]
     total: int
