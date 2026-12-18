@@ -3,6 +3,7 @@
 import asyncio
 import uuid
 from collections.abc import AsyncGenerator
+from datetime import timedelta
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -109,13 +110,17 @@ async def submit(
     client,
     session,
     token: str,
-    dedupe_key: str,
+    dedupe_key: str | None,
     value: int = 1,
     key: str = "merged_prs",
+    period: str | None = None,
 ):
+    body = {"payload": {key: value}, "dedupe_key": dedupe_key}
+    if period is not None:
+        body["period"] = period
     response = await client.post(
         SUBMIT,
-        json={"payload": {key: value}, "dedupe_key": dedupe_key},
+        json=body,
         headers={"Authorization": f"Bearer {token}"},
     )
     assert response.status_code == 201, response.text
@@ -217,6 +222,58 @@ async def test_factory_page_reads_scalar_card_and_deduped_replay(
     assert replay["result"]["count"] == 2
 
 
+async def test_factory_page_reads_period_key_uses_latest_period_report(
+    async_client, async_session, metric_world
+):
+    factory, _automation, _run, token = metric_world
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "daily_prs": {"type": "number", "reporting": "periods", "grain": "day"},
+    }
+    metadata = dict(factory.spec_metadata or {})
+    metrics = dict(metadata["metrics"])
+    metrics["cards"] = [
+        *metrics["cards"],
+        {
+            "id": "daily-prs",
+            "type": "metric",
+            "title": "Daily PRs",
+            "query": {
+                "key": "daily_prs",
+                "stream_name": "code-review",
+                "operation": "sum",
+            },
+        },
+    ]
+    metadata["metrics"] = metrics
+    factory.spec_metadata = metadata
+    await async_session.commit()
+
+    await submit(
+        async_client,
+        async_session,
+        token,
+        None,
+        value=1,
+        key="daily_prs",
+        period="2026-12-17",
+    )
+    await submit(
+        async_client,
+        async_session,
+        token,
+        None,
+        value=2,
+        key="daily_prs",
+        period="2026-12-17",
+    )
+
+    entry = await read_card(async_client, factory, "daily-prs")
+
+    assert entry["result"]["value"] == 2
+    assert entry["result"]["count"] == 1
+
+
 async def test_factory_page_read_preserves_private_automation_visibility(
     async_client, async_session, mock_authenticated_user, metric_world
 ):
@@ -294,6 +351,73 @@ async def test_factory_page_read_sse_sends_initial_and_changed_card(
         assert '"value":2' in changed
     finally:
         await stream.aclose()
+
+
+async def test_factory_page_read_sse_skips_unchanged_window_ticks(
+    async_session_factory,
+    mock_authenticated_user,
+    metric_world,
+    monkeypatch,
+):
+    factory, _automation, _run, _token = metric_world
+    monkeypatch.setattr(factory_metrics, "METRIC_CARD_STREAM_POLL_SECONDS", 0)
+    now = factory_metrics.utcnow()
+
+    def response(value: int, offset: int) -> factory_metrics.FactoryPageReadsResponse:
+        until = now + timedelta(seconds=offset)
+        return factory_metrics.FactoryPageReadsResponse(
+            cards=[
+                factory_metrics.FactoryPageCardRead(
+                    card_id="merged-prs",
+                    as_of=until,
+                    result=factory_metrics.ScalarMetricResult(
+                        value=value,
+                        count=value,
+                        window=factory_metrics.MetricWindow(
+                            label="7d",
+                            since=until - timedelta(days=7),
+                            until=until,
+                        ),
+                    ),
+                )
+            ]
+        )
+
+    responses = [response(1, 0), response(1, 1), response(2, 2)]
+    calls = 0
+
+    async def fake_read_once_with_factories(**_kwargs):
+        nonlocal calls
+        item = responses[calls]
+        calls += 1
+        return item
+
+    async def connected():
+        return calls >= len(responses)
+
+    monkeypatch.setattr(
+        factory_metrics, "_read_once_with_factories", fake_read_once_with_factories
+    )
+    body = factory_metrics.FactoryPageReadsRequest.model_validate(
+        {"window": "7d", "cards": [{"card_id": "merged-prs"}]}
+    )
+    stream = factory_metrics.stream_factory_page_card_reads(
+        session_factory=async_session_factory,
+        read_session_factory=async_session_factory,
+        user=mock_authenticated_user,
+        factory_id=factory.id,
+        body=body,
+        is_disconnected=connected,
+    )
+    try:
+        initial = await asyncio.wait_for(stream.__anext__(), timeout=2)
+        changed = await asyncio.wait_for(stream.__anext__(), timeout=2)
+    finally:
+        await stream.aclose()
+
+    assert calls == 3
+    assert '"value":1' in initial
+    assert '"value":2' in changed
 
 
 async def test_factory_page_read_returns_card_scoped_error(async_client, metric_world):

@@ -171,7 +171,6 @@ def _fact_conditions(
     factory_id: uuid.UUID,
     *,
     key: str,
-    stream_name: str | None,
     since: UtcDatetime | None,
     until: UtcDatetime | None,
 ) -> list[ColumnElement[bool]]:
@@ -186,8 +185,6 @@ def _fact_conditions(
     ]
     if since is not None:
         conditions.append(AutomationOutcomeValue.effective_at >= since)
-    if stream_name is not None:
-        conditions.append(AutomationOutcomeValue.stream_name == stream_name)
     if until is not None:
         conditions.append(AutomationOutcomeValue.effective_at < until)
     return conditions
@@ -319,11 +316,12 @@ async def _read_metric_card(
             user,
             factory.id,
             key=card.query.key,
-            stream_name=card.query.stream_name,
             since=window.since,
             until=window.until,
         ),
         card.query.operation,
+        supported.reporting,
+        card.query.stream_name,
     )
     return FactoryPageCardRead(
         card_id=card.id,
@@ -430,6 +428,15 @@ def _sse_card(entry: FactoryPageCardRead) -> str:
     return f"event: card\ndata: {data}\n\n"
 
 
+def _card_change_fingerprint(entry: FactoryPageCardRead) -> str:
+    payload = entry.model_dump(mode="json", exclude_none=True)
+    payload.pop("as_of", None)
+    result = payload.get("result")
+    if isinstance(result, dict):
+        result.pop("window", None)
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
 async def stream_factory_page_card_reads(
     *,
     session_factory: async_sessionmaker[AsyncSession],
@@ -449,13 +456,9 @@ async def stream_factory_page_card_reads(
             body=body,
         )
         for entry in response.cards:
-            comparable = json.dumps(
-                entry.model_dump(exclude={"as_of"}, mode="json", exclude_none=True),
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-            if previous.get(entry.card_id) != comparable:
-                previous[entry.card_id] = comparable
+            fingerprint = _card_change_fingerprint(entry)
+            if previous.get(entry.card_id) != fingerprint:
+                previous[entry.card_id] = fingerprint
                 yield _sse_card(entry)
         await asyncio.sleep(METRIC_CARD_STREAM_POLL_SECONDS)
 
