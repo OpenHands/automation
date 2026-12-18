@@ -46,6 +46,7 @@ automation/
 ├── openhands/
 │   └── automation/          # Main application package (openhands.automation namespace)
 │       ├── app.py              # FastAPI app, lifespan, background tasks
+│       ├── audit_forwarder.py  # Sends automation changes to the enterprise Audit Log
 │       ├── auth.py             # Auth via OpenHands /api/v1/users/me (API key + cookie)
 │       ├── capabilities_router.py  # Capability discovery and preflight validation
 │       ├── config.py           # Pydantic settings (AppConfig sections, env prefix AUTOMATION_)
@@ -436,6 +437,38 @@ scoped to a factory), which the OpenHands server stores and serves
   but 204, or any failure to send, is a warning naming the org, the factory
   and the URL; it never blocks the delete. Skipped in local mode. Enterprise's
   maintenance task repairs a missed notification, so there is no retry queue.
+
+## Audit Log
+
+Every change to an automation is one `automation_change_events` row, written by
+the `before_flush` hook in `utils/change_events.py` (field names only, never
+values). `GET /v1/{id}/changes` reads them. The rows also feed the Audit Log of
+the OpenHands server (OpenHands Enterprise):
+
+- A new row is `audit_pending`. `audit_forward_loop` (`audit_forwarder.py`)
+  sends the pending rows, oldest first, every 10 seconds to
+  `POST {openhands_api_base_url}/api/service/audit-events` with the service
+  key, and clears the flag when the server answers 204.
+- The row id is the event id, and the server ignores an id it already has. Any
+  other answer, or none, leaves the row pending, and it is sent again: a server
+  that is down, or that does not have the route yet, loses nothing. The one
+  exception is 422. The server then refuses the event itself, so the row is
+  logged and dropped instead of holding up the rows behind it.
+- Actions: `automation.created`, `automation.updated`, `automation.enabled`,
+  `automation.disabled`, `automation.deleted` and `automation.run_as_changed`.
+  An edit lists the changed field names; the other actions send none.
+- The server reads the actor's email address and role from `actor_user_id`. A
+  change that no user made is sent with `actor_type` instead: `system` for the
+  service's own disables, `git_sync` for Git sync.
+- Not sent: rows from before migration 051, and the changes of a draft's
+  hidden test-run automation (`_is_draft`).
+- An event has no IP address. A change row does not keep the caller's address,
+  and the image trusts forwarded headers from every peer
+  (`FORWARDED_ALLOW_IPS`), so the address a request reports is not proof of
+  where it came from.
+- The loop does not run in local mode or without a service key. On PostgreSQL
+  it claims rows with `FOR UPDATE SKIP LOCKED`, so two replicas do not send the
+  same row.
 
 ## Preset-Based Automation Creation
 

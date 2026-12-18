@@ -791,6 +791,9 @@ class AutomationChangeEvent(Base):
     ``automation_id`` has no foreign key, so a row outlives its automation.
     ``org_id`` is copied from the automation, so reads stay org-scoped without
     a join.
+
+    A row is also what the enterprise Audit Log is fed from: it stays
+    ``audit_pending`` until ``audit_forwarder.py`` has sent it there.
     """
 
     __tablename__ = "automation_change_events"
@@ -799,6 +802,13 @@ class AutomationChangeEvent(Base):
             "ix_automation_change_events_automation_created",
             "automation_id",
             "created_at",
+        ),
+        # Partial on PostgreSQL: a row is pending only until the Audit Log
+        # has it.
+        Index(
+            "ix_automation_change_events_audit_pending",
+            "created_at",
+            postgresql_where=text("audit_pending"),
         ),
     )
 
@@ -815,6 +825,11 @@ class AutomationChangeEvent(Base):
     # for Git sync, or the label a session set (utils/change_events.py)
     action: Mapped[str] = mapped_column(String(32), nullable=False)
     changed_fields: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    # True until the enterprise Audit Log has this change. Never set for a row
+    # from before the forwarding existed, or for a draft's test-run automation.
+    audit_pending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     # Each flush sets its own microsecond value, so a create and an update in
     # the same second still list newest first (see Automation.created_at).
     created_at: Mapped[datetime] = mapped_column(
