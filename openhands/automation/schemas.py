@@ -1650,13 +1650,9 @@ class FactorySpecPluginMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     source: str
-    repo_path: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    requested_ref: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    resolved_ref: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
+    repo_path: str | None = None
+    requested_ref: str | None = None
+    resolved_ref: str | None = None
 
 
 class FactorySpecAutomationPluginMetadata(FactorySpecPluginMetadata):
