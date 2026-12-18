@@ -336,6 +336,17 @@ async def get_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
             raise
 
 
+def get_read_session_factory(
+    request: Request,
+) -> async_sessionmaker[AsyncSession]:
+    """Return the read-replica session factory, falling back to primary."""
+    return getattr(
+        request.app.state,
+        "read_session_factory",
+        request.app.state.session_factory,
+    )
+
+
 async def get_read_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
     """Yield a session for heavy read-only queries.
 
@@ -344,11 +355,7 @@ async def get_read_session(request: Request) -> AsyncGenerator[AsyncSession, Non
     to the original primary database session factory. The dependency never
     commits; it rolls back to close the implicit transaction.
     """
-    session_factory: async_sessionmaker[AsyncSession] = getattr(
-        request.app.state,
-        "read_session_factory",
-        request.app.state.session_factory,
-    )
+    session_factory = get_read_session_factory(request)
     async with session_factory() as session:
         try:
             yield session
