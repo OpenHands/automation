@@ -144,6 +144,8 @@ async def get_capabilities(
         features.append("webhookDelivery")
     if config.kv.enabled:
         features.extend(["kvStore", "outcomes"])
+    if config.service.expensive_reads_enabled:
+        features.append("factoryMetricCardReads")
     # Runs with max_budget_per_run fail closed unless their agent server
     # advertises the conversation budget contract. Prompt presets pass it to
     # the conversation they start; custom SDK code receives it in the run env.
