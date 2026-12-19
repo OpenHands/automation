@@ -220,7 +220,7 @@ async def submit_table(
     key: str = "active_conversations",
     total_rows: int | None = None,
 ):
-    value = {"rows": rows}
+    value: dict[str, object] = {"rows": rows}
     if total_rows is not None:
         value["total_rows"] = total_rows
     response = await client.post(
