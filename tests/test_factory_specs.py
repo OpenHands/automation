@@ -1357,6 +1357,46 @@ async def test_install_factory_spec_registers_table_metric_cards(
             "factory_manifest_invalid",
             id="invalid-view",
         ),
+        pytest.param(
+            {
+                "id": "with-operation",
+                "type": "table",
+                "title": "With operation",
+                "query": {
+                    "key": "active_conversations",
+                    "stream_name": "telemetry",
+                    "operation": "last",
+                },
+            },
+            "factory_manifest_invalid",
+            id="table-with-operation",
+        ),
+        pytest.param(
+            {
+                "id": "table-chart",
+                "type": "table",
+                "title": "Table chart",
+                "query": {"key": "active_conversations", "stream_name": "telemetry"},
+                "default_view": {"chart": "sparkline"},
+            },
+            "metric_card_view_unsupported",
+            id="table-with-chart",
+        ),
+        pytest.param(
+            {
+                "id": "metric-rows",
+                "type": "metric",
+                "title": "Metric rows",
+                "query": {
+                    "key": "conversation_count",
+                    "stream_name": "telemetry",
+                    "operation": "sum",
+                },
+                "default_view": {"max_rows": 5},
+            },
+            "metric_card_view_unsupported",
+            id="metric-with-max-rows",
+        ),
     ],
 )
 async def test_preflight_factory_spec_rejects_invalid_table_metric_cards(
@@ -1406,6 +1446,87 @@ async def test_preflight_factory_spec_rejects_invalid_table_metric_cards(
 
     assert response.valid is False
     assert response.errors[0].code == expected_code
+
+
+@pytest.mark.asyncio
+async def test_preflight_factory_spec_omits_unset_metric_card_fields(tmp_path):
+    repo = tmp_path / "table-metrics-echo"
+    repo.mkdir()
+    _write_automation_plugin(
+        repo,
+        "telemetry",
+        runtime=_install_runtime(),
+        config_schema={"type": "object", "additionalProperties": False},
+        outcomes={
+            "stream_name": "telemetry",
+            "keys": {
+                "active_conversations": {
+                    "type": "json",
+                    "shape": "table.v1",
+                    "columns": TABLE_COLUMNS,
+                },
+                "conversation_count": {"type": "number"},
+            },
+        },
+    )
+    factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "inputs_schema": {"type": "object"},
+            "automations": [
+                {
+                    "id": "telemetry",
+                    "plugin": {"repo_path": "telemetry"},
+                    "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+                }
+            ],
+            "metrics": {
+                "cards": [
+                    {
+                        "id": "conversations",
+                        "type": "metric",
+                        "title": "Conversations",
+                        "query": {"key": "conversation_count", "operation": "sum"},
+                        "default_view": {"size": "small"},
+                    },
+                    {
+                        "id": "active-conversations",
+                        "type": "table",
+                        "title": "Active conversations",
+                        "query": {"key": "active_conversations"},
+                        "default_view": {"max_rows": 5},
+                    },
+                ]
+            },
+        },
+    )
+
+    response = await preflight_factory_spec(
+        _preflight_request(
+            {"source": str(repo), "repo_path": factory.relative_to(repo).as_posix()}
+        ),
+        allow_local_sources=True,
+    )
+
+    assert response.valid is True
+    cards = response.model_dump(mode="json")["factory"]["manifest"]["metrics"]["cards"]
+    assert cards == [
+        {
+            "id": "conversations",
+            "type": "metric",
+            "title": "Conversations",
+            "query": {"key": "conversation_count", "operation": "sum"},
+            "default_view": {"size": "small"},
+        },
+        {
+            "id": "active-conversations",
+            "type": "table",
+            "title": "Active conversations",
+            "query": {"key": "active_conversations"},
+            "default_view": {"max_rows": 5},
+        },
+    ]
 
 
 @pytest.mark.asyncio

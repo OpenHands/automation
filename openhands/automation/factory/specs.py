@@ -918,6 +918,45 @@ def _record_metric_outcome_key(
     )
 
 
+# default_view settings that only one card type reads. A table card shows
+# the newest snapshot, so the chart and aggregation settings do nothing on it;
+# `window` stays allowed while the read window for tables is undecided.
+_SCALAR_ONLY_VIEW_FIELDS = (
+    "chart",
+    "group_by",
+    "headline",
+    "per",
+    "rate_of",
+    "compare",
+)
+_TABLE_ONLY_VIEW_FIELDS = ("max_rows",)
+
+
+def _metric_card_view_errors(
+    card: ScalarMetricCardDeclaration | TableMetricCardDeclaration, index: int
+) -> list[FactorySpecPreflightError]:
+    view = card.default_view
+    if view is None:
+        return []
+    if isinstance(card, TableMetricCardDeclaration):
+        unsupported, card_type = _SCALAR_ONLY_VIEW_FIELDS, "table"
+    else:
+        unsupported, card_type = _TABLE_ONLY_VIEW_FIELDS, "metric"
+    return [
+        FactorySpecPreflightError(
+            code="metric_card_view_unsupported",
+            location=f"factory.metrics.cards.{index}.default_view.{field}",
+            message=(
+                f"Metric card `{card.id}` sets default_view.{field}, which a "
+                f"`{card_type}` card does not use."
+            ),
+            hint=f"Remove default_view.{field} from this card.",
+        )
+        for field in unsupported
+        if getattr(view, field) is not None
+    ]
+
+
 def _factory_metrics_reference_errors(
     metrics: FactoryMetricsDefinition | None,
     automations: list[FactoryAutomationPreview],
@@ -986,6 +1025,7 @@ def _factory_metrics_reference_errors(
         )
 
     for index, card in enumerate(metrics.cards):
+        errors += _metric_card_view_errors(card, index)
         query = card.query
         location = f"factory.metrics.cards.{index}.query"
         definition = registered_definition(
