@@ -26,7 +26,7 @@ from openhands.automation.models import (
 )
 from openhands.automation.outcome_aggregation import Aggregate, aggregate_total
 from openhands.automation.outcome_key_registry import unsupported_outcome_key_reason
-from openhands.automation.outcome_shapes import TableColumn
+from openhands.automation.outcome_shapes import MAX_TABLE_ROWS, TableColumn
 from openhands.automation.outcome_values import (
     CURRENT_OUTCOME_CONTRACT,
     OutcomeAggregation,
@@ -79,6 +79,24 @@ class MetricCardQuery(BaseModel):
         return validate_outcome_stream_name(value) if value is not None else None
 
 
+class TableMetricCardQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = Field(..., min_length=1, max_length=100)
+    stream_name: str | None = Field(default=None, min_length=1, max_length=50)
+    headline_key: str | None = Field(default=None, min_length=1, max_length=100)
+
+    @field_validator("key", "headline_key")
+    @classmethod
+    def validate_key(cls, value: str | None) -> str | None:
+        return validate_outcome_key(value) if value is not None else None
+
+    @field_validator("stream_name")
+    @classmethod
+    def validate_stream_name(cls, value: str | None) -> str | None:
+        return validate_outcome_stream_name(value) if value is not None else None
+
+
 class MetricCardDisplay(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -99,16 +117,15 @@ class MetricCardDefaultView(BaseModel):
     per: Literal["hour", "day", "week"] | None = None
     rate_of: OutcomeAggregation | None = None
     compare: Literal["previous_window"] | None = None
+    max_rows: int | None = Field(default=None, ge=1, le=MAX_TABLE_ROWS)
 
 
-class MetricCardDeclaration(BaseModel):
+class BaseMetricCardDeclaration(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(..., min_length=1, max_length=64, pattern=CARD_ID_PATTERN)
-    type: Literal["metric"]
     title: str = Field(..., min_length=1, max_length=120)
     description: str | None = Field(default=None, max_length=500)
-    query: MetricCardQuery
     display: MetricCardDisplay | None = None
     default_view: MetricCardDefaultView | None = None
 
@@ -119,6 +136,22 @@ class MetricCardDeclaration(BaseModel):
         if not stripped:
             raise ValueError("title must not be blank")
         return stripped
+
+
+class ScalarMetricCardDeclaration(BaseMetricCardDeclaration):
+    type: Literal["metric"]
+    query: MetricCardQuery
+
+
+class TableMetricCardDeclaration(BaseMetricCardDeclaration):
+    type: Literal["table"]
+    query: TableMetricCardQuery
+
+
+MetricCardDeclaration = Annotated[
+    ScalarMetricCardDeclaration | TableMetricCardDeclaration,
+    Field(discriminator="type"),
+]
 
 
 class FactoryMetricsDefinition(BaseModel):
@@ -311,6 +344,15 @@ async def _read_metric_card(
             error=CardReadError(
                 code="outcome_key_not_found",
                 message=f"Outcome key {card.query.key!r} is not registered",
+            ),
+        )
+    if isinstance(card, TableMetricCardDeclaration):
+        return FactoryPageCardRead(
+            card_id=card.id,
+            as_of=as_of,
+            error=CardReadError(
+                code="table_card_reads_unsupported",
+                message="Table metric card reads are not supported by this release",
             ),
         )
     supported = OutcomeKeyDefinition.model_validate(
