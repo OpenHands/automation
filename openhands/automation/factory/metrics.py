@@ -61,11 +61,17 @@ class AutomationOutcomeKeyDeclaration(OutcomeKeyDefinition):
     columns: list[TableColumn] | None = None
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
 class MetricCardQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     key: str = Field(..., min_length=1, max_length=100)
-    stream_name: str | None = Field(default=None, min_length=1, max_length=50)
+    stream_name: str | None = Field(
+        default=None, min_length=1, max_length=50, exclude_if=_is_none
+    )
     operation: OutcomeAggregation
 
     @field_validator("key")
@@ -83,8 +89,12 @@ class TableMetricCardQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     key: str = Field(..., min_length=1, max_length=100)
-    stream_name: str | None = Field(default=None, min_length=1, max_length=50)
-    headline_key: str | None = Field(default=None, min_length=1, max_length=100)
+    stream_name: str | None = Field(
+        default=None, min_length=1, max_length=50, exclude_if=_is_none
+    )
+    headline_key: str | None = Field(
+        default=None, min_length=1, max_length=100, exclude_if=_is_none
+    )
 
     @field_validator("key", "headline_key")
     @classmethod
@@ -100,24 +110,46 @@ class TableMetricCardQuery(BaseModel):
 class MetricCardDisplay(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    format: Literal["number", "currency", "percent", "duration"] | None = None
-    unit: str | None = Field(default=None, min_length=1, max_length=40)
-    precision: int | None = Field(default=None, ge=0, le=6)
-    currency: str | None = Field(default=None, min_length=3, max_length=3)
+    format: Literal["number", "currency", "percent", "duration"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    unit: str | None = Field(
+        default=None, min_length=1, max_length=40, exclude_if=_is_none
+    )
+    precision: int | None = Field(default=None, ge=0, le=6, exclude_if=_is_none)
+    currency: str | None = Field(
+        default=None, min_length=3, max_length=3, exclude_if=_is_none
+    )
 
 
 class MetricCardDefaultView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    size: Literal["small", "tall", "large", "full"] | None = None
-    chart: Literal["none", "sparkline"] | None = None
-    window: Literal["24h", "7d", "30d", "all"] | None = None
-    group_by: Literal["none", "hour", "day", "week"] | None = None
-    headline: Literal["window_total", "rate", "last"] | None = None
-    per: Literal["hour", "day", "week"] | None = None
-    rate_of: OutcomeAggregation | None = None
-    compare: Literal["previous_window"] | None = None
-    max_rows: int | None = Field(default=None, ge=1, le=MAX_TABLE_ROWS)
+    size: Literal["small", "tall", "large", "full"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    chart: Literal["none", "sparkline"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    window: Literal["24h", "7d", "30d", "all"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    group_by: Literal["none", "hour", "day", "week"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    headline: Literal["window_total", "rate", "last"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    per: Literal["hour", "day", "week"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    rate_of: OutcomeAggregation | None = Field(default=None, exclude_if=_is_none)
+    compare: Literal["previous_window"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    max_rows: int | None = Field(
+        default=None, ge=1, le=MAX_TABLE_ROWS, exclude_if=_is_none
+    )
 
 
 class BaseMetricCardDeclaration(BaseModel):
@@ -125,9 +157,11 @@ class BaseMetricCardDeclaration(BaseModel):
 
     id: str = Field(..., min_length=1, max_length=64, pattern=CARD_ID_PATTERN)
     title: str = Field(..., min_length=1, max_length=120)
-    description: str | None = Field(default=None, max_length=500)
-    display: MetricCardDisplay | None = None
-    default_view: MetricCardDefaultView | None = None
+    description: str | None = Field(default=None, max_length=500, exclude_if=_is_none)
+    display: MetricCardDisplay | None = Field(default=None, exclude_if=_is_none)
+    default_view: MetricCardDefaultView | None = Field(
+        default=None, exclude_if=_is_none
+    )
 
     @field_validator("title")
     @classmethod
