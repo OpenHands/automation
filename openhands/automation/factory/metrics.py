@@ -26,7 +26,11 @@ from openhands.automation.models import (
 )
 from openhands.automation.outcome_aggregation import Aggregate, aggregate_total
 from openhands.automation.outcome_key_registry import unsupported_outcome_key_reason
-from openhands.automation.outcome_shapes import MAX_TABLE_ROWS, TableColumn
+from openhands.automation.outcome_shapes import (
+    MAX_TABLE_ROWS,
+    TableColumn,
+    validate_table_value,
+)
 from openhands.automation.outcome_values import (
     CURRENT_OUTCOME_CONTRACT,
     OutcomeAggregation,
@@ -434,22 +438,34 @@ async def _read_table_headline(
     factory: FactoryRow,
     card: TableMetricCardDeclaration,
     window: MetricWindow,
+    snapshot: AutomationOutcomeValue | None,
 ) -> float | int | None:
     if card.query.headline_key is None:
         return None
-    row = await _latest_outcome_value(
-        session,
-        _stream_conditions(
-            _fact_conditions(
-                user,
-                factory.id,
-                key=card.query.headline_key,
-                since=window.since,
-                until=window.until,
-            ),
-            card.query.stream_name,
+    conditions = _stream_conditions(
+        _fact_conditions(
+            user,
+            factory.id,
+            key=card.query.headline_key,
+            since=window.since,
+            until=window.until,
         ),
+        card.query.stream_name,
     )
+    if snapshot is not None:
+        # Prefer the headline written with the snapshot (same writer, same
+        # effective time), so the number and the rows describe the same moment.
+        row = await _latest_outcome_value(
+            session,
+            [
+                *conditions,
+                AutomationOutcomeValue.automation_id == snapshot.automation_id,
+                AutomationOutcomeValue.effective_at == snapshot.effective_at,
+            ],
+        )
+        if row is not None:
+            return row.numeric_value
+    row = await _latest_outcome_value(session, conditions)
     return None if row is None else row.numeric_value
 
 
@@ -486,9 +502,27 @@ async def _read_table_metric_card(
     )
     max_rows = card.default_view.max_rows if card.default_view else None
     max_rows = MAX_TABLE_ROWS if max_rows is None else max_rows
-    table = row.json_value if row is not None else None
-    rows = list(table.get("rows", [])) if isinstance(table, dict) else []
-    total_rows = table.get("total_rows") if isinstance(table, dict) else None
+    table: dict[str, Any] = {"rows": []}
+    if row is not None:
+        try:
+            # The key's columns may have changed since this snapshot was
+            # written: rows that no longer fit would show under the wrong
+            # headers, so report them instead of drawing them.
+            table = validate_table_value(
+                row.json_value, list(columns or []), card.query.key
+            )
+        except ValueError as exc:
+            return _card_read_error(
+                card_id=card.id,
+                as_of=as_of,
+                code="snapshot_invalid",
+                message=(
+                    f"The newest snapshot of {card.query.key!r} does not match "
+                    f"the key's current columns: {exc}"
+                ),
+            )
+    rows = list(table.get("rows", []))
+    total_rows = table.get("total_rows")
     return FactoryPageCardRead(
         card_id=card.id,
         as_of=as_of,
@@ -498,7 +532,12 @@ async def _read_table_metric_card(
             total_rows=total_rows if total_rows is not None else len(rows),
             snapshot_at=None if row is None else row.effective_at,
             headline=await _read_table_headline(
-                session=session, user=user, factory=factory, card=card, window=window
+                session=session,
+                user=user,
+                factory=factory,
+                card=card,
+                window=window,
+                snapshot=row,
             ),
             window=window,
         ),
