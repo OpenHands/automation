@@ -31,6 +31,8 @@ from pydantic import (
 
 from openhands.automation.factory.metrics import (
     FactoryMetricsDefinition,
+    ScalarMetricCardDeclaration,
+    TableMetricCardDeclaration,
     outcome_declarations_for_manifest,
 )
 from openhands.automation.outcome_values import OutcomeAggregation, check_aggregation
@@ -1002,9 +1004,10 @@ def _factory_metrics_reference_errors(
                 role="",
                 location=f"{location}.stream_name",
             )
-        if card.type == "metric":
+        if isinstance(card, ScalarMetricCardDeclaration):
+            scalar_query = card.query
             if message := _metric_operation_error(
-                query.key, definition, query.operation
+                scalar_query.key, definition, scalar_query.operation
             ):
                 errors.append(
                     FactorySpecPreflightError(
@@ -1018,6 +1021,9 @@ def _factory_metrics_reference_errors(
                     )
                 )
             continue
+        if not isinstance(card, TableMetricCardDeclaration):
+            continue
+        table_query = card.query
 
         if definition.get("type") != "json" or definition.get("shape") != "table.v1":
             errors.append(
@@ -1046,11 +1052,11 @@ def _factory_metrics_reference_errors(
                     ),
                 )
             )
-        if query.headline_key is None:
+        if table_query.headline_key is None:
             continue
         headline = registered_definition(
             card_id=card.id,
-            key=query.headline_key,
+            key=table_query.headline_key,
             role="headline_key",
             location=f"{location}.headline_key",
         )
@@ -1063,7 +1069,7 @@ def _factory_metrics_reference_errors(
                     location=f"{location}.headline_key",
                     message=(
                         f"Table metric card `{card.id}` references headline key "
-                        f"`{query.headline_key}`, but it is not numeric."
+                        f"`{table_query.headline_key}`, but it is not numeric."
                     ),
                     hint="Use a number outcome key for table card headlines.",
                 )
@@ -1071,7 +1077,7 @@ def _factory_metrics_reference_errors(
         if query.stream_name is not None:
             validate_stream_reference(
                 card_id=card.id,
-                key=query.headline_key,
+                key=table_query.headline_key,
                 stream_name=query.stream_name,
                 role="headline",
                 location=f"{location}.headline_key",

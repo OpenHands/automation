@@ -346,6 +346,15 @@ async def _read_metric_card(
                 message=f"Outcome key {card.query.key!r} is not registered",
             ),
         )
+    if isinstance(card, TableMetricCardDeclaration):
+        return FactoryPageCardRead(
+            card_id=card.id,
+            as_of=as_of,
+            error=CardReadError(
+                code="table_card_reads_unsupported",
+                message="Table metric card reads are not supported by this release",
+            ),
+        )
     supported = OutcomeKeyDefinition.model_validate(
         factory.outcome_keys[card.query.key]
     )
