@@ -503,6 +503,113 @@ async def test_factory_page_reads_table_card_without_data(
     assert entry["result"].get("snapshot_at") is None
 
 
+def _stored_value(factory, automation, key, effective_at, **value):
+    from openhands.automation.models import AutomationOutcomeValue
+
+    return AutomationOutcomeValue(
+        org_id=factory.org_id,
+        factory_id=factory.id,
+        automation_id=automation.id,
+        source="agent",
+        key=key,
+        stream_name="telemetry",
+        created_at=effective_at,
+        effective_at=effective_at,
+        **value,
+    )
+
+
+async def test_factory_page_read_reports_snapshot_that_no_longer_fits_columns(
+    async_client, async_session, table_metric_world
+):
+    factory, *_rest, token = table_metric_world
+    await submit_table(
+        async_client, async_session, token, "before-drift", [["agent", 4]]
+    )
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "active_conversations": {
+            **factory.outcome_keys["active_conversations"],
+            "columns": [
+                *TABLE_COLUMNS,
+                {"name": "region", "title": "Region", "type": "string"},
+            ],
+        },
+    }
+    await async_session.commit()
+
+    entry = await read_card(async_client, factory, "active-conversations")
+
+    assert entry["error"]["code"] == "snapshot_invalid"
+    assert "result" not in entry or entry["result"] is None
+
+
+async def test_factory_page_read_reports_malformed_stored_snapshot(
+    async_client, async_session, table_metric_world
+):
+    from openhands.automation.utils import utcnow
+
+    factory, automation, _run, _token = table_metric_world
+    async_session.add(
+        _stored_value(
+            factory,
+            automation,
+            "active_conversations",
+            utcnow() - timedelta(minutes=1),
+            value_type="json",
+            json_value="not a table",
+        )
+    )
+    await async_session.commit()
+
+    entry = await read_card(async_client, factory, "active-conversations")
+
+    assert entry["error"]["code"] == "snapshot_invalid"
+
+
+async def test_factory_page_read_takes_headline_written_with_snapshot(
+    async_client, async_session, table_metric_world
+):
+    from openhands.automation.utils import utcnow
+
+    factory, automation, _run, _token = table_metric_world
+    snapshot_at = utcnow() - timedelta(hours=2)
+    async_session.add_all(
+        [
+            _stored_value(
+                factory,
+                automation,
+                "conversations_by_worker",
+                snapshot_at,
+                value_type="json",
+                json_value={"rows": [["agent", 4], ["runtime", 2]]},
+            ),
+            _stored_value(
+                factory,
+                automation,
+                "conversation_count",
+                snapshot_at,
+                value_type="number",
+                numeric_value=6,
+            ),
+            _stored_value(
+                factory,
+                automation,
+                "conversation_count",
+                snapshot_at + timedelta(hours=1),
+                value_type="number",
+                numeric_value=9,
+            ),
+        ]
+    )
+    await async_session.commit()
+
+    entry = await read_card(async_client, factory, "conversations-by-worker")
+
+    assert entry["result"]["rows"] == [["agent", 4], ["runtime", 2]]
+    assert entry["result"]["headline"] == 6
+
+
 async def test_factory_page_read_returns_table_key_error(
     async_client, async_session, table_metric_world
 ):
