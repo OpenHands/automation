@@ -1,7 +1,7 @@
 """Let members follow up on the conversations of a service account automation.
 
-Revision ID: 052
-Revises: 051
+Revision ID: 053
+Revises: 052
 Create Date: 2026-12-01
 """
 
@@ -11,8 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 
 
-revision: str = "052"
-down_revision: str = "051"
+revision: str = "053"
+down_revision: str = "052"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
