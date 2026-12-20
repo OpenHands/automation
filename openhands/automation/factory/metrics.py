@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
 from collections.abc import Iterable
 from datetime import timedelta
@@ -90,7 +91,7 @@ class MetricCardDisplay(BaseModel):
 class MetricCardDefaultView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    size: Literal["small", "medium", "large", "full"] | None = None
+    size: Literal["small", "tall", "large", "full"] | None = None
     chart: Literal["none", "sparkline"] | None = None
     window: Literal["24h", "7d", "30d", "all"] | None = None
     group_by: Literal["none", "hour", "day", "week"] | None = None
@@ -458,8 +459,12 @@ async def stream_factory_page_card_reads(
     is_disconnected,
 ):
     previous: dict[str, str] = {}
-    poll_seconds = get_config().service.metric_card_stream_poll_seconds
+    config = get_config().service
+    poll_seconds = config.metric_card_stream_poll_seconds
+    heartbeat_seconds = config.metric_card_stream_heartbeat_seconds
+    last_sent_at = time.monotonic()
     while not await is_disconnected():
+        sent = False
         response = await _read_once_with_factories(
             session_factory=session_factory,
             read_session_factory=read_session_factory,
@@ -471,7 +476,14 @@ async def stream_factory_page_card_reads(
             fingerprint = _card_change_fingerprint(entry)
             if previous.get(entry.card_id) != fingerprint:
                 previous[entry.card_id] = fingerprint
+                sent = True
                 yield _sse_card(entry)
+        now = time.monotonic()
+        if sent:
+            last_sent_at = now
+        elif now - last_sent_at >= heartbeat_seconds:
+            last_sent_at = now
+            yield ": ping\n\n"
         await asyncio.sleep(poll_seconds)
 
 

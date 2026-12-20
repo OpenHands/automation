@@ -8,6 +8,7 @@ Provides utilities for:
 """
 
 import logging
+from collections.abc import Sequence
 from typing import Any
 
 from fastapi import HTTPException, status
@@ -132,7 +133,7 @@ def safe_encrypt(secret: str, value: Any) -> str:
         )
 
 
-def safe_decrypt(secret: str, encrypted: str) -> Any:
+def safe_decrypt(secret: str, encrypted: str, fallbacks: Sequence[str] = ()) -> Any:
     """Decrypt a value with proper HTTP error handling.
 
     Wraps decrypt_value() to convert KVEncryptionError to HTTP 500.
@@ -140,6 +141,7 @@ def safe_decrypt(secret: str, encrypted: str) -> Any:
     Args:
         secret: The encryption secret
         encrypted: Encrypted Fernet token from the database
+        fallbacks: Previous encryption secrets, tried when `secret` does not match
 
     Returns:
         The decrypted JSON value
@@ -148,7 +150,7 @@ def safe_decrypt(secret: str, encrypted: str) -> Any:
         HTTPException: 500 for decryption errors
     """
     try:
-        return decrypt_value(secret, encrypted)
+        return decrypt_value(secret, encrypted, fallbacks)
     except KVEncryptionError as e:
         # Our fault: decryption failed (corrupted data, wrong key, etc.)
         logger.error("Failed to decrypt KV value: %s", e)

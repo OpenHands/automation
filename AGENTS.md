@@ -753,6 +753,10 @@ exactly one org, the deterministic local org from `auth.py`'s
   make a token stored by one pod unreadable on the others. If no key can be
   obtained, `PUT /config` fails with a 503 rather than storing the secret in
   the clear.
+  To rotate the wrapping secret, list the previous value in
+  `AUTOMATION_GIT_SYNC_SECRET_FALLBACKS` (or `AUTOMATION_KV_SECRET_FALLBACKS`
+  when the KV secret is the wrapping key). Stored secrets under it stay
+  readable, and new writes use the current secret.
 - `GET /v1/git-sync/status` also reports `last_error`/`last_error_at` from
   the org's most recent failed cycle, cleared on the next successful one.
 

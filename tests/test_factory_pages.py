@@ -1,0 +1,166 @@
+"""Factory pages: the saved layout, its versions, and who may change it."""
+
+import uuid
+
+import pytest
+from sqlalchemy import func, select
+
+from openhands.automation.models import Factory, FactoryPage
+
+
+TEST_ORG_ID = uuid.UUID("87654321-4321-8765-4321-876543218765")
+OTHER_ORG_ID = uuid.UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+FACTORIES = "/api/automation/v1/factories"
+LARGE = {"card_id": "merged-prs", "view": {"size": "large"}}
+RUNS = {"card_id": "platform:runs", "view": {}}
+NEVER_SAVED = {"id": "default", "name": "Default", "cards": None, "version": 0}
+
+
+@pytest.fixture
+async def async_engine(dual_db_production_engine):
+    # The production settings turn on foreign keys on SQLite, which the delete
+    # test needs.
+    return dual_db_production_engine
+
+
+async def _factory(session, **extra) -> str:
+    factory = Factory(**{"org_id": TEST_ORG_ID, "name": "F", **extra})
+    session.add(factory)
+    await session.commit()
+    return f"{FACTORIES}/{factory.id}"
+
+
+async def _saved_pages(session) -> int:
+    return await session.scalar(select(func.count()).select_from(FactoryPage))
+
+
+async def test_never_saved_emptied_and_reset_are_different(async_client, async_session):
+    page = await _factory(async_session) + "/pages/default"
+    assert (await async_client.get(page)).json() == NEVER_SAVED
+    # Reading does not create a row.
+    assert await _saved_pages(async_session) == 0
+
+    emptied = await async_client.put(page, json={"cards": [], "version": 0})
+    assert emptied.json()["cards"] == [], emptied.text
+    assert (await async_client.get(page)).json()["cards"] == []
+
+    reset = await async_client.put(page, json={"cards": None, "version": 1})
+    assert reset.json() == {**NEVER_SAVED, "version": 2}
+    assert (await async_client.get(page)).json()["cards"] is None
+
+
+async def test_keeps_the_order_and_only_the_changed_settings(
+    async_client, async_session
+):
+    page = await _factory(async_session) + "/pages/default"
+    trend = {
+        "card_id": "merged-prs",
+        "view": {"size": "tall", "window": "30d", "group_by": "day"},
+    }
+    body = {"cards": [trend, {"card_id": "platform:runs"}], "version": 0}
+    assert (await async_client.put(page, json=body)).status_code == 200
+    assert (await async_client.get(page)).json()["cards"] == [trend, RUNS]
+
+
+async def test_the_second_of_two_editors_gets_409(async_client, async_session):
+    page = await _factory(async_session) + "/pages/default"
+    for version in (0, 1):
+        ours = {"cards": [LARGE], "version": version}
+        theirs = {"cards": [RUNS], "version": version}
+        first = await async_client.put(page, json=ours)
+        second = await async_client.put(page, json=theirs)
+        assert (first.status_code, second.status_code) == (200, 409), second.text
+    assert (await async_client.get(page)).json()["cards"] == [LARGE]
+
+
+async def test_the_largest_version_is_a_conflict_like_any_other(
+    async_client, async_session
+):
+    # A save stores the sent version plus one, so this is the largest number
+    # that still fits the 32-bit column.
+    page = await _factory(async_session) + "/pages/default"
+    stale = await async_client.put(page, json={"cards": [], "version": 2**31 - 2})
+    assert stale.status_code == 409, stale.text
+
+
+async def test_a_spec_managed_factory_can_be_arranged(async_client, async_session):
+    factory = await _factory(async_session, spec_identifier="s", spec_metadata={"a": 1})
+    assert (await async_client.patch(factory, json={"name": "X"})).status_code == 409
+    saved = await async_client.put(
+        f"{factory}/pages/default", json={"cards": [LARGE], "version": 0}
+    )
+    assert saved.status_code == 200, saved.text
+
+
+async def test_a_card_the_factory_does_not_declare_is_saved(
+    async_client, async_session
+):
+    # A spec update can remove a card that a saved page still lists. The next
+    # save of that page must not fail on it.
+    page = await _factory(async_session) + "/pages/default"
+    gone = {"card_id": "removed-by-a-spec-update", "view": {}}
+    saved = await async_client.put(page, json={"cards": [gone], "version": 0})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["cards"] == [gone]
+
+
+async def test_deleting_the_factory_deletes_its_pages(async_client, async_session):
+    factory = await _factory(async_session)
+    await async_client.put(
+        f"{factory}/pages/default", json={"cards": [LARGE], "version": 0}
+    )
+    assert await _saved_pages(async_session) == 1
+    assert (await async_client.delete(factory)).status_code == 204
+    assert await _saved_pages(async_session) == 0
+
+
+async def test_who_may_read_and_write(readonly_client, async_session):
+    page = await _factory(async_session) + "/pages/default"
+    theirs = await _factory(async_session, org_id=OTHER_ORG_ID) + "/pages/default"
+    emptied = {"cards": [], "version": 0}
+    assert (await readonly_client.get(page)).status_code == 200
+    assert (await readonly_client.put(page, json=emptied)).status_code == 403
+    assert (await readonly_client.get(theirs)).status_code == 404
+    assert await _saved_pages(async_session) == 0
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({"cards": [RUNS, RUNS], "version": 0}, id="same card twice"),
+        pytest.param(
+            {"cards": [{"card_id": "a", "view": {"size": "huge"}}], "version": 0},
+            id="unknown size",
+        ),
+        pytest.param(
+            {"cards": [{"card_id": "a", "view": {"chrat": "none"}}], "version": 0},
+            id="unknown setting",
+        ),
+        pytest.param(
+            {"cards": [{"card_id": "a", "size": "small"}], "version": 0},
+            id="setting outside view",
+        ),
+        pytest.param(
+            {"cards": [{"card_id": str(i)} for i in range(101)], "version": 0},
+            id="too many cards",
+        ),
+        pytest.param({"version": 0}, id="no cards"),
+        pytest.param({"cards": []}, id="no version"),
+        pytest.param({"cards": [], "version": 2**31 - 1}, id="version past the column"),
+    ],
+)
+async def test_invalid_layouts_are_422(async_client, async_session, body):
+    page = await _factory(async_session) + "/pages/default"
+    assert (await async_client.put(page, json=body)).status_code == 422
+    assert await _saved_pages(async_session) == 0
+
+
+@pytest.mark.parametrize(
+    "card_id", ["", "Merged-PRs", "builtin:runs", "platform:", "a:b", "x" * 74]
+)
+async def test_a_card_id_is_a_declared_id_or_a_platform_id(
+    async_client, async_session, card_id
+):
+    page = await _factory(async_session) + "/pages/default"
+    body = {"cards": [{"card_id": card_id}], "version": 0}
+    assert (await async_client.put(page, json=body)).status_code == 422

@@ -69,6 +69,8 @@ _require_view_automations = require_permission("view_automations")
 
 # Features every deployment has: they come from the SDK code the service
 # packages into a run, not from configuration.
+_FACTORY_METRIC_CARD_READS_FEATURE = "factoryMetricCardReads"
+
 _STATIC_FEATURES = (
     # An automation that runs as a service account can let every member of the
     # organization follow up on its conversations (All Hands Mode).
@@ -147,6 +149,8 @@ async def get_capabilities(
         features.append("webhookDelivery")
     if config.kv.enabled:
         features.extend(["kvStore", "outcomes"])
+    if config.service.expensive_reads_enabled:
+        features.append(_FACTORY_METRIC_CARD_READS_FEATURE)
     # Runs with max_budget_per_run fail closed unless their agent server
     # advertises the conversation budget contract. Prompt presets pass it to
     # the conversation they start; custom SDK code receives it in the run env.

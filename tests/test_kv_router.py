@@ -994,3 +994,63 @@ class TestIfVersionOnIndividualEndpoints:
         resp = await kv_client.delete("/api/automation/v1/kv/foo?if_version=3")
         assert resp.status_code == 200
         assert resp.json()["deleted"] is True
+
+
+class TestKVSecretRotation:
+    OLD_SECRET = "previous-kv-secret-for-testing-only"
+
+    @pytest.fixture
+    def fallbacks(self, monkeypatch):
+        from openhands.automation.config import clear_config_cache
+
+        monkeypatch.setenv("AUTOMATION_KV_SECRET_FALLBACKS", self.OLD_SECRET)
+        clear_config_cache()
+        yield
+        clear_config_cache()
+
+    async def test_run_token_signed_before_rotation(
+        self, kv_client, fallbacks, monkeypatch
+    ):
+        from openhands.automation.kv_router import _try_resolve_user
+        from openhands.automation.utils.kv import create_kv_token
+
+        monkeypatch.setitem(app.dependency_overrides, _try_resolve_user, lambda: None)
+        monkeypatch.delitem(app.dependency_overrides, get_kv_auth_context)
+        token = create_kv_token(self.OLD_SECRET, TEST_AUTOMATION_ID, TEST_RUN_ID)
+        response = await kv_client.put(
+            "/api/automation/v1/kv/config",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"mode": "new"},
+        )
+        assert response.status_code == 201
+
+    async def test_row_under_old_secret_reads_with_fallback(
+        self, kv_client, async_session, fallbacks
+    ):
+        await create_test_state(
+            async_session,
+            TEST_AUTOMATION_ID,
+            {"config": {"mode": "old"}},
+            secret=self.OLD_SECRET,
+        )
+        await async_session.commit()
+
+        response = await kv_client.get("/api/automation/v1/kv/config")
+
+        assert response.status_code == 200
+        assert response.json()["value"] == {"mode": "old"}
+
+    async def test_row_under_old_secret_fails_without_fallback(
+        self, kv_client, async_session
+    ):
+        await create_test_state(
+            async_session,
+            TEST_AUTOMATION_ID,
+            {"config": {"mode": "old"}},
+            secret=self.OLD_SECRET,
+        )
+        await async_session.commit()
+
+        response = await kv_client.get("/api/automation/v1/kv/config")
+
+        assert response.status_code == 500
