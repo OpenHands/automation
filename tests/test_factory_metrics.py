@@ -342,10 +342,12 @@ async def test_locked_factory_read_sees_override_saved_after_first_read(
     factory, *_ = metric_world
     await async_session.refresh(factory)
     stale = await get_org_factory(async_session, factory.org_id, factory.id)
+    assert stale.spec_metadata is not None
     assert "metric_view_overrides" not in stale.spec_metadata
 
     async with async_session_factory() as other:
         row = await get_org_factory(other, factory.org_id, factory.id)
+        assert row.spec_metadata is not None
         row.spec_metadata = {
             **row.spec_metadata,
             "metric_view_overrides": {"cards": {"merged-prs": {"window": "24h"}}},
@@ -357,6 +359,7 @@ async def test_locked_factory_read_sees_override_saved_after_first_read(
     )
 
     assert locked is stale
+    assert locked.spec_metadata is not None
     assert locked.spec_metadata["metric_view_overrides"] == {
         "cards": {"merged-prs": {"window": "24h"}}
     }
@@ -427,6 +430,8 @@ async def test_parallel_view_override_saves_on_sqlite_keep_every_card(
         assert [response.status_code for response in responses] == [200] * 5
         async with session_factory() as session:
             stored = await session.get(Factory, factory_id)
+            assert stored is not None
+            assert stored.spec_metadata is not None
             assert set(stored.spec_metadata["metric_view_overrides"]["cards"]) == {
                 f"card-{index}" for index in range(5)
             }
