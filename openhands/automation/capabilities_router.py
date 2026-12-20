@@ -72,6 +72,9 @@ _require_view_automations = require_permission("view_automations")
 _FACTORY_METRIC_CARD_READS_FEATURE = "factoryMetricCardReads"
 
 _STATIC_FEATURES = (
+    # An automation that runs as a service account can let every member of the
+    # organization follow up on its conversations (All Hands Mode).
+    "allHandsMode",
     "automationDescription",
     "automationDrafts",
     # An automation that runs as a person can be private, and its visibility
