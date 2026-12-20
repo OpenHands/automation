@@ -369,6 +369,122 @@ async def test_factory_page_read_sse_sends_initial_and_changed_card(
         clear_config_cache()
 
 
+async def test_two_placements_of_one_card_are_read_independently(
+    async_client, async_session, metric_world
+):
+    factory, _automation, _run, token = metric_world
+    await submit(async_client, async_session, token, "pr-1")
+
+    response = await async_client.post(
+        reads_url(factory),
+        json={
+            "window": "7d",
+            "cards": [
+                {"card_id": "merged-prs", "placement_id": "total"},
+                {"card_id": "merged-prs", "placement_id": "again"},
+                {"card_id": "reviewed-prs"},
+            ],
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    entries = response.json()["cards"]
+    assert [(e["placement_id"], e["card_id"]) for e in entries] == [
+        ("total", "merged-prs"),
+        ("again", "merged-prs"),
+        ("reviewed-prs", "reviewed-prs"),
+    ]
+    assert [e["result"]["value"] for e in entries] == [1, 1, None]
+
+
+async def test_a_read_without_a_placement_id_answers_with_the_card_id(
+    async_client, metric_world
+):
+    factory, _automation, _run, _token = metric_world
+    entry = await read_card(async_client, factory)
+    assert entry["placement_id"] == entry["card_id"] == "merged-prs"
+
+
+@pytest.mark.parametrize(
+    "cards",
+    [
+        pytest.param(
+            [
+                {"card_id": "merged-prs", "placement_id": "a"},
+                {"card_id": "reviewed-prs", "placement_id": "a"},
+            ],
+            id="same placement id twice",
+        ),
+        pytest.param(
+            [{"card_id": "merged-prs"}, {"card_id": "merged-prs"}],
+            id="same card twice without placement ids",
+        ),
+        pytest.param(
+            [{"card_id": "merged-prs", "placement_id": "Bad Id"}],
+            id="malformed placement id",
+        ),
+    ],
+)
+async def test_invalid_placement_reads_are_422(async_client, metric_world, cards):
+    factory, _automation, _run, _token = metric_world
+    response = await async_client.post(
+        reads_url(factory), json={"window": "7d", "cards": cards}
+    )
+    assert response.status_code == 422
+
+
+async def test_factory_page_read_sse_streams_each_placement_of_a_card(
+    async_client,
+    async_session,
+    async_session_factory,
+    mock_authenticated_user,
+    metric_world,
+    monkeypatch,
+):
+    factory, _automation, _run, token = metric_world
+    monkeypatch.setenv("AUTOMATION_METRIC_CARD_STREAM_POLL_SECONDS", "0.05")
+    clear_config_cache()
+    await submit(async_client, async_session, token, "pr-1")
+    body = factory_metrics.FactoryPageReadsRequest.model_validate(
+        {
+            "window": "7d",
+            "cards": [
+                {"card_id": "merged-prs", "placement_id": "first"},
+                {"card_id": "merged-prs", "placement_id": "second"},
+            ],
+        }
+    )
+
+    async def connected():
+        return False
+
+    stream = factory_metrics.stream_factory_page_card_reads(
+        session_factory=async_session_factory,
+        read_session_factory=async_session_factory,
+        user=mock_authenticated_user,
+        factory_id=factory.id,
+        body=body,
+        is_disconnected=connected,
+    )
+    try:
+        initial = [
+            await asyncio.wait_for(stream.__anext__(), timeout=2) for _ in range(2)
+        ]
+        assert ['"placement_id":"first"' in e for e in initial] == [True, False]
+        assert ['"placement_id":"second"' in e for e in initial] == [False, True]
+
+        await submit(async_client, async_session, token, "pr-2")
+        changed = [
+            await asyncio.wait_for(stream.__anext__(), timeout=2) for _ in range(2)
+        ]
+        assert all('"value":2' in e for e in changed)
+        assert sorted(e.count('"placement_id":"first"') for e in changed) == [0, 1]
+    finally:
+        await stream.aclose()
+        monkeypatch.delenv("AUTOMATION_METRIC_CARD_STREAM_POLL_SECONDS", raising=False)
+        clear_config_cache()
+
+
 async def test_factory_page_read_sse_skips_unchanged_window_ticks(
     async_session_factory,
     mock_authenticated_user,
@@ -385,6 +501,7 @@ async def test_factory_page_read_sse_skips_unchanged_window_ticks(
         return factory_metrics.FactoryPageReadsResponse(
             cards=[
                 factory_metrics.FactoryPageCardRead(
+                    placement_id="merged-prs",
                     card_id="merged-prs",
                     as_of=until,
                     result=factory_metrics.ScalarMetricResult(
@@ -478,6 +595,7 @@ async def test_factory_page_read_sse_sends_idle_heartbeats(
         return factory_metrics.FactoryPageReadsResponse(
             cards=[
                 factory_metrics.FactoryPageCardRead(
+                    placement_id="merged-prs",
                     card_id="merged-prs",
                     as_of=now,
                     result=factory_metrics.ScalarMetricResult(

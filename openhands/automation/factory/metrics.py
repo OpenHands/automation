@@ -197,6 +197,13 @@ class FactoryPageCardReadRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     card_id: str = Field(..., min_length=1, max_length=64, pattern=CARD_ID_PATTERN)
+    placement_id: str | None = Field(
+        default=None, min_length=1, max_length=73, pattern=CARD_ID_PATTERN
+    )
+
+    @property
+    def key(self) -> str:
+        return self.placement_id or self.card_id
 
 
 class FactoryPageReadsRequest(BaseModel):
@@ -204,6 +211,16 @@ class FactoryPageReadsRequest(BaseModel):
 
     window: Literal["24h", "7d", "30d", "all"]
     cards: list[FactoryPageCardReadRequest] = Field(..., min_length=1, max_length=20)
+
+    @field_validator("cards")
+    @classmethod
+    def each_placement_once(
+        cls, value: list[FactoryPageCardReadRequest]
+    ) -> list[FactoryPageCardReadRequest]:
+        keys = [item.key for item in value]
+        if len(keys) != len(set(keys)):
+            raise ValueError("a placement id can be read only once per request")
+        return value
 
 
 class MetricWindow(BaseModel):
@@ -225,6 +242,7 @@ class CardReadError(BaseModel):
 
 
 class FactoryPageCardRead(BaseModel):
+    placement_id: str
     card_id: str
     as_of: UtcDatetime
     result: ScalarMetricResult | None = None
@@ -292,11 +310,13 @@ async def _read_metric_card(
     user: AuthenticatedUser,
     factory: FactoryRow,
     card: MetricCardDeclaration,
+    placement_id: str,
     window: MetricWindow,
 ) -> FactoryPageCardRead:
     as_of = utcnow()
     if reason := unsupported_outcome_key_reason(factory, card.query.key):
         return FactoryPageCardRead(
+            placement_id=placement_id,
             card_id=card.id,
             as_of=as_of,
             error=CardReadError(
@@ -306,6 +326,7 @@ async def _read_metric_card(
         )
     if card.query.key not in factory.outcome_key_types:
         return FactoryPageCardRead(
+            placement_id=placement_id,
             card_id=card.id,
             as_of=as_of,
             error=CardReadError(
@@ -318,6 +339,7 @@ async def _read_metric_card(
     )
     if message := _operation_error(card.query.key, supported, card.query.operation):
         return FactoryPageCardRead(
+            placement_id=placement_id,
             card_id=card.id,
             as_of=as_of,
             error=CardReadError(code="operation_not_supported", message=message),
@@ -336,6 +358,7 @@ async def _read_metric_card(
         card.query.stream_name,
     )
     return FactoryPageCardRead(
+        placement_id=placement_id,
         card_id=card.id,
         as_of=as_of,
         result=ScalarMetricResult(
@@ -371,6 +394,7 @@ async def read_factory_page_cards(
         return FactoryPageReadsResponse(
             cards=[
                 FactoryPageCardRead(
+                    placement_id=item.key,
                     card_id=item.card_id,
                     as_of=as_of,
                     error=CardReadError(
@@ -387,6 +411,7 @@ async def read_factory_page_cards(
         if card is None:
             entries.append(
                 FactoryPageCardRead(
+                    placement_id=item.key,
                     card_id=item.card_id,
                     as_of=utcnow(),
                     error=CardReadError(
@@ -402,6 +427,7 @@ async def read_factory_page_cards(
                 user=user,
                 factory=factory,
                 card=card,
+                placement_id=item.key,
                 window=window,
             )
         )
@@ -474,8 +500,8 @@ async def stream_factory_page_card_reads(
         )
         for entry in response.cards:
             fingerprint = _card_change_fingerprint(entry)
-            if previous.get(entry.card_id) != fingerprint:
-                previous[entry.card_id] = fingerprint
+            if previous.get(entry.placement_id) != fingerprint:
+                previous[entry.placement_id] = fingerprint
                 sent = True
                 yield _sse_card(entry)
         now = time.monotonic()

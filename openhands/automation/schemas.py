@@ -1780,13 +1780,22 @@ class FactoryPagePlacement(BaseModel):
     """One card on a page. ``view`` holds only the settings someone changed.
 
     It has the fields of a declaration's ``default_view``, so a card is declared
-    and placed in the same words.
+    and placed in the same words. ``placement_id`` tells two placements of one
+    card apart. It has the shape of a card id, so a placement saved without one
+    is known by its ``card_id``.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     # 64 for a declared id, 9 more for the platform prefix.
     card_id: str = Field(..., max_length=73, pattern=PLACED_CARD_ID_PATTERN)
+    placement_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=73,
+        pattern=PLACED_CARD_ID_PATTERN,
+        exclude_if=lambda value: value is None,
+    )
     view: FactoryMetricCardDefaultView = Field(
         default_factory=FactoryMetricCardDefaultView
     )
@@ -1807,12 +1816,12 @@ class FactoryPageUpdate(BaseModel):
 
     @field_validator("cards")
     @classmethod
-    def each_card_once(
+    def each_placement_once(
         cls, value: list[FactoryPagePlacement] | None
     ) -> list[FactoryPagePlacement] | None:
-        ids = [card.card_id for card in value or []]
+        ids = [card.placement_id or card.card_id for card in value or []]
         if len(ids) != len(set(ids)):
-            raise ValueError("a card can be placed only once on a page")
+            raise ValueError("a placement id can be used only once on a page")
         return value
 
 
