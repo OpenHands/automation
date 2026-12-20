@@ -18,7 +18,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from openhands.automation.auth import AuthenticatedUser, require_permission
 from openhands.automation.config import get_config
-from openhands.automation.db import get_read_session_factory, get_session
+from openhands.automation.db import (
+    get_read_session_factory,
+    get_session,
+    using_sqlite,
+)
+from openhands.automation.factory.router import (
+    get_org_factory,
+    lock_factory_for_assignment,
+)
 from openhands.automation.models import (
     Automation,
     AutomationOutcomeValue,
@@ -43,6 +51,7 @@ from openhands.automation.schemas import (
     FactoryMetricCardViewOverrides,
     FactoryMetricCardViewOverridesMetadata,
     FactorySpecMetadata,
+    MetricWindowLabel,
     OutcomeKeyDefinition,
 )
 from openhands.automation.utils import utcnow
@@ -98,7 +107,7 @@ class MetricCardDefaultView(BaseModel):
 
     size: Literal["small", "tall", "large", "full"] | None = None
     chart: Literal["none", "sparkline"] | None = None
-    window: Literal["24h", "7d", "30d", "all"] | None = None
+    window: MetricWindowLabel | None = None
     group_by: Literal["none", "hour", "day", "week"] | None = None
     headline: Literal["window_total", "rate", "last"] | None = None
     per: Literal["hour", "day", "week"] | None = None
@@ -207,7 +216,7 @@ class FactoryPageCardReadRequest(BaseModel):
 class FactoryPageReadsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    window: Literal["24h", "7d", "30d", "all"]
+    window: MetricWindowLabel
     cards: list[FactoryPageCardReadRequest] = Field(..., min_length=1, max_length=20)
 
 
@@ -383,13 +392,9 @@ async def _read_metric_card(
 
 
 async def _get_org_factory(
-    session: AsyncSession,
-    org_id: uuid.UUID,
-    factory_id: uuid.UUID,
-    *,
-    lock: bool = False,
+    session: AsyncSession, org_id: uuid.UUID, factory_id: uuid.UUID
 ) -> FactoryRow:
-    factory = await session.get(FactoryRow, factory_id, with_for_update=lock)
+    factory = await session.get(FactoryRow, factory_id)
     if factory is None or factory.org_id != org_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Factory not found")
     return factory
@@ -487,7 +492,7 @@ def _card_change_fingerprint(entry: FactoryPageCardRead) -> str:
     payload.pop("as_of", None)
     result = payload.get("result")
     if isinstance(result, dict):
-        result.pop("window", None)
+        result["window"] = result["window"]["label"]
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
@@ -544,7 +549,9 @@ async def put_factory_metric_card_view_overrides(
     ],
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> FactoryMetricCardViewOverrides:
-    factory = await _get_org_factory(session, user.org_id, factory_id, lock=True)
+    if using_sqlite():
+        await lock_factory_for_assignment(session, user.org_id, factory_id)
+    factory = await get_org_factory(session, user.org_id, factory_id, lock="update")
     try:
         cards = _card_by_id(_stored_metrics(factory))
     except ValueError as exc:
@@ -568,10 +575,7 @@ async def put_factory_metric_card_view_overrides(
         factory, FactoryMetricCardViewOverridesMetadata(cards=cards_with_overrides)
     )
     await session.flush()
-    await session.refresh(factory)
-    return _stored_metric_view_overrides(factory).cards.get(
-        metric_id, FactoryMetricCardViewOverrides()
-    )
+    return body
 
 
 @router.post("/{factory_id}/pages/default/reads", response_model=None)

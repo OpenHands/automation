@@ -6,12 +6,21 @@ from collections.abc import AsyncGenerator
 from datetime import timedelta
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
+from openhands.automation.app import app
+from openhands.automation.auth import authenticate_request
 from openhands.automation.config import clear_config_cache
-from openhands.automation.db import set_sqlite_mode, using_sqlite
+from openhands.automation.db import _create_sqlite_engine, set_sqlite_mode, using_sqlite
 from openhands.automation.factory import metrics as factory_metrics
+from openhands.automation.factory.router import get_org_factory
 from openhands.automation.models import (
     AutomationRun,
     AutomationRunStatus,
@@ -292,6 +301,164 @@ async def test_factory_metric_view_overrides_are_stored_and_applied(
     cleared = await read_card(async_client, factory, window="30d")
     assert cleared["result"]["value"] == 11
     assert cleared["result"]["window"]["label"] == "7d"
+
+
+async def test_factory_metric_view_overrides_clear_leaves_other_cards(
+    async_client, async_session, metric_world
+):
+    factory, *_ = metric_world
+    url = "/api/automation/v1/factories/{}/metrics/{}/view-overrides"
+    for card, window in (("merged-prs", "24h"), ("reviewed-prs", "30d")):
+        response = await async_client.put(
+            url.format(factory.id, card), json={"window": window}
+        )
+        assert response.status_code == 200, response.text
+    response = await async_client.put(url.format(factory.id, "merged-prs"), json={})
+    assert response.status_code == 200, response.text
+    await async_session.commit()
+    await async_session.refresh(factory)
+
+    assert factory.spec_metadata["metric_view_overrides"] == {
+        "cards": {"reviewed-prs": {"window": "30d"}}
+    }
+
+
+async def test_factory_metric_view_overrides_reject_unknown_window(
+    async_client, metric_world
+):
+    factory, *_ = metric_world
+
+    response = await async_client.put(
+        f"/api/automation/v1/factories/{factory.id}/metrics/merged-prs/view-overrides",
+        json={"window": "1y"},
+    )
+
+    assert response.status_code == 422
+
+
+async def test_locked_factory_read_sees_override_saved_after_first_read(
+    async_session_factory, async_session, metric_world
+):
+    factory, *_ = metric_world
+    await async_session.refresh(factory)
+    stale = await get_org_factory(async_session, factory.org_id, factory.id)
+    assert "metric_view_overrides" not in stale.spec_metadata
+
+    async with async_session_factory() as other:
+        row = await get_org_factory(other, factory.org_id, factory.id)
+        row.spec_metadata = {
+            **row.spec_metadata,
+            "metric_view_overrides": {"cards": {"merged-prs": {"window": "24h"}}},
+        }
+        await other.commit()
+
+    locked = await get_org_factory(
+        async_session, factory.org_id, factory.id, lock="update"
+    )
+
+    assert locked is stale
+    assert locked.spec_metadata["metric_view_overrides"] == {
+        "cards": {"merged-prs": {"window": "24h"}}
+    }
+
+
+async def test_parallel_view_override_saves_on_sqlite_keep_every_card(
+    mock_authenticated_user, tmp_path
+):
+    previous_sqlite_mode = using_sqlite()
+    set_sqlite_mode(True)
+    engine = _create_sqlite_engine(f"sqlite+aiosqlite:///{tmp_path}/race.db").engine
+    session_factory = async_sessionmaker(
+        engine, class_=AsyncSession, expire_on_commit=False
+    )
+    app.state.engine = engine
+    app.state.session_factory = session_factory
+    app.dependency_overrides[authenticate_request] = lambda: mock_authenticated_user
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with session_factory() as session:
+            factory = Factory(
+                org_id=mock_authenticated_user.org_id,
+                name="Race factory",
+                spec_metadata={
+                    "kind": "factory_spec",
+                    "identifier": "race-factory",
+                    "factory_plugin": {"source": "github:OpenHands/extensions"},
+                    "inputs": {},
+                    "manifest": {"name": "Race factory"},
+                    "automations": [],
+                    "metrics": {
+                        "cards": [
+                            {
+                                "id": f"card-{index}",
+                                "type": "metric",
+                                "title": f"Card {index}",
+                                "query": {
+                                    "key": "merged_prs",
+                                    "stream_name": "code-review",
+                                    "operation": "sum",
+                                },
+                            }
+                            for index in range(5)
+                        ]
+                    },
+                },
+                outcome_keys={"merged_prs": {"type": "number"}},
+            )
+            session.add(factory)
+            await session.commit()
+            factory_id = factory.id
+
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            responses = await asyncio.gather(
+                *(
+                    client.put(
+                        f"/api/automation/v1/factories/{factory_id}"
+                        f"/metrics/card-{index}/view-overrides",
+                        json={"window": "24h"},
+                    )
+                    for index in range(5)
+                )
+            )
+
+        assert [response.status_code for response in responses] == [200] * 5
+        async with session_factory() as session:
+            stored = await session.get(Factory, factory_id)
+            assert set(stored.spec_metadata["metric_view_overrides"]["cards"]) == {
+                f"card-{index}" for index in range(5)
+            }
+    finally:
+        app.dependency_overrides.pop(authenticate_request, None)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.drop_all)
+        await engine.dispose()
+        set_sqlite_mode(previous_sqlite_mode)
+
+
+def test_card_change_fingerprint_changes_with_window_label():
+    until = factory_metrics.utcnow()
+
+    def entry(label: str) -> factory_metrics.FactoryPageCardRead:
+        return factory_metrics.FactoryPageCardRead(
+            card_id="merged-prs",
+            as_of=until,
+            result=factory_metrics.ScalarMetricResult(
+                value=3,
+                count=3,
+                window=factory_metrics.MetricWindow(
+                    label=label, since=None, until=until
+                ),
+            ),
+        )
+
+    same = factory_metrics._card_change_fingerprint(entry("7d"))
+    assert same == factory_metrics._card_change_fingerprint(
+        entry("7d").model_copy(update={"as_of": until + timedelta(seconds=5)})
+    )
+    assert same != factory_metrics._card_change_fingerprint(entry("24h"))
 
 
 async def test_factory_metric_view_overrides_reject_unknown_metric(

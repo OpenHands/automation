@@ -91,6 +91,10 @@ async def get_org_factory(
     query = select(FactoryRow).where(
         FactoryRow.org_id == org_id, FactoryRow.id == factory_id
     )
+    if lock is not None:
+        # Read the row again after taking the lock: the session may already hold
+        # an older copy, and writing that back would undo a concurrent update.
+        query = query.execution_options(populate_existing=True)
     if lock == "update" and not using_sqlite():
         query = query.with_for_update()
     elif lock == "key_share" and not using_sqlite():

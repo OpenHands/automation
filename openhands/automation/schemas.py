@@ -1666,6 +1666,13 @@ class FactoryMetricCardDisplay(BaseModel):
     currency: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
+class MetricWindowLabel(StrEnum):
+    DAY = "24h"
+    WEEK = "7d"
+    MONTH = "30d"
+    ALL = "all"
+
+
 class FactoryMetricCardDefaultView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1675,7 +1682,7 @@ class FactoryMetricCardDefaultView(BaseModel):
     chart: Literal["none", "sparkline"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    window: Literal["24h", "7d", "30d", "all"] | None = Field(
+    window: MetricWindowLabel | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     group_by: Literal["none", "hour", "day", "week"] | None = Field(
@@ -1757,7 +1764,7 @@ class FactorySpecMetricsMetadata(BaseModel):
 class FactoryMetricCardViewOverrides(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    window: Literal["24h", "7d", "30d", "all"] | None = Field(
+    window: MetricWindowLabel | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
@@ -1766,13 +1773,6 @@ class FactoryMetricCardViewOverridesMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     cards: dict[str, FactoryMetricCardViewOverrides] = Field(default_factory=dict)
-
-    @model_validator(mode="before")
-    @classmethod
-    def coerce_card_map(cls, value: Any) -> Any:
-        if isinstance(value, dict) and "cards" not in value:
-            return {"cards": value}
-        return value
 
 
 class FactorySpecMetadata(BaseModel):
