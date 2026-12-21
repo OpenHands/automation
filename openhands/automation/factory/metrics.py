@@ -330,22 +330,44 @@ def _effective_view(
 ) -> MetricCardDefaultView | CardReadError:
     """Declaration default, then the saved placement, then the preview.
 
-    A saved placement that no longer fits the card (the key changed since it was
-    saved) is left out, so the card falls back to its declaration. A preview that
-    does not fit, or a declaration that no longer fits its key, is an error for
-    this card only.
+    The merged view is what is checked, so a later layer can replace a field
+    that no longer fits. If the merge does not fit, the saved placement is left
+    out (the key changed since it was saved) and the card falls back to its
+    declaration and the preview; if that does not fit either, it is an error
+    for this card only.
     """
-    view = card.default_view or MetricCardDefaultView()
+    declared = card.default_view or MetricCardDefaultView()
     key = card.query.key
-    if message := _view_error(key, definition, view):
-        return CardReadError(code="view_not_supported", message=message)
-    with_saved = _merge_view(view, saved)
-    if _view_error(key, definition, with_saved) is None:
-        view = with_saved
-    view = _merge_view(view, preview)
+    view = _merge_view(_merge_view(declared, saved), preview)
+    if _view_error(key, definition, view) is None:
+        return view
+    view = _merge_view(declared, preview)
     if message := _view_error(key, definition, view):
         return CardReadError(code="view_not_supported", message=message)
     return view
+
+
+def saved_view_error(
+    factory: FactoryRow, card_id: str, view: MetricCardDefaultView
+) -> str | None:
+    """Why a view saved on the page does not fit its card's key, if it does not.
+
+    Only the fields the view sets are checked: a card that is not declared, or
+    whose key is not readable, is left to the read, which reports it.
+    """
+    try:
+        card = _card_by_id(_stored_metrics(factory)).get(card_id)
+    except ValueError:
+        return None
+    key = card.query.key if card is not None else None
+    if (
+        key is None
+        or unsupported_outcome_key_reason(factory, key)
+        or key not in factory.outcome_key_types
+    ):
+        return None
+    definition = OutcomeKeyDefinition.model_validate(factory.outcome_keys[key])
+    return _view_error(key, definition, view)
 
 
 async def _saved_placement_views(

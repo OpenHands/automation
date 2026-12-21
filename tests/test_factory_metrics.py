@@ -749,3 +749,105 @@ def test_stream_notices_a_window_change_with_the_same_number():
         entry("7d", now + timedelta(seconds=5))
     )
     assert fingerprint(entry("7d", now)) != fingerprint(entry("24h", now))
+
+
+async def test_a_saved_view_or_preview_replaces_a_declared_field_that_does_not_fit(
+    async_client, async_session, windowed_world
+):
+    factory = windowed_world
+    # `last` does not apply to a flow, so the declared view alone does not fit.
+    declare_default_view(factory, "merged-prs", rate_of="last")
+    await async_session.commit()
+
+    declared = await read_cards(
+        async_client, factory, "7d", [{"card_id": "merged-prs"}]
+    )
+    preview = await read_cards(
+        async_client,
+        factory,
+        "7d",
+        [{"card_id": "merged-prs", "view": {"rate_of": "sum"}}],
+    )
+    await save_placements(
+        async_client,
+        async_session,
+        factory,
+        [{"card_id": "merged-prs", "view": {"rate_of": "sum"}}],
+    )
+    saved = await read_cards(async_client, factory, "7d", [{"card_id": "merged-prs"}])
+
+    assert declared["merged-prs"]["error"]["code"] == "view_not_supported"
+    assert preview["merged-prs"].get("error") is None
+    assert saved["merged-prs"].get("error") is None
+    assert saved["merged-prs"]["result"]["value"] == 7
+
+
+async def test_a_preview_can_replace_the_stale_field_of_a_saved_view(
+    async_client, async_session, windowed_world
+):
+    factory = windowed_world
+    await save_placements(
+        async_client,
+        async_session,
+        factory,
+        [{"card_id": "merged-prs", "view": {"window": "all", "group_by": "hour"}}],
+    )
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "merged_prs": {"type": "number", "reporting": "periods", "grain": "day"},
+    }
+    await async_session.commit()
+
+    read = await read_cards(
+        async_client,
+        factory,
+        "24h",
+        [{"card_id": "merged-prs", "view": {"group_by": "day"}}],
+    )
+
+    # The saved window is kept: only hourly buckets stopped fitting the key.
+    assert read["merged-prs"]["result"]["window"]["label"] == "all"
+    assert read["merged-prs"]["result"]["value"] == 7
+
+
+async def test_saving_a_view_its_key_cannot_take_is_refused(
+    async_client, async_session, windowed_world
+):
+    factory = windowed_world
+    page = f"/api/automation/v1/factories/{factory.id}/pages/default"
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "merged_prs": {"type": "number", "reporting": "periods", "grain": "day"},
+    }
+    await async_session.commit()
+
+    refused = await async_client.put(
+        page,
+        json={
+            "cards": [
+                {"card_id": "reviewed-prs"},
+                {"card_id": "merged-prs", "view": {"group_by": "hour"}},
+            ],
+            "version": 0,
+        },
+    )
+    kept = await async_client.get(page)
+    # Undeclared and platform cards are not checked: a spec update may remove a
+    # card, and the page must still save.
+    unknown = await async_client.put(
+        page,
+        json={
+            "cards": [
+                {"card_id": "removed-card", "view": {"group_by": "hour"}},
+                {"card_id": "platform:runs", "view": {"group_by": "hour"}},
+                {"card_id": "merged-prs", "view": {"group_by": "week"}},
+            ],
+            "version": 0,
+        },
+    )
+
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["detail"][0]["type"] == "view_not_supported"
+    assert refused.json()["detail"][0]["loc"] == ["body", "cards", 1, "view"]
+    assert kept.json()["cards"] is None
+    assert unknown.status_code == 200, unknown.text
