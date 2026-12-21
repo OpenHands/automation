@@ -13,7 +13,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import ColumnElement, exists
+from sqlalchemy import ColumnElement, exists, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from openhands.automation.auth import AuthenticatedUser, require_permission
@@ -252,6 +252,16 @@ class ScalarMetricResult(BaseModel):
     window: MetricWindow
 
 
+class TableMetricResult(BaseModel):
+    type: Literal["table"] = "table"
+    columns: list[TableColumn]
+    rows: list[list[Any]]
+    total_rows: int | None = None
+    snapshot_at: UtcDatetime | None = None
+    headline: float | int | None = None
+    window: MetricWindow
+
+
 class CardReadError(BaseModel):
     code: str
     message: str
@@ -260,7 +270,7 @@ class CardReadError(BaseModel):
 class FactoryPageCardRead(BaseModel):
     card_id: str
     as_of: UtcDatetime
-    result: ScalarMetricResult | None = None
+    result: ScalarMetricResult | TableMetricResult | None = None
     error: CardReadError | None = None
 
 
@@ -319,50 +329,79 @@ def _operation_error(
     return None
 
 
-async def _read_metric_card(
+def _card_read_error(
+    *, card_id: str, as_of: UtcDatetime, code: str, message: str
+) -> FactoryPageCardRead:
+    return FactoryPageCardRead(
+        card_id=card_id,
+        as_of=as_of,
+        error=CardReadError(code=code, message=message),
+    )
+
+
+def _outcome_key_read_error(
+    factory: FactoryRow, card: MetricCardDeclaration, as_of: UtcDatetime
+) -> FactoryPageCardRead | None:
+    if reason := unsupported_outcome_key_reason(factory, card.query.key):
+        return _card_read_error(
+            card_id=card.id,
+            as_of=as_of,
+            code="unsupported_outcome_key",
+            message=f"Outcome key {card.query.key!r} is not supported: {reason}",
+        )
+    if card.query.key not in factory.outcome_key_types:
+        return _card_read_error(
+            card_id=card.id,
+            as_of=as_of,
+            code="outcome_key_not_found",
+            message=f"Outcome key {card.query.key!r} is not registered",
+        )
+    return None
+
+
+def _stream_conditions(
+    conditions: list[ColumnElement[bool]], stream_name: str | None
+) -> list[ColumnElement[bool]]:
+    if stream_name is None:
+        return conditions
+    return [*conditions, AutomationOutcomeValue.stream_name == stream_name]
+
+
+async def _latest_outcome_value(
+    session: AsyncSession,
+    conditions: list[ColumnElement[bool]],
+) -> AutomationOutcomeValue | None:
+    result = await session.execute(
+        select(AutomationOutcomeValue)
+        .where(*conditions)
+        .order_by(
+            AutomationOutcomeValue.effective_at.desc(),
+            AutomationOutcomeValue.created_at.desc(),
+            AutomationOutcomeValue.id.desc(),
+        )
+        .limit(1)
+    )
+    return result.scalars().first()
+
+
+async def _read_scalar_metric_card(
     *,
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    card: MetricCardDeclaration,
+    card: ScalarMetricCardDeclaration,
     window: MetricWindow,
+    as_of: UtcDatetime,
 ) -> FactoryPageCardRead:
-    as_of = utcnow()
-    if reason := unsupported_outcome_key_reason(factory, card.query.key):
-        return FactoryPageCardRead(
-            card_id=card.id,
-            as_of=as_of,
-            error=CardReadError(
-                code="unsupported_outcome_key",
-                message=f"Outcome key {card.query.key!r} is not supported: {reason}",
-            ),
-        )
-    if card.query.key not in factory.outcome_key_types:
-        return FactoryPageCardRead(
-            card_id=card.id,
-            as_of=as_of,
-            error=CardReadError(
-                code="outcome_key_not_found",
-                message=f"Outcome key {card.query.key!r} is not registered",
-            ),
-        )
-    if isinstance(card, TableMetricCardDeclaration):
-        return FactoryPageCardRead(
-            card_id=card.id,
-            as_of=as_of,
-            error=CardReadError(
-                code="table_card_reads_unsupported",
-                message="Table metric card reads are not supported by this release",
-            ),
-        )
     supported = OutcomeKeyDefinition.model_validate(
         factory.outcome_keys[card.query.key]
     )
     if message := _operation_error(card.query.key, supported, card.query.operation):
-        return FactoryPageCardRead(
+        return _card_read_error(
             card_id=card.id,
             as_of=as_of,
-            error=CardReadError(code="operation_not_supported", message=message),
+            code="operation_not_supported",
+            message=message,
         )
     aggregate: Aggregate = await aggregate_total(
         session,
@@ -385,6 +424,114 @@ async def _read_metric_card(
             count=aggregate.count,
             window=window,
         ),
+    )
+
+
+async def _read_table_headline(
+    *,
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    card: TableMetricCardDeclaration,
+    window: MetricWindow,
+) -> float | int | None:
+    if card.query.headline_key is None:
+        return None
+    row = await _latest_outcome_value(
+        session,
+        _stream_conditions(
+            _fact_conditions(
+                user,
+                factory.id,
+                key=card.query.headline_key,
+                since=window.since,
+                until=window.until,
+            ),
+            card.query.stream_name,
+        ),
+    )
+    return None if row is None else row.numeric_value
+
+
+async def _read_table_metric_card(
+    *,
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    card: TableMetricCardDeclaration,
+    window: MetricWindow,
+    as_of: UtcDatetime,
+) -> FactoryPageCardRead:
+    shape, columns = factory.outcome_shape(card.query.key)
+    if factory.outcome_key_types.get(card.query.key) != "json" or shape != "table.v1":
+        return _card_read_error(
+            card_id=card.id,
+            as_of=as_of,
+            code="outcome_key_not_table",
+            message=f"Outcome key {card.query.key!r} is not a json table.v1 key",
+        )
+    table_columns = [TableColumn.model_validate(column) for column in columns or []]
+    row = await _latest_outcome_value(
+        session,
+        _stream_conditions(
+            _fact_conditions(
+                user,
+                factory.id,
+                key=card.query.key,
+                since=window.since,
+                until=window.until,
+            ),
+            card.query.stream_name,
+        ),
+    )
+    max_rows = card.default_view.max_rows if card.default_view else None
+    max_rows = MAX_TABLE_ROWS if max_rows is None else max_rows
+    table = row.json_value if row is not None else None
+    rows = list(table.get("rows", [])) if isinstance(table, dict) else []
+    total_rows = table.get("total_rows") if isinstance(table, dict) else None
+    return FactoryPageCardRead(
+        card_id=card.id,
+        as_of=as_of,
+        result=TableMetricResult(
+            columns=table_columns,
+            rows=rows[:max_rows],
+            total_rows=total_rows if total_rows is not None else len(rows),
+            snapshot_at=None if row is None else row.effective_at,
+            headline=await _read_table_headline(
+                session=session, user=user, factory=factory, card=card, window=window
+            ),
+            window=window,
+        ),
+    )
+
+
+async def _read_metric_card(
+    *,
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    card: MetricCardDeclaration,
+    window: MetricWindow,
+) -> FactoryPageCardRead:
+    as_of = utcnow()
+    if error := _outcome_key_read_error(factory, card, as_of):
+        return error
+    if card.type == "table":
+        return await _read_table_metric_card(
+            session=session,
+            user=user,
+            factory=factory,
+            card=card,
+            window=window,
+            as_of=as_of,
+        )
+    return await _read_scalar_metric_card(
+        session=session,
+        user=user,
+        factory=factory,
+        card=card,
+        window=window,
+        as_of=as_of,
     )
 
 
