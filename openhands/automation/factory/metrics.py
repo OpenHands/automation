@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -13,7 +15,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import ColumnElement, exists
+from sqlalchemy import ColumnElement, exists, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from openhands.automation.auth import AuthenticatedUser, require_permission
@@ -32,7 +34,11 @@ from openhands.automation.outcome_aggregation import (
     reported_periods,
 )
 from openhands.automation.outcome_key_registry import unsupported_outcome_key_reason
-from openhands.automation.outcome_shapes import TableColumn
+from openhands.automation.outcome_shapes import (
+    MAX_TABLE_ROWS,
+    TableColumn,
+    validate_table_value,
+)
 from openhands.automation.outcome_timeseries import (
     MAX_TIME_SERIES_POINTS,
     TimeSeriesGroupBy,
@@ -53,7 +59,11 @@ from openhands.automation.outcome_values import (
     validate_outcome_key,
     validate_outcome_stream_name,
 )
-from openhands.automation.schemas import FactorySpecMetadata, OutcomeKeyDefinition
+from openhands.automation.schemas import (
+    PLACED_CARD_ID_PATTERN,
+    FactorySpecMetadata,
+    OutcomeKeyDefinition,
+)
 from openhands.automation.utils import utcnow
 from openhands.automation.utils.time import UtcDatetime
 from openhands.automation.utils.visibility import visible_to
@@ -75,11 +85,17 @@ class AutomationOutcomeKeyDeclaration(OutcomeKeyDefinition):
     columns: list[TableColumn] | None = None
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
 class MetricCardQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     key: str = Field(..., min_length=1, max_length=100)
-    stream_name: str | None = Field(default=None, min_length=1, max_length=50)
+    stream_name: str | None = Field(
+        default=None, min_length=1, max_length=50, exclude_if=_is_none
+    )
     operation: OutcomeAggregation
 
     @field_validator("key")
@@ -93,38 +109,83 @@ class MetricCardQuery(BaseModel):
         return validate_outcome_stream_name(value) if value is not None else None
 
 
+class TableMetricCardQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = Field(..., min_length=1, max_length=100)
+    stream_name: str | None = Field(
+        default=None, min_length=1, max_length=50, exclude_if=_is_none
+    )
+    headline_key: str | None = Field(
+        default=None, min_length=1, max_length=100, exclude_if=_is_none
+    )
+
+    @field_validator("key", "headline_key")
+    @classmethod
+    def validate_key(cls, value: str | None) -> str | None:
+        return validate_outcome_key(value) if value is not None else None
+
+    @field_validator("stream_name")
+    @classmethod
+    def validate_stream_name(cls, value: str | None) -> str | None:
+        return validate_outcome_stream_name(value) if value is not None else None
+
+
 class MetricCardDisplay(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    format: Literal["number", "currency", "percent", "duration"] | None = None
-    unit: str | None = Field(default=None, min_length=1, max_length=40)
-    precision: int | None = Field(default=None, ge=0, le=6)
-    currency: str | None = Field(default=None, min_length=3, max_length=3)
+    format: Literal["number", "currency", "percent", "duration"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    unit: str | None = Field(
+        default=None, min_length=1, max_length=40, exclude_if=_is_none
+    )
+    precision: int | None = Field(default=None, ge=0, le=6, exclude_if=_is_none)
+    currency: str | None = Field(
+        default=None, min_length=3, max_length=3, exclude_if=_is_none
+    )
 
 
 class MetricCardDefaultView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    size: Literal["small", "medium", "large", "full"] | None = None
-    chart: Literal["none", "sparkline"] | None = None
-    window: Literal["24h", "7d", "30d", "all"] | None = None
-    group_by: Literal["none", "hour", "day", "week"] | None = None
-    headline: Literal["window_total", "rate", "last"] | None = None
-    per: Literal["hour", "day", "week"] | None = None
-    rate_of: OutcomeAggregation | None = None
-    compare: Literal["previous_window"] | None = None
+    size: Literal["small", "tall", "large", "full"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    chart: Literal["none", "sparkline"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    window: Literal["24h", "7d", "30d", "all"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    group_by: Literal["none", "hour", "day", "week"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    headline: Literal["window_total", "rate", "last"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    per: Literal["hour", "day", "week"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    rate_of: OutcomeAggregation | None = Field(default=None, exclude_if=_is_none)
+    compare: Literal["previous_window"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    max_rows: int | None = Field(
+        default=None, ge=1, le=MAX_TABLE_ROWS, exclude_if=_is_none
+    )
 
 
-class MetricCardDeclaration(BaseModel):
+class BaseMetricCardDeclaration(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(..., min_length=1, max_length=64, pattern=CARD_ID_PATTERN)
-    type: Literal["metric"]
     title: str = Field(..., min_length=1, max_length=120)
-    description: str | None = Field(default=None, max_length=500)
-    query: MetricCardQuery
-    display: MetricCardDisplay | None = None
-    default_view: MetricCardDefaultView | None = None
+    description: str | None = Field(default=None, max_length=500, exclude_if=_is_none)
+    display: MetricCardDisplay | None = Field(default=None, exclude_if=_is_none)
+    default_view: MetricCardDefaultView | None = Field(
+        default=None, exclude_if=_is_none
+    )
 
     @field_validator("title")
     @classmethod
@@ -133,6 +194,22 @@ class MetricCardDeclaration(BaseModel):
         if not stripped:
             raise ValueError("title must not be blank")
         return stripped
+
+
+class ScalarMetricCardDeclaration(BaseMetricCardDeclaration):
+    type: Literal["metric"]
+    query: MetricCardQuery
+
+
+class TableMetricCardDeclaration(BaseMetricCardDeclaration):
+    type: Literal["table"]
+    query: TableMetricCardQuery
+
+
+MetricCardDeclaration = Annotated[
+    ScalarMetricCardDeclaration | TableMetricCardDeclaration,
+    Field(discriminator="type"),
+]
 
 
 class FactoryMetricsDefinition(BaseModel):
@@ -211,6 +288,13 @@ class FactoryPageCardReadRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     card_id: str = Field(..., min_length=1, max_length=64, pattern=CARD_ID_PATTERN)
+    placement_id: str | None = Field(
+        default=None, min_length=1, max_length=73, pattern=PLACED_CARD_ID_PATTERN
+    )
+
+    @property
+    def key(self) -> str:
+        return self.placement_id or self.card_id
 
 
 class FactoryPageReadsRequest(BaseModel):
@@ -218,6 +302,17 @@ class FactoryPageReadsRequest(BaseModel):
 
     window: Literal["24h", "7d", "30d", "all"]
     cards: list[FactoryPageCardReadRequest] = Field(..., min_length=1, max_length=20)
+
+    @field_validator("cards")
+    @classmethod
+    def each_placement_once(
+        cls, value: list[FactoryPageCardReadRequest]
+    ) -> list[FactoryPageCardReadRequest]:
+        counts = Counter(item.key for item in value)
+        # A card repeated with no placement id was always answered; keep that.
+        if any(item.placement_id and counts[item.key] > 1 for item in value):
+            raise ValueError("a placement id can be read only once per request")
+        return value
 
 
 class MetricWindow(BaseModel):
@@ -251,17 +346,29 @@ class TimeSeriesMetricResult(BaseModel):
     points: list[TimeSeriesMetricPoint]
 
 
+class TableMetricResult(BaseModel):
+    type: Literal["table"] = "table"
+    columns: list[TableColumn]
+    rows: list[list[Any]]
+    total_rows: int
+    snapshot_at: UtcDatetime | None = None
+    headline: float | int | None = None
+    window: MetricWindow
+
+
 class CardReadError(BaseModel):
     code: str
     message: str
 
 
 class FactoryPageCardRead(BaseModel):
+    placement_id: str
     card_id: str
     as_of: UtcDatetime
     result: (
         Annotated[
-            ScalarMetricResult | TimeSeriesMetricResult, Field(discriminator="type")
+            ScalarMetricResult | TimeSeriesMetricResult | TableMetricResult,
+            Field(discriminator="type"),
         ]
         | None
     ) = None
@@ -338,31 +445,40 @@ def _group_by_error(
     return None
 
 
-async def _read_scalar_card(
-    *,
-    session: AsyncSession,
-    user: AuthenticatedUser,
+def _card_read_error(
+    *, placement_id: str, card_id: str, as_of: UtcDatetime, code: str, message: str
+) -> FactoryPageCardRead:
+    return FactoryPageCardRead(
+        placement_id=placement_id,
+        card_id=card_id,
+        as_of=as_of,
+        error=CardReadError(code=code, message=message),
+    )
+
+
+def _outcome_key_read_error(
     factory: FactoryRow,
     card: MetricCardDeclaration,
-    supported: OutcomeKeyDefinition,
-    window: MetricWindow,
-) -> ScalarMetricResult:
-    aggregate: Aggregate = await aggregate_total(
-        session,
-        _fact_conditions(
-            user,
-            factory.id,
-            key=card.query.key,
-            since=window.since,
-            until=window.until,
-        ),
-        card.query.operation,
-        supported.reporting,
-        card.query.stream_name,
-    )
-    return ScalarMetricResult(
-        value=aggregate.value, count=aggregate.count, window=window
-    )
+    placement_id: str,
+    as_of: UtcDatetime,
+) -> FactoryPageCardRead | None:
+    if reason := unsupported_outcome_key_reason(factory, card.query.key):
+        return _card_read_error(
+            placement_id=placement_id,
+            card_id=card.id,
+            as_of=as_of,
+            code="unsupported_outcome_key",
+            message=f"Outcome key {card.query.key!r} is not supported: {reason}",
+        )
+    if card.query.key not in factory.outcome_key_types:
+        return _card_read_error(
+            placement_id=placement_id,
+            card_id=card.id,
+            as_of=as_of,
+            code="outcome_key_not_found",
+            message=f"Outcome key {card.query.key!r} is not registered",
+        )
+    return None
 
 
 async def _read_time_series_card(
@@ -370,7 +486,7 @@ async def _read_time_series_card(
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    card: MetricCardDeclaration,
+    card: ScalarMetricCardDeclaration,
     supported: OutcomeKeyDefinition,
     window: MetricWindow,
     group_by: TimeSeriesGroupBy,
@@ -433,54 +549,91 @@ async def _read_time_series_card(
     )
 
 
-async def _read_metric_card(
+def _stream_conditions(
+    conditions: list[ColumnElement[bool]], stream_name: str | None
+) -> list[ColumnElement[bool]]:
+    if stream_name is None:
+        return conditions
+    return [*conditions, AutomationOutcomeValue.stream_name == stream_name]
+
+
+async def _latest_outcome_value(
+    session: AsyncSession,
+    conditions: list[ColumnElement[bool]],
+) -> AutomationOutcomeValue | None:
+    result = await session.execute(
+        select(AutomationOutcomeValue)
+        .where(*conditions)
+        .order_by(
+            AutomationOutcomeValue.effective_at.desc(),
+            AutomationOutcomeValue.created_at.desc(),
+            AutomationOutcomeValue.id.desc(),
+        )
+        .limit(1)
+    )
+    return result.scalars().first()
+
+
+async def _read_scalar_metric_card(
     *,
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    card: MetricCardDeclaration,
+    card: ScalarMetricCardDeclaration,
+    placement_id: str,
     window: MetricWindow,
+    as_of: UtcDatetime,
 ) -> FactoryPageCardRead:
-    as_of = utcnow()
-    if reason := unsupported_outcome_key_reason(factory, card.query.key):
-        return FactoryPageCardRead(
-            card_id=card.id,
-            as_of=as_of,
-            error=CardReadError(
-                code="unsupported_outcome_key",
-                message=f"Outcome key {card.query.key!r} is not supported: {reason}",
-            ),
-        )
-    if card.query.key not in factory.outcome_key_types:
-        return FactoryPageCardRead(
-            card_id=card.id,
-            as_of=as_of,
-            error=CardReadError(
-                code="outcome_key_not_found",
-                message=f"Outcome key {card.query.key!r} is not registered",
-            ),
-        )
     supported = OutcomeKeyDefinition.model_validate(
         factory.outcome_keys[card.query.key]
     )
     if message := _operation_error(card.query.key, supported, card.query.operation):
-        return FactoryPageCardRead(
+        return _card_read_error(
+            placement_id=placement_id,
             card_id=card.id,
             as_of=as_of,
-            error=CardReadError(code="operation_not_supported", message=message),
+            code="operation_not_supported",
+            message=message,
         )
     view_group_by = card.default_view.group_by if card.default_view else None
-    if view_group_by is not None and view_group_by != "none":
-        group_by: TimeSeriesGroupBy = view_group_by
-        if message := _group_by_error(card.query.key, supported, group_by):
-            return FactoryPageCardRead(
-                card_id=card.id,
-                as_of=as_of,
-                error=CardReadError(code="group_by_not_supported", message=message),
-            )
-        result: (
-            ScalarMetricResult | TimeSeriesMetricResult
-        ) = await _read_time_series_card(
+    if view_group_by is None or view_group_by == "none":
+        aggregate: Aggregate = await aggregate_total(
+            session,
+            _fact_conditions(
+                user,
+                factory.id,
+                key=card.query.key,
+                since=window.since,
+                until=window.until,
+            ),
+            card.query.operation,
+            supported.reporting,
+            card.query.stream_name,
+        )
+        return FactoryPageCardRead(
+            placement_id=placement_id,
+            card_id=card.id,
+            as_of=as_of,
+            result=ScalarMetricResult(
+                value=aggregate.value,
+                count=aggregate.count,
+                window=window,
+            ),
+        )
+    group_by: TimeSeriesGroupBy = view_group_by
+    if message := _group_by_error(card.query.key, supported, group_by):
+        return _card_read_error(
+            placement_id=placement_id,
+            card_id=card.id,
+            as_of=as_of,
+            code="group_by_not_supported",
+            message=message,
+        )
+    return FactoryPageCardRead(
+        placement_id=placement_id,
+        card_id=card.id,
+        as_of=as_of,
+        result=await _read_time_series_card(
             session=session,
             user=user,
             factory=factory,
@@ -488,17 +641,160 @@ async def _read_metric_card(
             supported=supported,
             window=window,
             group_by=group_by,
+        ),
+    )
+
+
+async def _read_table_headline(
+    *,
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    card: TableMetricCardDeclaration,
+    snapshot: AutomationOutcomeValue | None,
+) -> float | int | None:
+    if card.query.headline_key is None or snapshot is None:
+        return None
+    # The headline is the number written with the snapshot, never the newest one
+    # in the stream: another writer's number, or an earlier run's, would sit
+    # next to rows it does not describe. No window either: a headline reported
+    # by period counts at the start of its period, so it can lie outside the
+    # window its snapshot is in.
+    conditions = _stream_conditions(
+        _fact_conditions(
+            user,
+            factory.id,
+            key=card.query.headline_key,
+            since=None,
+            until=None,
+        ),
+        card.query.stream_name,
+    )
+    if snapshot.run_id is not None:
+        conditions.append(AutomationOutcomeValue.run_id == snapshot.run_id)
+    elif snapshot.automation_id is not None:
+        conditions.extend(
+            [
+                AutomationOutcomeValue.run_id.is_(None),
+                AutomationOutcomeValue.automation_id == snapshot.automation_id,
+                AutomationOutcomeValue.effective_at == snapshot.effective_at,
+            ]
         )
     else:
-        result = await _read_scalar_card(
+        return None
+    row = await _latest_outcome_value(session, conditions)
+    return None if row is None else row.numeric_value
+
+
+async def _read_table_metric_card(
+    *,
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    card: TableMetricCardDeclaration,
+    placement_id: str,
+    window: MetricWindow,
+    as_of: UtcDatetime,
+) -> FactoryPageCardRead:
+    shape, columns = factory.outcome_shape(card.query.key)
+    if factory.outcome_key_types.get(card.query.key) != "json" or shape != "table.v1":
+        return _card_read_error(
+            placement_id=placement_id,
+            card_id=card.id,
+            as_of=as_of,
+            code="outcome_key_not_table",
+            message=f"Outcome key {card.query.key!r} is not a json table.v1 key",
+        )
+    table_columns = [TableColumn.model_validate(column) for column in columns or []]
+    row = await _latest_outcome_value(
+        session,
+        _stream_conditions(
+            _fact_conditions(
+                user,
+                factory.id,
+                key=card.query.key,
+                since=None,
+                until=window.until,
+            ),
+            card.query.stream_name,
+        ),
+    )
+    max_rows = card.default_view.max_rows if card.default_view else None
+    max_rows = MAX_TABLE_ROWS if max_rows is None else max_rows
+    table: dict[str, Any] = {"rows": []}
+    if row is not None:
+        try:
+            # The key's columns may have changed since this snapshot was
+            # written: rows that no longer fit would show under the wrong
+            # headers, so report them instead of drawing them.
+            table = validate_table_value(
+                row.json_value, list(columns or []), card.query.key
+            )
+        except ValueError as exc:
+            return _card_read_error(
+                placement_id=placement_id,
+                card_id=card.id,
+                as_of=as_of,
+                code="snapshot_invalid",
+                message=(
+                    f"The newest snapshot of {card.query.key!r} does not match "
+                    f"the key's current columns: {exc}"
+                ),
+            )
+    rows = list(table.get("rows", []))
+    total_rows = table.get("total_rows")
+    return FactoryPageCardRead(
+        placement_id=placement_id,
+        card_id=card.id,
+        as_of=as_of,
+        result=TableMetricResult(
+            columns=table_columns,
+            rows=rows[:max_rows],
+            total_rows=total_rows if total_rows is not None else len(rows),
+            snapshot_at=None if row is None else row.effective_at,
+            headline=await _read_table_headline(
+                session=session,
+                user=user,
+                factory=factory,
+                card=card,
+                snapshot=row,
+            ),
+            window=window,
+        ),
+    )
+
+
+async def _read_metric_card(
+    *,
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    card: MetricCardDeclaration,
+    placement_id: str,
+    window: MetricWindow,
+) -> FactoryPageCardRead:
+    as_of = utcnow()
+    if error := _outcome_key_read_error(factory, card, placement_id, as_of):
+        return error
+    if card.type == "table":
+        return await _read_table_metric_card(
             session=session,
             user=user,
             factory=factory,
             card=card,
-            supported=supported,
+            placement_id=placement_id,
             window=window,
+            as_of=as_of,
         )
-    return FactoryPageCardRead(card_id=card.id, as_of=as_of, result=result)
+    return await _read_scalar_metric_card(
+        session=session,
+        user=user,
+        factory=factory,
+        card=card,
+        placement_id=placement_id,
+        window=window,
+        as_of=as_of,
+    )
 
 
 async def _get_org_factory(
@@ -526,6 +822,7 @@ async def read_factory_page_cards(
         return FactoryPageReadsResponse(
             cards=[
                 FactoryPageCardRead(
+                    placement_id=item.key,
                     card_id=item.card_id,
                     as_of=as_of,
                     error=CardReadError(
@@ -542,6 +839,7 @@ async def read_factory_page_cards(
         if card is None:
             entries.append(
                 FactoryPageCardRead(
+                    placement_id=item.key,
                     card_id=item.card_id,
                     as_of=utcnow(),
                     error=CardReadError(
@@ -557,6 +855,7 @@ async def read_factory_page_cards(
                 user=user,
                 factory=factory,
                 card=card,
+                placement_id=item.key,
                 window=window,
             )
         )
@@ -614,8 +913,12 @@ async def stream_factory_page_card_reads(
     is_disconnected,
 ):
     previous: dict[str, str] = {}
-    poll_seconds = get_config().service.metric_card_stream_poll_seconds
+    config = get_config().service
+    poll_seconds = config.metric_card_stream_poll_seconds
+    heartbeat_seconds = config.metric_card_stream_heartbeat_seconds
+    last_sent_at = time.monotonic()
     while not await is_disconnected():
+        sent = False
         response = await _read_once_with_factories(
             session_factory=session_factory,
             read_session_factory=read_session_factory,
@@ -625,9 +928,16 @@ async def stream_factory_page_card_reads(
         )
         for entry in response.cards:
             fingerprint = _card_change_fingerprint(entry)
-            if previous.get(entry.card_id) != fingerprint:
-                previous[entry.card_id] = fingerprint
+            if previous.get(entry.placement_id) != fingerprint:
+                previous[entry.placement_id] = fingerprint
+                sent = True
                 yield _sse_card(entry)
+        now = time.monotonic()
+        if sent:
+            last_sent_at = now
+        elif now - last_sent_at >= heartbeat_seconds:
+            last_sent_at = now
+            yield ": ping\n\n"
         await asyncio.sleep(poll_seconds)
 
 

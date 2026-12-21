@@ -19,6 +19,8 @@ Routes: `POST /api/automation/v1/factories`, `GET /api/automation/v1/factories`,
 `GET /api/automation/v1/factories/{factory_id}/outcome-keys`,
 `PUT /api/automation/v1/factories/{factory_id}/outcome-keys/{key}`,
 `DELETE /api/automation/v1/factories/{factory_id}/outcome-keys/{key}`,
+`GET /api/automation/v1/factories/{factory_id}/pages/default`,
+`PUT /api/automation/v1/factories/{factory_id}/pages/default`,
 `GET /api/automation/v1/service/factories`
 
 ## Sub-features
@@ -27,6 +29,7 @@ Routes: `POST /api/automation/v1/factories`, `GET /api/automation/v1/factories`,
 - `F19.create-in`: `factory_id` on each create endpoint assigns the new automation; an unknown factory answers 404 `Factory not found`. A blank name, an unknown field (including `slug`) answer 422, and two factories may share a name.
 - `F19.rename`: `PATCH /v1/factories/{factory_id}` changes `name` and bumps `updated_at`; the id stays, and a body that carries `slug` answers 422.
 - `F19.outcome-keys`: `GET /v1/factories/{factory_id}/outcome-keys` reads the key registry, `PUT /v1/factories/{factory_id}/outcome-keys/{key}` creates or retypes a key, and `DELETE /v1/factories/{factory_id}/outcome-keys/{key}` removes an unused key; malformed keys or types answer 422 and in-use keys answer 409.
+- `F19.pages`: `GET /v1/factories/{factory_id}/pages/default` returns the saved layout of the factory's page, with `cards: null` and `version: 0` until someone saves one; `PUT` replaces the whole layout and answers 409 `Someone else changed this page. Load it again.` when `version` is not the stored one. `cards: []` is an emptied page and `cards: null` goes back to the default; a card id is a declared id or `platform:<id>` and is not checked against the factory's declarations; an unknown size or setting, a placement may carry an optional `placement_id` (the shape of a card id, at most 73 characters) so one card can be placed more than once; a placement without one is known by its `card_id`, and a repeated `placement_id or card_id`, a malformed `placement_id` or more than 100 cards answer 422.
 - `F19.assign`: `PATCH /v1/{id}` with `factory_id` assigns the automation, a second factory moves it, `null` removes it, and omitting the field leaves it; every automation response carries `factory_id`, and an unknown factory id answers 404 `Factory not found`.
 - `F19.list-filter`: `GET /v1?factory_id=<id>` returns only that factory's live automations, and the factory's `automation_count` counts the same ones; `in_factory=true` keeps only automations in a factory, `in_factory=false` only those in none, `total` follows the filter, and `in_factory=false` with a `factory_id` is an empty list.
 - `F19.delete`: `DELETE /v1/factories/{factory_id}` answers 409 `Factory has N live automations; remove them from it first` while any live automation belongs to it, and 204 once none does; the factory is then 404 and a new factory with the same name gets a new id.
@@ -103,6 +106,18 @@ Preconditions:
   control-automation api PUT "/v1/factories/$F1/outcome-keys/bad key" --json '{"type":"number"}' --expect 422
   control-automation api PUT "/v1/factories/$F1/outcome-keys/score" --json '{"type":"invalid"}' --expect 422
   ```
+- **Page layout (`F19.pages`).** The layout is saved whole, and a save names the version it started from.
+  Requires: `F19.create`
+  ```sh
+  control-automation api GET "/v1/factories/$F1/pages/default" --expect 200 --check cards eq null --check version eq 0 --save F19.pages/never-saved
+  control-automation api PUT "/v1/factories/$F1/pages/default" --json '{"cards":[{"card_id":"merged-prs","view":{"size":"large"}},{"card_id":"platform:runs"}],"version":0}' --expect 200 --check version eq 1 --check cards.0.card_id eq merged-prs --check cards.0.view.size eq large --check cards.1.card_id eq platform:runs --save F19.pages/put
+  control-automation api PUT "/v1/factories/$F1/pages/default" --json '{"cards":[],"version":0}' --expect 409 --check detail eq 'Someone else changed this page. Load it again.' --save F19.pages/conflict
+  control-automation api PUT "/v1/factories/$F1/pages/default" --json '{"cards":[],"version":1}' --expect 200 --check version eq 2 --check cards len-eq 0
+  control-automation api PUT "/v1/factories/$F1/pages/default" --json '{"cards":null,"version":2}' --expect 200 --check version eq 3 --check cards eq null
+  control-automation api PUT "/v1/factories/$F1/pages/default" --json '{"cards":[{"card_id":"merged-prs","view":{"size":"medium"}}],"version":3}' --expect 422
+  ```
+  The layout goes away with the factory. A read-only member's 403 on `PUT`
+  is covered by the unit tests.
 - **Assign, move and clear (`F19.assign`).** Membership is a PATCH of the automation; the response and a GET carry it.
   Requires: `F19.create`, `F19.create-in`
   ```sh

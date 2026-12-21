@@ -261,6 +261,14 @@ class SandboxSettings(BaseSettings):
 # ---------------------------------------------------------------------------
 
 
+def split_secret_list(raw: str, exclude: str = "") -> tuple[str, ...]:
+    return tuple(
+        key
+        for key in (part.strip() for part in raw.split(","))
+        if key and key != exclude
+    )
+
+
 class KVSettings(BaseSettings):
     """Key-value store configuration for automation state persistence.
 
@@ -279,6 +287,8 @@ class KVSettings(BaseSettings):
     # Secret key for signing KV store JWT tokens and encrypting KV values.
     # Must be set to enable the KV store feature.
     kv_secret: str = ""
+
+    kv_secret_fallbacks: str = ""
 
     # Row-lock timeout in milliseconds for KV operations.
     # Applied via PostgreSQL `SET LOCAL lock_timeout` before FOR UPDATE.
@@ -315,6 +325,10 @@ class KVSettings(BaseSettings):
     def enabled(self) -> bool:
         """Check if KV store is enabled (kv_secret is set)."""
         return bool(self.kv_secret)
+
+    @property
+    def kv_secret_fallback_keys(self) -> tuple[str, ...]:
+        return split_secret_list(self.kv_secret_fallbacks, exclude=self.kv_secret)
 
 
 # ---------------------------------------------------------------------------
@@ -435,6 +449,7 @@ class GitSyncSettings(BaseSettings):
     git_sync_git_timeout_seconds: float = 300.0
     git_sync_keep_activation_local: bool = False
     git_sync_secret: str = ""
+    git_sync_secret_fallbacks: str = ""
 
     # After this many consecutive auth failures, the loop stops logging a full
     # traceback every cycle and logs one WARNING instead: a bad/expired token
@@ -460,6 +475,12 @@ class GitSyncSettings(BaseSettings):
         deployment on a bad env var. app.py warns once it knows the mode.
         """
         return bool(self.git_sync_repo_url and self.git_sync_enabled)
+
+    @property
+    def git_sync_secret_fallback_keys(self) -> tuple[str, ...]:
+        return split_secret_list(
+            self.git_sync_secret_fallbacks, exclude=self.git_sync_secret
+        )
 
 
 class SlackAppSettings(BaseModel):
@@ -775,6 +796,7 @@ class ServiceSettings(BaseSettings):
     # API pagination and read-heavy endpoints
     expensive_reads_enabled: bool = True
     metric_card_stream_poll_seconds: float = Field(default=1.0, ge=0)
+    metric_card_stream_heartbeat_seconds: float = Field(default=15.0, ge=0)
 
     api_default_page_size: int = 50
     api_max_page_size: int = 100

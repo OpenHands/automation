@@ -11,6 +11,8 @@ from typing import Any, Literal
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from sqlalchemy import delete, exists, func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.auth import (
@@ -27,6 +29,7 @@ from openhands.automation.models import (
     Automation,
     AutomationOutcomeValue,
     Factory as FactoryRow,
+    FactoryPage as FactoryPageRow,
 )
 from openhands.automation.outcome_key_registry import OutcomeKeys
 from openhands.automation.outcome_values import (
@@ -38,6 +41,8 @@ from openhands.automation.schemas import (
     Factory,
     FactoryCreate,
     FactoryListResponse,
+    FactoryPage,
+    FactoryPageUpdate,
     FactoryUpdate,
     OutcomeKeyDefinition,
 )
@@ -377,6 +382,71 @@ async def delete_factory_outcome_key(
     keys.pop(key)
     factory.outcome_keys = keys
     await session.flush()
+
+
+# A factory has one page for now. A row is keyed by its page id, so more pages
+# later need no migration.
+_PAGE_ID = "default"
+
+
+@router.get("/{factory_id}/pages/default")
+async def get_factory_page(
+    factory_id: uuid.UUID,
+    user: AuthenticatedUser = Depends(_require_view_automations),
+    session: AsyncSession = Depends(get_session, scope="function"),
+) -> FactoryPage:
+    """The page and its saved layout. Reading never creates the page."""
+    factory = await get_org_factory(session, user.org_id, factory_id)
+    row = await session.get(FactoryPageRow, (factory.id, _PAGE_ID))
+    if row is None:
+        return FactoryPage(cards=None, version=0)
+    return FactoryPage(cards=row.cards, version=row.version)
+
+
+@router.put("/{factory_id}/pages/default")
+async def put_factory_page(
+    factory_id: uuid.UUID,
+    data: FactoryPageUpdate,
+    user: AuthenticatedUser = Depends(_require_manage_automations),
+    session: AsyncSession = Depends(get_session, scope="function"),
+) -> FactoryPage:
+    """Replace the page's layout. 409 when someone else saved it in the meantime.
+
+    Spec-managed factories are allowed: the layout is the users' part, and a spec
+    update never writes it. A card id is not checked against the factory's
+    declarations, so a page still saves after a spec update removed one of its
+    cards.
+    """
+    factory = await get_org_factory(session, user.org_id, factory_id)
+    cards = (
+        None
+        if data.cards is None
+        else [card.model_dump(mode="json") for card in data.cards]
+    )
+    if data.version == 0:
+        insert = sqlite_insert if using_sqlite() else pg_insert
+        statement = (
+            insert(FactoryPageRow)
+            .values(factory_id=factory.id, page_id=_PAGE_ID, cards=cards, version=1)
+            .on_conflict_do_nothing()
+        )
+    else:
+        statement = (
+            update(FactoryPageRow)
+            .where(
+                FactoryPageRow.factory_id == factory.id,
+                FactoryPageRow.page_id == _PAGE_ID,
+                FactoryPageRow.version == data.version,
+            )
+            .values(cards=cards, version=data.version + 1)
+        )
+    saved = await session.execute(statement.returning(FactoryPageRow))
+    row = saved.scalars().first()
+    if row is None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Someone else changed this page. Load it again."
+        )
+    return FactoryPage(cards=row.cards, version=row.version)
 
 
 @router.delete("/{factory_id}", status_code=status.HTTP_204_NO_CONTENT)

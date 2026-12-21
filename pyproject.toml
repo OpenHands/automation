@@ -1,6 +1,6 @@
 [project]
 name = "openhands-automation"
-version = "1.43.1"
+version = "2.1.0"
 description = "OpenHands automation service"
 readme = "README.md"
 license = "MIT"
@@ -82,7 +82,7 @@ dev = [
     "testcontainers[postgres,minio]>=4.10.0",
 ]
 production = [
-    "ddtrace==4.17.2",
+    "ddtrace==4.17.3",
 ]
 
 # Ruff configuration

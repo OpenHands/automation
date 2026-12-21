@@ -33,7 +33,11 @@ from openhands.automation.outcome_parsers import (
     OutcomeParserDefinition,
     validate_outcome_parsers,
 )
-from openhands.automation.outcome_shapes import TableColumn, check_table_columns
+from openhands.automation.outcome_shapes import (
+    MAX_TABLE_ROWS,
+    TableColumn,
+    check_table_columns,
+)
 from openhands.automation.outcome_values import (
     MAX_OUTCOME_KEYS,
     OutcomeAggregation,
@@ -569,6 +573,29 @@ def reject_private_service_account(
     return value
 
 
+ALL_HANDS_MODE_DESCRIPTION = (
+    "All Hands Mode: every member of the organization can send follow-up "
+    "messages to the conversations this automation's runs start. Only an "
+    "automation that runs as a service account can turn it on, and it then "
+    "keeps the sandbox of each run (keep_alive)."
+)
+
+ALL_HANDS_NEEDS_SERVICE_ACCOUNT_ERROR = (
+    "Only an automation that runs as a service account can turn on All Hands Mode"
+)
+
+
+def require_service_account_for_all_hands(value: bool, info: ValidationInfo) -> bool:
+    """Refuse All Hands Mode for an automation created to run as its creator.
+
+    ``run_as_user_id`` is read from the fields validated so far, so each create
+    schema declares it before ``all_hands_mode``.
+    """
+    if value and not info.data.get("run_as_user_id"):
+        raise ValueError(ALL_HANDS_NEEDS_SERVICE_ACCOUNT_ERROR)
+    return value
+
+
 FACTORY_ID_DESCRIPTION = (
     "Factory to create the automation in. Requires manage_automations "
     "(members get 403); an unknown or other-org factory returns 404."
@@ -607,6 +634,27 @@ def continue_conversation_keep_alive(
     return True
 
 
+ALL_HANDS_KEEP_ALIVE_ERROR = (
+    "keep_alive cannot be false while All Hands Mode is on: deleting the "
+    "sandbox would end the conversation members follow up on"
+)
+
+
+def all_hands_keep_alive(all_hands_mode: bool, keep_alive: bool | None) -> bool | None:
+    """Return the `keep_alive` an automation with `all_hands_mode` must store.
+
+    Members follow up on a conversation after its run ended, so its sandbox
+    must outlive the run: All Hands Mode forces `keep_alive` to true and
+    refuses false with `ValueError`. Applied on every create and update path
+    after `continue_conversation_keep_alive`, for the same reason.
+    """
+    if not all_hands_mode:
+        return keep_alive
+    if keep_alive is False:
+        raise ValueError(ALL_HANDS_KEEP_ALIVE_ERROR)
+    return True
+
+
 class CreateAutomationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -616,6 +664,7 @@ class CreateAutomationRequest(BaseModel):
     visibility: AutomationVisibility = Field(
         default=AutomationVisibility.ORGANIZATION, description=VISIBILITY_DESCRIPTION
     )
+    all_hands_mode: bool = Field(default=False, description=ALL_HANDS_MODE_DESCRIPTION)
 
     agent_profile_id: uuid.UUID | None = Field(
         default=None,
@@ -720,6 +769,11 @@ class CreateAutomationRequest(BaseModel):
     ) -> AutomationVisibility:
         return reject_private_service_account(v, info)
 
+    @field_validator("all_hands_mode")
+    @classmethod
+    def validate_all_hands_mode(cls, v: bool, info: ValidationInfo) -> bool:
+        return require_service_account_for_all_hands(v, info)
+
     @field_validator("tarball_path")
     @classmethod
     def validate_tarball_path(cls, v: str) -> str:
@@ -773,8 +827,9 @@ class CreateAutomationRequest(BaseModel):
         alone, rather than every deletion site re-deriving that a run holding a
         subject is implicitly kept.
         """
-        self.keep_alive = continue_conversation_keep_alive(
-            self.trigger, self.keep_alive
+        self.keep_alive = all_hands_keep_alive(
+            self.all_hands_mode,
+            continue_conversation_keep_alive(self.trigger, self.keep_alive),
         )
         if conflict := max_budget_per_run_conflict(
             self.max_budget_per_run, trigger=self.trigger
@@ -841,6 +896,9 @@ class UpdateAutomationRequest(BaseModel):
     )
     visibility: AutomationVisibility | None = Field(
         default=None, description=VISIBILITY_DESCRIPTION
+    )
+    all_hands_mode: bool | None = Field(
+        default=None, description=ALL_HANDS_MODE_DESCRIPTION
     )
 
     name: str | None = Field(default=None, min_length=1, max_length=500)
@@ -920,7 +978,13 @@ class UpdateAutomationRequest(BaseModel):
     # state is NOT NULL too, but an explicit null there has always been a
     # no-op (the handler skips it), so it is left out on purpose.
     @field_validator(
-        "name", "trigger", "tarball_path", "entrypoint", "enabled", "visibility"
+        "name",
+        "trigger",
+        "tarball_path",
+        "entrypoint",
+        "enabled",
+        "visibility",
+        "all_hands_mode",
     )
     @classmethod
     def validate_not_null(cls, v: Any, info: ValidationInfo) -> Any:
@@ -1385,6 +1449,7 @@ class AutomationResponse(BaseModel):
     run_as_kind: AutomationRunAsKind = AutomationRunAsKind.USER
     created_by_user_id: uuid.UUID
     visibility: AutomationVisibility = AutomationVisibility.ORGANIZATION
+    all_hands_mode: bool = False
     org_id: uuid.UUID
     model: str | None
 
@@ -1608,7 +1673,7 @@ class FactoryMetricCardDisplay(BaseModel):
 class FactoryMetricCardDefaultView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    size: Literal["small", "medium", "large", "full"] | None = Field(
+    size: Literal["small", "tall", "large", "full"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     chart: Literal["none", "sparkline"] | None = Field(
@@ -1631,6 +1696,9 @@ class FactoryMetricCardDefaultView(BaseModel):
     )
     compare: Literal["previous_window"] | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    max_rows: int | None = Field(
+        default=None, ge=1, le=MAX_TABLE_ROWS, exclude_if=lambda value: value is None
     )
 
 
@@ -1667,24 +1735,50 @@ class FactorySpecMetricCardQueryMetadata(BaseModel):
     operation: OutcomeAggregation
 
 
-class FactorySpecMetricCardMetadata(BaseModel):
+class FactorySpecTableMetricCardQueryMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str
+    stream_name: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    headline_key: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class FactorySpecBaseMetricCardMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(
         ..., min_length=1, max_length=64, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
     )
-    type: Literal["metric"]
     title: str = Field(..., min_length=1, max_length=120)
     description: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    query: FactorySpecMetricCardQueryMetadata
     display: FactoryMetricCardDisplay | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     default_view: FactoryMetricCardDefaultView | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+
+class FactorySpecScalarMetricCardMetadata(FactorySpecBaseMetricCardMetadata):
+    type: Literal["metric"]
+    query: FactorySpecMetricCardQueryMetadata
+
+
+class FactorySpecTableMetricCardMetadata(FactorySpecBaseMetricCardMetadata):
+    type: Literal["table"]
+    query: FactorySpecTableMetricCardQueryMetadata
+
+
+FactorySpecMetricCardMetadata = Annotated[
+    FactorySpecScalarMetricCardMetadata | FactorySpecTableMetricCardMetadata,
+    Field(discriminator="type"),
+]
 
 
 class FactorySpecMetricsMetadata(BaseModel):
@@ -1768,6 +1862,76 @@ class Factory(BaseModel):
 FactoryResponse = Factory
 
 
+# A card the factory declares ("merged-prs") or a platform card ("platform:runs").
+# A declared id has no colon, so the two cannot clash.
+PLACED_CARD_ID_PATTERN: Final[str] = r"^(?:platform:)?[a-z0-9]+(?:-[a-z0-9]+)*$"
+MAX_PAGE_CARDS: Final[int] = 100
+# The version column is a 32-bit integer, and a save stores the sent version plus one.
+MAX_PAGE_VERSION: Final[int] = 2_147_483_646
+
+
+class FactoryPagePlacement(BaseModel):
+    """One card on a page. ``view`` holds only the settings someone changed.
+
+    It has the fields of a declaration's ``default_view``, so a card is declared
+    and placed in the same words. ``placement_id`` tells two placements of one
+    card apart. It has the shape of a card id, so a placement saved without one
+    is known by its ``card_id``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # 64 for a declared id, 9 more for the platform prefix.
+    card_id: str = Field(..., max_length=73, pattern=PLACED_CARD_ID_PATTERN)
+    placement_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=73,
+        pattern=PLACED_CARD_ID_PATTERN,
+        exclude_if=lambda value: value is None,
+    )
+    view: FactoryMetricCardDefaultView = Field(
+        default_factory=FactoryMetricCardDefaultView
+    )
+
+
+class FactoryPageUpdate(BaseModel):
+    """The whole layout, in order. ``cards: null`` goes back to the default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cards: list[FactoryPagePlacement] | None = Field(..., max_length=MAX_PAGE_CARDS)
+    version: int = Field(
+        ...,
+        ge=0,
+        le=MAX_PAGE_VERSION,
+        description="The version this edit started from",
+    )
+
+    @field_validator("cards")
+    @classmethod
+    def each_placement_once(
+        cls, value: list[FactoryPagePlacement] | None
+    ) -> list[FactoryPagePlacement] | None:
+        ids = [card.placement_id or card.card_id for card in value or []]
+        if len(ids) != len(set(ids)):
+            raise ValueError("a placement id can be used only once on a page")
+        return value
+
+
+class FactoryPage(BaseModel):
+    """The factory's page. ``cards`` is null until someone saves a layout.
+
+    The placements are returned as stored, so a setting this release no longer
+    knows does not fail the read. The caller skips what it cannot draw.
+    """
+
+    id: str = "default"
+    name: str = "Default"
+    cards: list[dict[str, Any]] | None
+    version: int = Field(..., description="0 until the first save")
+
+
 class FactoryListResponse(BaseModel):
     factories: list[Factory]
     total: int
@@ -1782,6 +1946,28 @@ class FactoryLookupResponse(BaseModel):
     """The factory ids that exist, for Enterprise's service-key lookup."""
 
     factories: list[FactoryLookupItem]
+
+
+class AllHandsLookupResponse(BaseModel):
+    """Whether members may follow up on a run's conversation, for Enterprise."""
+
+    enabled: bool = Field(
+        description=(
+            "The run belongs to a live automation of the org that runs as a "
+            "service account and has All Hands Mode on."
+        )
+    )
+    run_as_user_id: uuid.UUID | None = Field(
+        default=None,
+        description="The service account the automation runs as, when enabled.",
+    )
+    run_active: bool = Field(
+        default=False,
+        description=(
+            "The run is still pending or running, so its runner still drives "
+            "the conversation."
+        ),
+    )
 
 
 class AutomationTagCount(BaseModel):

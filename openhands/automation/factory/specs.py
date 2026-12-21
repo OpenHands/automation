@@ -31,6 +31,8 @@ from pydantic import (
 
 from openhands.automation.factory.metrics import (
     FactoryMetricsDefinition,
+    ScalarMetricCardDeclaration,
+    TableMetricCardDeclaration,
     outcome_declarations_for_manifest,
 )
 from openhands.automation.outcome_values import OutcomeAggregation, check_aggregation
@@ -916,20 +918,60 @@ def _record_metric_outcome_key(
     )
 
 
+# default_view settings that only one card type reads. A table card shows
+# the newest snapshot, so the chart and aggregation settings do nothing on it;
+# `window` stays allowed while the read window for tables is undecided.
+_SCALAR_ONLY_VIEW_FIELDS = (
+    "chart",
+    "group_by",
+    "headline",
+    "per",
+    "rate_of",
+    "compare",
+)
+_TABLE_ONLY_VIEW_FIELDS = ("max_rows",)
+
+
+def _metric_card_view_errors(
+    card: ScalarMetricCardDeclaration | TableMetricCardDeclaration, index: int
+) -> list[FactorySpecPreflightError]:
+    view = card.default_view
+    if view is None:
+        return []
+    if isinstance(card, TableMetricCardDeclaration):
+        unsupported, card_type = _SCALAR_ONLY_VIEW_FIELDS, "table"
+    else:
+        unsupported, card_type = _TABLE_ONLY_VIEW_FIELDS, "metric"
+    return [
+        FactorySpecPreflightError(
+            code="metric_card_view_unsupported",
+            location=f"factory.metrics.cards.{index}.default_view.{field}",
+            message=(
+                f"Metric card `{card.id}` sets default_view.{field}, which a "
+                f"`{card_type}` card does not use."
+            ),
+            hint=f"Remove default_view.{field} from this card.",
+        )
+        for field in unsupported
+        if getattr(view, field) is not None
+    ]
+
+
 def _factory_metrics_reference_errors(
     metrics: FactoryMetricsDefinition | None,
     automations: list[FactoryAutomationPreview],
 ) -> list[FactorySpecPreflightError]:
     keys: dict[str, tuple[dict[str, Any], list[str]]] = {}
     stream_keys: set[tuple[str, str]] = set()
+    key_streams: dict[str, set[str]] = {}
     errors: list[FactorySpecPreflightError] = []
     for factory_automation in automations:
         declarations = outcome_declarations_for_manifest(factory_automation.manifest)
         outcomes = factory_automation.manifest.outcomes
         if outcomes is not None:
-            stream_keys.update(
-                (outcomes.stream_name, outcome_key) for outcome_key in declarations
-            )
+            for outcome_key in declarations:
+                stream_keys.add((outcomes.stream_name, outcome_key))
+                key_streams.setdefault(outcome_key, set()).add(outcomes.stream_name)
         for outcome_key, definition in declarations.items():
             _record_metric_outcome_key(
                 keys, errors, factory_automation.id, outcome_key, definition
@@ -938,57 +980,147 @@ def _factory_metrics_reference_errors(
     if metrics is None or not metrics.cards:
         return errors
 
+    def registered_definition(
+        *, card_id: str, key: str, role: str, location: str
+    ) -> dict[str, Any] | None:
+        registered = keys.get(key)
+        if registered is not None:
+            return registered[0]
+        errors.append(
+            FactorySpecPreflightError(
+                code=f"metric_card_{role}_unknown",
+                location=location,
+                message=(
+                    f"Metric card `{card_id}` references outcome key `{key}`, "
+                    "but no factory automation declares it."
+                ),
+                hint=(
+                    "Declare the key under automation.outcomes.keys in the member "
+                    "automation plugin that writes it."
+                ),
+            )
+        )
+        return None
+
+    def validate_stream_reference(
+        *, card_id: str, key: str, stream_name: str, role: str, location: str
+    ) -> None:
+        if (stream_name, key) in stream_keys:
+            return
+        errors.append(
+            FactorySpecPreflightError(
+                code="metric_card_stream_unknown"
+                if role == ""
+                else f"metric_card_{role}_stream_unknown",
+                location=location,
+                message=(
+                    f"Metric card `{card_id}` references stream `{stream_name}` "
+                    f"for key `{key}`, but no factory automation declares that pair."
+                ),
+                hint=(
+                    "Use a stream_name from the automation.outcomes block that "
+                    "declares this key, or omit stream_name to read all streams."
+                ),
+            )
+        )
+
     for index, card in enumerate(metrics.cards):
+        errors += _metric_card_view_errors(card, index)
         query = card.query
         location = f"factory.metrics.cards.{index}.query"
-        registered = keys.get(query.key)
-        if registered is None:
+        definition = registered_definition(
+            card_id=card.id,
+            key=query.key,
+            role="outcome_key",
+            location=f"{location}.key",
+        )
+        if definition is None:
+            continue
+        if query.stream_name is not None:
+            validate_stream_reference(
+                card_id=card.id,
+                key=query.key,
+                stream_name=query.stream_name,
+                role="",
+                location=f"{location}.stream_name",
+            )
+        if isinstance(card, ScalarMetricCardDeclaration):
+            scalar_query = card.query
+            if message := _metric_operation_error(
+                scalar_query.key, definition, scalar_query.operation
+            ):
+                errors.append(
+                    FactorySpecPreflightError(
+                        code="metric_card_operation_unsupported",
+                        location=f"{location}.operation",
+                        message=f"Metric card `{card.id}` is invalid: {message}.",
+                        hint=(
+                            "Choose an operation compatible with the declared outcome "
+                            "key type."
+                        ),
+                    )
+                )
+            continue
+        if not isinstance(card, TableMetricCardDeclaration):
+            continue
+        table_query = card.query
+
+        if definition.get("type") != "json" or definition.get("shape") != "table.v1":
             errors.append(
                 FactorySpecPreflightError(
-                    code="metric_card_outcome_key_unknown",
+                    code="metric_card_table_key_invalid",
                     location=f"{location}.key",
                     message=(
-                        f"Metric card `{card.id}` references outcome key "
-                        f"`{query.key}`, but no factory automation declares it."
+                        f"Table metric card `{card.id}` references outcome key "
+                        f"`{query.key}`, but it is not a json table.v1 key."
                     ),
-                    hint=(
-                        "Declare the key under automation.outcomes.keys in the "
-                        "member automation plugin that writes it."
-                    ),
+                    hint="Use a json outcome key with shape `table.v1` and columns.",
                 )
             )
-            continue
-        definition = registered[0]
-        if (
-            query.stream_name is not None
-            and (query.stream_name, query.key) not in stream_keys
-        ):
+        if query.stream_name is None and len(key_streams.get(query.key, set())) > 1:
             errors.append(
                 FactorySpecPreflightError(
-                    code="metric_card_stream_unknown",
+                    code="metric_card_stream_required",
                     location=f"{location}.stream_name",
                     message=(
-                        f"Metric card `{card.id}` references stream "
-                        f"`{query.stream_name}` for key `{query.key}`, but no "
-                        "factory automation declares that pair."
+                        f"Table metric card `{card.id}` references outcome key "
+                        f"`{query.key}` without stream_name, but multiple factory "
+                        "automations declare that key."
                     ),
                     hint=(
-                        "Use a stream_name from the automation.outcomes block that "
-                        "declares this key, or omit stream_name to read all streams."
+                        "Set stream_name to choose which table snapshot writer to read."
                     ),
                 )
             )
-        if message := _metric_operation_error(query.key, definition, query.operation):
+        if table_query.headline_key is None:
+            continue
+        headline = registered_definition(
+            card_id=card.id,
+            key=table_query.headline_key,
+            role="headline_key",
+            location=f"{location}.headline_key",
+        )
+        if headline is None:
+            continue
+        if headline.get("type") != "number":
             errors.append(
                 FactorySpecPreflightError(
-                    code="metric_card_operation_unsupported",
-                    location=f"{location}.operation",
-                    message=f"Metric card `{card.id}` is invalid: {message}.",
-                    hint=(
-                        "Choose an operation compatible with the declared outcome "
-                        "key type."
+                    code="metric_card_headline_key_invalid",
+                    location=f"{location}.headline_key",
+                    message=(
+                        f"Table metric card `{card.id}` references headline key "
+                        f"`{table_query.headline_key}`, but it is not numeric."
                     ),
+                    hint="Use a number outcome key for table card headlines.",
                 )
+            )
+        if query.stream_name is not None:
+            validate_stream_reference(
+                card_id=card.id,
+                key=table_query.headline_key,
+                stream_name=query.stream_name,
+                role="headline",
+                location=f"{location}.headline_key",
             )
     return errors
 

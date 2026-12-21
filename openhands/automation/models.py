@@ -20,6 +20,7 @@ from sqlalchemy import (
     String,
     Text,
     Uuid,
+    false,
     text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -158,6 +159,29 @@ Index(
 )
 
 
+class FactoryPage(Base):
+    """The saved layout of one page of a factory. No row means nobody saved it."""
+
+    __tablename__ = "factory_pages"
+
+    factory_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("factories.id", ondelete="CASCADE"), primary_key=True
+    )
+    page_id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    # NULL: never arranged, or reset. []: emptied on purpose.
+    cards: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        server_default=text("CURRENT_TIMESTAMP"),
+        onupdate=utcnow,
+        nullable=False,
+    )
+
+
 class Automation(Base):
     """An automation definition: what to run and when to trigger it."""
 
@@ -194,6 +218,12 @@ class Automation(Base):
         nullable=False,
         default=AutomationVisibility.ORGANIZATION,
         server_default=AutomationVisibility.ORGANIZATION.name,  # member names
+    )
+    # Every member of the organization may send follow-up messages to the
+    # conversations its runs start. Only for an automation that runs as a
+    # service account, which then stores keep_alive=True.
+    all_hands_mode: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
     )
     org_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     name: Mapped[str] = mapped_column(String(500), nullable=False)

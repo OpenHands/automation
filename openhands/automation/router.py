@@ -112,6 +112,7 @@ from openhands.automation.preset_router import (
     repos_config_json,
 )
 from openhands.automation.schemas import (
+    ALL_HANDS_NEEDS_SERVICE_ACCOUNT_ERROR,
     PRIVATE_SERVICE_ACCOUNT_ERROR,
     AutomationChangeListResponse,
     AutomationChangeResponse,
@@ -133,6 +134,7 @@ from openhands.automation.schemas import (
     RunCompleteRequest,
     RunPhaseRequest,
     UpdateAutomationRequest,
+    all_hands_keep_alive,
     continue_conversation_keep_alive,
 )
 from openhands.automation.storage import FileStore, get_file_store
@@ -363,6 +365,7 @@ async def create_automation(
         run_as_kind=run_as.kind,
         created_by_user_id=user.user_id,
         visibility=body.visibility,
+        all_hands_mode=body.all_hands_mode,
         org_id=user.org_id,
         name=body.name,
         description=body.description,
@@ -448,6 +451,10 @@ async def create_automation_from_plugin_spec(
     trigger, keep_alive = await _plugin_spec_trigger_and_keep_alive(
         body.trigger, body.keep_alive, runtime_fields, user, session
     )
+    try:
+        keep_alive = all_hands_keep_alive(body.all_hands_mode, keep_alive)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if budget_conflict := max_budget_per_run_conflict(
         body.max_budget_per_run, trigger=trigger
     ):
@@ -467,6 +474,7 @@ async def create_automation_from_plugin_spec(
         user_id=run_as.user_id,
         run_as_kind=run_as.kind,
         visibility=body.visibility,
+        all_hands_mode=body.all_hands_mode,
         name=body.name,
         preset_metadata=preset_metadata,
         factory_id=body.factory_id,
@@ -1970,6 +1978,14 @@ async def update_automation(
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, PRIVATE_SERVICE_ACCOUNT_ERROR
         )
+    if (
+        update_data.get("all_hands_mode") is True
+        and auto.run_as_kind != AutomationRunAsKind.SERVICE
+    ):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            ALL_HANDS_NEEDS_SERVICE_ACCOUNT_ERROR,
+        )
     # Only a new value is checked, like tarball_path below: resending the stored
     # factory grants nothing.
     factory_changing = (
@@ -2164,8 +2180,15 @@ async def update_automation(
         await require_compatible_trigger(user.org_id, trigger, session)
 
     keep_alive = update_data.get("keep_alive", auto.keep_alive)
+    if update_data.get("all_hands_mode") is True and "keep_alive" not in update_data:
+        # Turning All Hands Mode on replaces a stored false. Only a false sent
+        # in this same request is refused.
+        keep_alive = None
     try:
-        settled_keep_alive = continue_conversation_keep_alive(trigger, keep_alive)
+        settled_keep_alive = all_hands_keep_alive(
+            update_data.get("all_hands_mode", auto.all_hands_mode),
+            continue_conversation_keep_alive(trigger, keep_alive),
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if settled_keep_alive is not keep_alive:
@@ -2591,6 +2614,9 @@ async def change_run_as(
     if new_run_as.kind == AutomationRunAsKind.SERVICE:
         # A service account's automations are visible to the organization.
         auto.visibility = AutomationVisibility.ORGANIZATION
+    else:
+        # Only a service account's automation can have All Hands Mode on.
+        auto.all_hands_mode = False
     auto.enabled = False
     auto.state = ModelAutomationState.INACTIVE
     auto.disabled_reason = "run_as_changed"

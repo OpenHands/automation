@@ -216,12 +216,14 @@ class TestGetCapabilities:
         assert "kvStore" in body["features"]
         assert "customTarball" in body["features"]
         assert "factories" in body["features"]
+        assert "factoryMetricCardReads" in body["features"]
         assert "outcomes" in body["features"]
         assert "automationDescription" in body["features"]
         assert "repoUpdate" in body["features"]
         assert "pluginConfigUpdate" in body["features"]
         assert "serviceAccountRunAs" in body["features"]
         assert "automationVisibility" in body["features"]
+        assert "allHandsMode" in body["features"]
         # The list follows the pinned SDK's providers, so an SDK bump that adds
         # one (Azure DevOps in 1.58.0) is advertised without a change here.
         assert body["repoProviders"] == sorted(p.value for p in GitProvider)
@@ -338,6 +340,23 @@ class TestGetCapabilities:
 
         assert "kvStore" in body["features"]
         assert "outcomes" in body["features"]
+
+    async def test_factory_metric_card_reads_follow_expensive_reads_config(
+        self, async_client, ready_deployment, monkeypatch
+    ):
+        monkeypatch.delenv("AUTOMATION_EXPENSIVE_READS_ENABLED", raising=False)
+        clear_config_cache()
+
+        body = (await async_client.get(CAPABILITIES_URL)).json()
+
+        assert "factoryMetricCardReads" in body["features"]
+
+        monkeypatch.setenv("AUTOMATION_EXPENSIVE_READS_ENABLED", "false")
+        clear_config_cache()
+
+        body = (await async_client.get(CAPABILITIES_URL)).json()
+
+        assert "factoryMetricCardReads" not in body["features"]
 
     async def test_deployment_without_webhook_secret_withdraws_event_support(
         self, async_client, ready_deployment, monkeypatch
