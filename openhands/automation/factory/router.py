@@ -21,6 +21,7 @@ from openhands.automation.auth import (
     require_permission,
 )
 from openhands.automation.db import get_session, using_sqlite
+from openhands.automation.factory.metrics import MetricCardDefaultView, saved_view_error
 from openhands.automation.factory.spec_protection import (
     assert_direct_automation_edit_allowed,
     assert_direct_factory_edit_allowed,
@@ -403,6 +404,25 @@ async def get_factory_page(
     return FactoryPage(cards=row.cards, version=row.version)
 
 
+def _check_placement_views(factory: FactoryRow, data: FactoryPageUpdate) -> None:
+    """422 for a placement view with a field its card's key cannot take."""
+    errors = []
+    for index, placement in enumerate(data.cards or []):
+        view = MetricCardDefaultView.from_placement_view(
+            placement.view.model_dump(exclude_none=True)
+        )
+        if message := saved_view_error(factory, placement.card_id, view):
+            errors.append(
+                {
+                    "type": "view_not_supported",
+                    "loc": ["body", "cards", index, "view"],
+                    "msg": message,
+                }
+            )
+    if errors:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, errors)
+
+
 @router.put("/{factory_id}/pages/default")
 async def put_factory_page(
     factory_id: uuid.UUID,
@@ -415,9 +435,11 @@ async def put_factory_page(
     Spec-managed factories are allowed: the layout is the users' part, and a spec
     update never writes it. A card id is not checked against the factory's
     declarations, so a page still saves after a spec update removed one of its
-    cards.
+    cards. A declared card's view is checked against its key: a field the key
+    cannot take is a 422, since the card's reads would leave it out.
     """
     factory = await get_org_factory(session, user.org_id, factory_id)
+    _check_placement_views(factory, data)
     cards = (
         None
         if data.cards is None
