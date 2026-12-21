@@ -33,7 +33,11 @@ from openhands.automation.outcome_parsers import (
     OutcomeParserDefinition,
     validate_outcome_parsers,
 )
-from openhands.automation.outcome_shapes import TableColumn, check_table_columns
+from openhands.automation.outcome_shapes import (
+    MAX_TABLE_ROWS,
+    TableColumn,
+    check_table_columns,
+)
 from openhands.automation.outcome_values import (
     MAX_OUTCOME_KEYS,
     OutcomeAggregation,
@@ -1693,6 +1697,9 @@ class FactoryMetricCardDefaultView(BaseModel):
     compare: Literal["previous_window"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    max_rows: int | None = Field(
+        default=None, ge=1, le=MAX_TABLE_ROWS, exclude_if=lambda value: value is None
+    )
 
 
 class FactorySpecPluginMetadata(BaseModel):
@@ -1728,24 +1735,50 @@ class FactorySpecMetricCardQueryMetadata(BaseModel):
     operation: OutcomeAggregation
 
 
-class FactorySpecMetricCardMetadata(BaseModel):
+class FactorySpecTableMetricCardQueryMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str
+    stream_name: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    headline_key: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class FactorySpecBaseMetricCardMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(
         ..., min_length=1, max_length=64, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
     )
-    type: Literal["metric"]
     title: str = Field(..., min_length=1, max_length=120)
     description: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    query: FactorySpecMetricCardQueryMetadata
     display: FactoryMetricCardDisplay | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     default_view: FactoryMetricCardDefaultView | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+
+class FactorySpecScalarMetricCardMetadata(FactorySpecBaseMetricCardMetadata):
+    type: Literal["metric"]
+    query: FactorySpecMetricCardQueryMetadata
+
+
+class FactorySpecTableMetricCardMetadata(FactorySpecBaseMetricCardMetadata):
+    type: Literal["table"]
+    query: FactorySpecTableMetricCardQueryMetadata
+
+
+FactorySpecMetricCardMetadata = Annotated[
+    FactorySpecScalarMetricCardMetadata | FactorySpecTableMetricCardMetadata,
+    Field(discriminator="type"),
+]
 
 
 class FactorySpecMetricsMetadata(BaseModel):
