@@ -119,6 +119,56 @@ async def test_a_spec_managed_factory_can_be_arranged(async_client, async_sessio
     assert saved.status_code == 200, saved.text
 
 
+async def test_one_card_is_placed_twice_with_its_own_view_each(
+    async_client, async_session
+):
+    page = await _factory(async_session) + "/pages/default"
+    total = {"card_id": "merged-prs", "placement_id": "total", "view": {}}
+    bars = {
+        "card_id": "merged-prs",
+        "placement_id": "bars",
+        "view": {
+            "size": "large",
+            "window": "30d",
+            "group_by": "day",
+            "title": "Merged PRs by day",
+            "footer": "count",
+        },
+    }
+    saved = await async_client.put(page, json={"cards": [total, bars], "version": 0})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["cards"] == [total, bars]
+    assert (await async_client.get(page)).json()["cards"] == [total, bars]
+
+
+async def test_a_platform_card_is_placed_twice(async_client, async_session):
+    page = await _factory(async_session) + "/pages/default"
+    cards = [RUNS, {**RUNS, "placement_id": "platform:runs-2"}]
+    saved = await async_client.put(page, json={"cards": cards, "version": 0})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["cards"] == cards
+
+
+async def test_a_placement_without_an_id_is_known_by_its_card_id(
+    async_client, async_session
+):
+    page = await _factory(async_session) + "/pages/default"
+    legacy = {"card_id": "merged-prs", "view": {}}
+    # The id a placement saved before placement ids falls back to is its card id,
+    # so a new placement cannot take that id for the same card.
+    clash = {"card_id": "merged-prs", "placement_id": "merged-prs", "view": {}}
+    refused = await async_client.put(
+        page, json={"cards": [legacy, clash], "version": 0}
+    )
+    assert refused.status_code == 422
+    assert await _saved_pages(async_session) == 0
+
+    other = {"card_id": "merged-prs", "placement_id": "again", "view": {}}
+    saved = await async_client.put(page, json={"cards": [legacy, other], "version": 0})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["cards"] == [legacy, other]
+
+
 async def test_a_card_the_factory_does_not_declare_is_saved(
     async_client, async_session
 ):
@@ -154,7 +204,32 @@ async def test_who_may_read_and_write(readonly_client, async_session):
 @pytest.mark.parametrize(
     "body",
     [
-        pytest.param({"cards": [RUNS, RUNS], "version": 0}, id="same card twice"),
+        pytest.param(
+            {"cards": [RUNS, RUNS], "version": 0},
+            id="same card twice without placement ids",
+        ),
+        pytest.param(
+            {
+                "cards": [
+                    {**LARGE, "placement_id": "a"},
+                    {**RUNS, "placement_id": "a"},
+                ],
+                "version": 0,
+            },
+            id="same placement id twice",
+        ),
+        pytest.param(
+            {"cards": [{**RUNS, "placement_id": "Not A Slug"}], "version": 0},
+            id="malformed placement id",
+        ),
+        pytest.param(
+            {"cards": [{**RUNS, "placement_id": "a:b"}], "version": 0},
+            id="placement id with a colon that is not the platform prefix",
+        ),
+        pytest.param(
+            {"cards": [{**RUNS, "placement_id": "x" * 74}], "version": 0},
+            id="placement id too long",
+        ),
         pytest.param(
             {"cards": [{"card_id": "a", "view": {"size": "huge"}}], "version": 0},
             id="unknown size",

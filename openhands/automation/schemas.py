@@ -34,7 +34,11 @@ from openhands.automation.outcome_parsers import (
     OutcomeParserDefinition,
     validate_outcome_parsers,
 )
-from openhands.automation.outcome_shapes import TableColumn, check_table_columns
+from openhands.automation.outcome_shapes import (
+    MAX_TABLE_ROWS,
+    TableColumn,
+    check_table_columns,
+)
 from openhands.automation.outcome_values import (
     MAX_OUTCOME_KEYS,
     OutcomeAggregation,
@@ -1694,6 +1698,9 @@ class FactoryMetricCardDefaultView(BaseModel):
     compare: Literal["previous_window"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    max_rows: int | None = Field(
+        default=None, ge=1, le=MAX_TABLE_ROWS, exclude_if=lambda value: value is None
+    )
 
 
 class FactorySpecPluginMetadata(BaseModel):
@@ -1729,24 +1736,50 @@ class FactorySpecMetricCardQueryMetadata(BaseModel):
     operation: OutcomeAggregation
 
 
-class FactorySpecMetricCardMetadata(BaseModel):
+class FactorySpecTableMetricCardQueryMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str
+    stream_name: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    headline_key: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class FactorySpecBaseMetricCardMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(
         ..., min_length=1, max_length=64, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
     )
-    type: Literal["metric"]
     title: str = Field(..., min_length=1, max_length=120)
     description: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    query: FactorySpecMetricCardQueryMetadata
     display: FactoryMetricCardDisplay | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     default_view: FactoryMetricCardDefaultView | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+
+class FactorySpecScalarMetricCardMetadata(FactorySpecBaseMetricCardMetadata):
+    type: Literal["metric"]
+    query: FactorySpecMetricCardQueryMetadata
+
+
+class FactorySpecTableMetricCardMetadata(FactorySpecBaseMetricCardMetadata):
+    type: Literal["table"]
+    query: FactorySpecTableMetricCardQueryMetadata
+
+
+FactorySpecMetricCardMetadata = Annotated[
+    FactorySpecScalarMetricCardMetadata | FactorySpecTableMetricCardMetadata,
+    Field(discriminator="type"),
+]
 
 
 class FactorySpecMetricsMetadata(BaseModel):
@@ -1862,15 +1895,28 @@ class FactoryPagePlacementView(FactoryMetricCardDefaultView):
 class FactoryPagePlacement(BaseModel):
     """One card on a page. ``view`` holds only the settings someone changed.
 
-    It has the fields of a declaration's ``default_view``, so a card is declared
-    and placed in the same words, and a title that replaces the declared one.
+    It has the fields of a declaration's ``default_view``, plus display fields
+    such as ``title`` and ``footer``. ``placement_id`` tells two placements of one
+    card apart. It has the shape of a card id, so a placement saved without one
+    is known by its ``card_id``.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     # 64 for a declared id, 9 more for the platform prefix.
     card_id: str = Field(..., max_length=73, pattern=PLACED_CARD_ID_PATTERN)
+    placement_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=73,
+        pattern=PLACED_CARD_ID_PATTERN,
+        exclude_if=lambda value: value is None,
+    )
     view: FactoryPagePlacementView = Field(default_factory=FactoryPagePlacementView)
+
+    @property
+    def key(self) -> str:
+        return self.placement_id or self.card_id
 
 
 class FactoryPageUpdate(BaseModel):
@@ -1888,12 +1934,12 @@ class FactoryPageUpdate(BaseModel):
 
     @field_validator("cards")
     @classmethod
-    def each_card_once(
+    def each_placement_once(
         cls, value: list[FactoryPagePlacement] | None
     ) -> list[FactoryPagePlacement] | None:
-        ids = [card.card_id for card in value or []]
+        ids = [card.key for card in value or []]
         if len(ids) != len(set(ids)):
-            raise ValueError("a card can be placed only once on a page")
+            raise ValueError("a placement id can be used only once on a page")
         return value
 
 
