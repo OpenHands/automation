@@ -12,6 +12,7 @@ from pydantic import (
     ConfigDict,
     Discriminator,
     Field,
+    StringConstraints,
     Tag,
     ValidationInfo,
     field_validator,
@@ -1866,15 +1867,36 @@ FactoryResponse = Factory
 # A declared id has no colon, so the two cannot clash.
 PLACED_CARD_ID_PATTERN: Final[str] = r"^(?:platform:)?[a-z0-9]+(?:-[a-z0-9]+)*$"
 MAX_PAGE_CARDS: Final[int] = 100
+MAX_PAGE_CARD_TITLE_LENGTH: Final[int] = 80
 # The version column is a 32-bit integer, and a save stores the sent version plus one.
 MAX_PAGE_VERSION: Final[int] = 2_147_483_646
+
+
+class FactoryPagePlacementView(FactoryMetricCardDefaultView):
+    """A placed card's view: a declaration's fields, and the title and footer
+    someone chose for it."""
+
+    title: (
+        Annotated[
+            str,
+            StringConstraints(
+                strip_whitespace=True,
+                min_length=1,
+                max_length=MAX_PAGE_CARD_TITLE_LENGTH,
+            ),
+        ]
+        | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
+    footer: Literal["count", "total", "as_of", "none"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class FactoryPagePlacement(BaseModel):
     """One card on a page. ``view`` holds only the settings someone changed.
 
-    It has the fields of a declaration's ``default_view``, so a card is declared
-    and placed in the same words. ``placement_id`` tells two placements of one
+    It has the fields of a declaration's ``default_view``, plus display fields
+    such as ``title`` and ``footer``. ``placement_id`` tells two placements of one
     card apart. It has the shape of a card id, so a placement saved without one
     is known by its ``card_id``.
     """
@@ -1890,9 +1912,7 @@ class FactoryPagePlacement(BaseModel):
         pattern=PLACED_CARD_ID_PATTERN,
         exclude_if=lambda value: value is None,
     )
-    view: FactoryMetricCardDefaultView = Field(
-        default_factory=FactoryMetricCardDefaultView
-    )
+    view: FactoryPagePlacementView = Field(default_factory=FactoryPagePlacementView)
 
     @property
     def key(self) -> str:

@@ -85,6 +85,8 @@ _STATIC_FEATURES = (
     "customTarball",
     # Factories can be created, and automations created in or moved into one.
     "factories",
+    # A card placed on a factory page can be saved with its own title and footer.
+    "factoryPageCardDisplay",
     "mcpTools",
     "presetPlugin",
     "presetPrompt",
