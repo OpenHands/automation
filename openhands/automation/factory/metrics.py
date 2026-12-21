@@ -11,7 +11,6 @@ from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import asdict
 from datetime import datetime, timedelta
-from enum import StrEnum
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -45,9 +44,11 @@ from openhands.automation.outcome_shapes import (
 from openhands.automation.outcome_timeseries import (
     MAX_TIME_SERIES_POINTS,
     TimeSeriesGroupBy,
+    cap_bucket_since,
     fill_events_points,
     fill_periods_points,
     generate_bucket_starts,
+    group_by_finer_than_grain,
 )
 from openhands.automation.outcome_values import (
     CURRENT_OUTCOME_CONTRACT,
@@ -202,7 +203,7 @@ class MetricCardDefaultView(BaseModel):
         if (
             self.group_by not in (None, "none")
             and definition.grain is not None
-            and Grain(self.group_by).rank < Grain(definition.grain).rank
+            and group_by_finer_than_grain(self.group_by, definition.grain)
         ):
             return (
                 f"group_by {self.group_by} is finer than the {definition.grain} "
@@ -527,6 +528,8 @@ async def _read_time_series_card(
         since = await earliest_fact_time(
             session, conditions(None), supported.reporting, stream_name
         )
+    if since is not None:
+        since = cap_bucket_since(since, window.until, group_by)
     bucket_starts = (
         generate_bucket_starts(since, window.until, group_by)[-MAX_TIME_SERIES_POINTS:]
         if since is not None
@@ -570,19 +573,6 @@ async def _read_time_series_card(
         window=covered,
         points=[TimeSeriesMetricPoint(**asdict(point)) for point in points],
     )
-
-
-class Grain(StrEnum):
-    """Bucket and period sizes, finest first."""
-
-    HOUR = "hour"
-    DAY = "day"
-    WEEK = "week"
-    MONTH = "month"
-
-    @property
-    def rank(self) -> int:
-        return list(Grain).index(self)
 
 
 def _effective_view(

@@ -37,18 +37,29 @@ _ZERO_WHEN_EMPTY: frozenset[OutcomeAggregation] = frozenset(
     {"count", "count_true", "count_false", "sum"}
 )
 
-_GRAIN_RANK: dict[OutcomeGrain, int] = {"hour": 0, "day": 1, "week": 2, "month": 3}
-_GROUP_BY_RANK: dict[TimeSeriesGroupBy, int] = {"hour": 0, "day": 1, "week": 2}
-_GROUP_BY_STEP: dict[TimeSeriesGroupBy, timedelta] = {
-    "hour": timedelta(hours=1),
-    "day": timedelta(days=1),
-    "week": timedelta(weeks=1),
+
+@dataclass(frozen=True)
+class _BucketUnit:
+    rank: int
+    step: timedelta | None
+    hours: int | None
+
+
+_BUCKETS: dict[OutcomeGrain, _BucketUnit] = {
+    "hour": _BucketUnit(rank=0, step=timedelta(hours=1), hours=1),
+    "day": _BucketUnit(rank=1, step=timedelta(days=1), hours=24),
+    "week": _BucketUnit(rank=2, step=timedelta(weeks=1), hours=24 * 7),
+    "month": _BucketUnit(rank=3, step=None, hours=None),
 }
+
+
+def _fixed_bucket(unit: TimeSeriesGroupBy) -> _BucketUnit:
+    return _BUCKETS[unit]
 
 
 def group_by_finer_than_grain(group_by: TimeSeriesGroupBy, grain: OutcomeGrain) -> bool:
     """Whether reading in ``group_by`` buckets would split a ``grain`` period."""
-    return _GROUP_BY_RANK[group_by] < _GRAIN_RANK[grain]
+    return _fixed_bucket(group_by).rank < _BUCKETS[grain].rank
 
 
 @dataclass(frozen=True)
@@ -76,8 +87,28 @@ def _bucket_floor(at: datetime, unit: TimeSeriesGroupBy) -> datetime:
 def periods_per_bucket(group_by: TimeSeriesGroupBy, grain: OutcomeGrain) -> int:
     """How many whole ``grain`` periods one ``group_by`` bucket holds. Only
     defined when ``group_by`` is ``grain`` or coarser."""
-    hours = {"hour": 1, "day": 24, "week": 24 * 7}
-    return hours[group_by] // hours[grain]
+    group_hours = _fixed_bucket(group_by).hours
+    grain_hours = _BUCKETS[grain].hours
+    if group_hours is None or grain_hours is None:
+        raise ValueError(f"Cannot count fixed {grain} periods in a {group_by} bucket")
+    return group_hours // grain_hours
+
+
+def cap_bucket_since(
+    since: datetime,
+    until: datetime,
+    group_by: TimeSeriesGroupBy,
+    max_points: int = MAX_TIME_SERIES_POINTS,
+) -> datetime:
+    """Move ``since`` forward enough that bucket generation stays bounded.
+
+    The caller may still slice the generated bucket starts. When ``until`` falls
+    inside a bucket, the floored lower bound can include one extra bucket.
+    """
+    step = _fixed_bucket(group_by).step
+    if step is None:
+        raise ValueError(f"Cannot cap variable-width {group_by} buckets")
+    return max(since, until - (step * max_points))
 
 
 def generate_bucket_starts(
@@ -87,7 +118,9 @@ def generate_bucket_starts(
     ``[since, until)``, oldest first. The first starts at or before ``since``."""
     if since >= until:
         return []
-    step = _GROUP_BY_STEP[group_by]
+    step = _fixed_bucket(group_by).step
+    if step is None:
+        raise ValueError(f"Cannot generate variable-width {group_by} buckets")
     starts = []
     cursor = _bucket_floor(since, group_by)
     while cursor < until:
@@ -109,7 +142,9 @@ def fill_events_points(
     happened. It reads 0 for a count or sum, and ``None`` for an operation
     such as ``avg`` or ``last`` that has no value over no facts."""
     by_time = {point.time: point for point in reported}
-    step = _GROUP_BY_STEP[group_by]
+    step = _fixed_bucket(group_by).step
+    if step is None:
+        raise ValueError(f"Cannot fill variable-width {group_by} buckets")
     empty_value = 0 if operation in _ZERO_WHEN_EMPTY else None
     points = []
     for start in bucket_starts:
@@ -149,7 +184,9 @@ def fill_periods_points(
     many of its periods have reported, because the rest may yet arrive.
     """
     by_time = {report.time: report for report in bucket_reports}
-    step = _GROUP_BY_STEP[group_by]
+    step = _fixed_bucket(group_by).step
+    if step is None:
+        raise ValueError(f"Cannot fill variable-width {group_by} buckets")
     expected = periods_per_bucket(group_by, grain)
     points = []
     for start in bucket_starts:

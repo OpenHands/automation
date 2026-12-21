@@ -6,6 +6,7 @@ import pytest
 
 from openhands.automation.outcome_aggregation import PointAggregate
 from openhands.automation.outcome_timeseries import (
+    cap_bucket_since,
     fill_events_points,
     fill_periods_points,
     generate_bucket_starts,
@@ -37,6 +38,21 @@ def test_generate_bucket_starts_weeks_start_monday():
 
 def test_generate_bucket_starts_empty_window():
     assert generate_bucket_starts(at(16), at(16), "day") == []
+
+
+def test_cap_bucket_since_bounds_generated_points():
+    since = at(1)
+    until = at(16, 15, 30)
+
+    capped = cap_bucket_since(since, until, "hour", max_points=3)
+
+    assert capped == datetime(2026, 12, 16, 12, 30, tzinfo=UTC)
+    assert generate_bucket_starts(capped, until, "hour") == [
+        at(16, 12),
+        at(16, 13),
+        at(16, 14),
+        at(16, 15),
+    ]
 
 
 @pytest.mark.parametrize(
