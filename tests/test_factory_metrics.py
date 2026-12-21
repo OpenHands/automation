@@ -236,10 +236,10 @@ async def submit_table(
     return response.json()
 
 
-async def read_card(client, factory, card_id: str = "merged-prs"):
+async def read_card(client, factory, card_id: str = "merged-prs", window: str = "7d"):
     response = await client.post(
         reads_url(factory),
-        json={"window": "7d", "cards": [{"card_id": card_id}]},
+        json={"window": window, "cards": [{"card_id": card_id}]},
     )
     assert response.status_code == 200, response.text
     [entry] = response.json()["cards"]
@@ -607,6 +607,176 @@ async def test_factory_page_read_takes_headline_written_with_snapshot(
     entry = await read_card(async_client, factory, "conversations-by-worker")
 
     assert entry["result"]["rows"] == [["agent", 4], ["runtime", 2]]
+    assert entry["result"]["headline"] == 6
+
+
+async def _another_run_token(async_session, automation) -> str:
+    run = AutomationRun(automation_id=automation.id, status=AutomationRunStatus.RUNNING)
+    async_session.add(run)
+    await async_session.commit()
+    return create_kv_token(
+        "outcome-test-secret-at-least-32-bytes", automation.id, run.id
+    )
+
+
+@pytest.mark.parametrize(
+    ("window", "age"),
+    [
+        ("24h", timedelta(hours=30)),
+        ("7d", timedelta(days=10)),
+        ("all", timedelta(days=90)),
+    ],
+)
+async def test_factory_page_read_shows_a_snapshot_older_than_the_window(
+    async_client, async_session, table_metric_world, window, age
+):
+    from openhands.automation.utils import utcnow
+
+    factory, automation, _run, _token = table_metric_world
+    async_session.add(
+        _stored_value(
+            factory,
+            automation,
+            "active_conversations",
+            utcnow() - age,
+            value_type="json",
+            json_value={"rows": [["agent", 4]]},
+        )
+    )
+    await async_session.commit()
+
+    entry = await read_card(async_client, factory, "active-conversations", window)
+
+    assert entry["result"]["rows"] == [["agent", 4]]
+    assert entry["result"]["total_rows"] == 1
+    assert entry["result"]["snapshot_at"] is not None
+
+
+async def test_factory_page_read_headline_ignores_another_writers_number(
+    async_client, async_session, mock_authenticated_user, table_metric_world
+):
+    factory, _automation, _run, token = table_metric_world
+    other = await make_automation(
+        async_session,
+        mock_authenticated_user,
+        factory=factory,
+        outcome_stream_name="telemetry",
+    )
+    other_token = await _another_run_token(async_session, other)
+
+    await submit(
+        async_client,
+        async_session,
+        other_token,
+        "other-count",
+        value=99,
+        key="conversation_count",
+    )
+    await submit_table(
+        async_client,
+        async_session,
+        token,
+        "own-table",
+        [["agent", 4]],
+        key="conversations_by_worker",
+    )
+
+    entry = await read_card(async_client, factory, "conversations-by-worker")
+
+    assert entry["result"]["rows"] == [["agent", 4]]
+    assert entry["result"].get("headline") is None
+
+
+async def test_factory_page_read_headline_ignores_an_earlier_runs_number(
+    async_client, async_session, table_metric_world
+):
+    factory, automation, _run, first_token = table_metric_world
+    second_token = await _another_run_token(async_session, automation)
+
+    await submit_table(
+        async_client,
+        async_session,
+        first_token,
+        "first-table",
+        [["agent", 4]],
+        key="conversations_by_worker",
+    )
+    await submit(
+        async_client,
+        async_session,
+        first_token,
+        "first-count",
+        value=4,
+        key="conversation_count",
+    )
+    await submit_table(
+        async_client,
+        async_session,
+        second_token,
+        "second-table",
+        [["agent", 7]],
+        key="conversations_by_worker",
+    )
+
+    entry = await read_card(async_client, factory, "conversations-by-worker")
+
+    assert entry["result"]["rows"] == [["agent", 7]]
+    assert entry["result"].get("headline") is None
+
+    await submit(
+        async_client,
+        async_session,
+        second_token,
+        "second-count",
+        value=7,
+        key="conversation_count",
+    )
+
+    entry = await read_card(async_client, factory, "conversations-by-worker")
+
+    assert entry["result"]["headline"] == 7
+
+
+async def test_factory_page_read_headline_reported_by_period_pairs_with_the_run(
+    async_client, async_session, table_metric_world
+):
+    from openhands.automation.utils import utcnow
+
+    factory, _automation, _run, token = table_metric_world
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "conversation_count": {
+            "type": "number",
+            "reporting": "periods",
+            "grain": "week",
+        },
+    }
+    await async_session.commit()
+    year, week, _ = (utcnow() - timedelta(days=10)).isocalendar()
+
+    await submit_table(
+        async_client,
+        async_session,
+        token,
+        "weekly-table",
+        [["agent", 4]],
+        key="conversations_by_worker",
+    )
+    await submit(
+        async_client,
+        async_session,
+        token,
+        None,
+        value=6,
+        key="conversation_count",
+        period=f"{year}-W{week:02d}",
+    )
+
+    entry = await read_card(
+        async_client, factory, "conversations-by-worker", window="24h"
+    )
+
+    assert entry["result"]["rows"] == [["agent", 4]]
     assert entry["result"]["headline"] == 6
 
 

@@ -294,7 +294,7 @@ class TableMetricResult(BaseModel):
     type: Literal["table"] = "table"
     columns: list[TableColumn]
     rows: list[list[Any]]
-    total_rows: int | None = None
+    total_rows: int
     snapshot_at: UtcDatetime | None = None
     headline: float | int | None = None
     window: MetricWindow
@@ -471,34 +471,37 @@ async def _read_table_headline(
     user: AuthenticatedUser,
     factory: FactoryRow,
     card: TableMetricCardDeclaration,
-    window: MetricWindow,
     snapshot: AutomationOutcomeValue | None,
 ) -> float | int | None:
-    if card.query.headline_key is None:
+    if card.query.headline_key is None or snapshot is None:
         return None
+    # The headline is the number written with the snapshot, never the newest one
+    # in the stream: another writer's number, or an earlier run's, would sit
+    # next to rows it does not describe. No window either: a headline reported
+    # by period counts at the start of its period, so it can lie outside the
+    # window its snapshot is in.
     conditions = _stream_conditions(
         _fact_conditions(
             user,
             factory.id,
             key=card.query.headline_key,
-            since=window.since,
-            until=window.until,
+            since=None,
+            until=None,
         ),
         card.query.stream_name,
     )
-    if snapshot is not None:
-        # Prefer the headline written with the snapshot (same writer, same
-        # effective time), so the number and the rows describe the same moment.
-        row = await _latest_outcome_value(
-            session,
+    if snapshot.run_id is not None:
+        conditions.append(AutomationOutcomeValue.run_id == snapshot.run_id)
+    elif snapshot.automation_id is not None:
+        conditions.extend(
             [
-                *conditions,
+                AutomationOutcomeValue.run_id.is_(None),
                 AutomationOutcomeValue.automation_id == snapshot.automation_id,
                 AutomationOutcomeValue.effective_at == snapshot.effective_at,
-            ],
+            ]
         )
-        if row is not None:
-            return row.numeric_value
+    else:
+        return None
     row = await _latest_outcome_value(session, conditions)
     return None if row is None else row.numeric_value
 
@@ -528,7 +531,7 @@ async def _read_table_metric_card(
                 user,
                 factory.id,
                 key=card.query.key,
-                since=window.since,
+                since=None,
                 until=window.until,
             ),
             card.query.stream_name,
@@ -570,7 +573,6 @@ async def _read_table_metric_card(
                 user=user,
                 factory=factory,
                 card=card,
-                window=window,
                 snapshot=row,
             ),
             window=window,
