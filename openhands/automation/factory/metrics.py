@@ -163,6 +163,39 @@ class MetricCardDefaultView(BaseModel):
         default=None, ge=1, le=MAX_TABLE_ROWS, exclude_if=_is_none
     )
 
+    @classmethod
+    def from_placement_view(cls, view: dict[str, Any]) -> MetricCardDefaultView:
+        """Return only the placement fields that affect metric reads."""
+        return cls.model_validate(
+            {name: value for name, value in view.items() if name in cls.model_fields}
+        )
+
+    def with_layer(self, layer: MetricCardDefaultView | None) -> MetricCardDefaultView:
+        """Return this view with a sparse override layer applied."""
+        if layer is None:
+            return self
+        return self.model_copy(update=layer.model_dump(exclude_none=True))
+
+    def unsupported_reason(
+        self, key: str, definition: OutcomeKeyDefinition
+    ) -> str | None:
+        if self.rate_of is not None and (
+            message := _operation_error(key, definition, self.rate_of)
+        ):
+            return message
+        if self.headline == "rate" and definition.kind == "level":
+            return f"A rate headline does not apply to outcome key {key!r}, a level"
+        if (
+            self.group_by not in (None, "none")
+            and definition.grain is not None
+            and Grain(self.group_by).rank < Grain(definition.grain).rank
+        ):
+            return (
+                f"group_by {self.group_by} is finer than the {definition.grain} "
+                f"periods of outcome key {key!r}"
+            )
+        return None
+
 
 class BaseMetricCardDeclaration(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -446,36 +479,6 @@ class Grain(StrEnum):
         return list(Grain).index(self)
 
 
-def _merge_view(
-    view: MetricCardDefaultView, layer: MetricCardDefaultView | None
-) -> MetricCardDefaultView:
-    """A sparse layer replaces only the fields it sets."""
-    if layer is None:
-        return view
-    return view.model_copy(update=layer.model_dump(exclude_none=True))
-
-
-def _view_error(
-    key: str, definition: OutcomeKeyDefinition, view: MetricCardDefaultView
-) -> str | None:
-    if view.rate_of is not None and (
-        message := _operation_error(key, definition, view.rate_of)
-    ):
-        return message
-    if view.headline == "rate" and definition.kind == "level":
-        return f"A rate headline does not apply to outcome key {key!r}, a level"
-    if (
-        view.group_by not in (None, "none")
-        and definition.grain is not None
-        and Grain(view.group_by).rank < Grain(definition.grain).rank
-    ):
-        return (
-            f"group_by {view.group_by} is finer than the {definition.grain} "
-            f"periods of outcome key {key!r}"
-        )
-    return None
-
-
 def _effective_view(
     card: MetricCardDeclaration,
     definition: OutcomeKeyDefinition,
@@ -492,11 +495,11 @@ def _effective_view(
     """
     declared = card.default_view or MetricCardDefaultView()
     key = card.query.key
-    view = _merge_view(_merge_view(declared, saved), preview)
-    if _view_error(key, definition, view) is None:
+    view = declared.with_layer(saved).with_layer(preview)
+    if view.unsupported_reason(key, definition) is None:
         return view
-    view = _merge_view(declared, preview)
-    if message := _view_error(key, definition, view):
+    view = declared.with_layer(preview)
+    if message := view.unsupported_reason(key, definition):
         return CardReadError(code="view_not_supported", message=message)
     return view
 
@@ -520,19 +523,7 @@ def saved_view_error(
     ):
         return None
     definition = OutcomeKeyDefinition.model_validate(factory.outcome_keys[key])
-    return _view_error(key, definition, view)
-
-
-def placed_card_view(view: dict[str, Any]) -> MetricCardDefaultView:
-    """The card view in a placement's view. Placement-only fields (a title) are
-    left out: they do not change what the card reads."""
-    return MetricCardDefaultView.model_validate(
-        {
-            name: value
-            for name, value in view.items()
-            if name in MetricCardDefaultView.model_fields
-        }
-    )
+    return view.unsupported_reason(key, definition)
 
 
 async def _saved_placement_views(
@@ -544,7 +535,9 @@ async def _saved_placement_views(
     for placement in (row.cards if row is not None else None) or []:
         # A view written by another release is left out: the card reads without it.
         with suppress(ValueError):
-            view = placed_card_view(placement.get("view") or {})
+            view = MetricCardDefaultView.from_placement_view(
+                placement.get("view") or {}
+            )
             views[placement.get("placement_id") or placement.get("card_id", "")] = view
     return views
 

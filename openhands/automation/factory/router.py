@@ -21,10 +21,7 @@ from openhands.automation.auth import (
     require_permission,
 )
 from openhands.automation.db import get_session, using_sqlite
-from openhands.automation.factory.metrics import (
-    placed_card_view,
-    saved_view_error,
-)
+from openhands.automation.factory.metrics import MetricCardDefaultView, saved_view_error
 from openhands.automation.factory.spec_protection import (
     assert_direct_automation_edit_allowed,
     assert_direct_factory_edit_allowed,
@@ -411,7 +408,9 @@ def _check_placement_views(factory: FactoryRow, data: FactoryPageUpdate) -> None
     """422 for a placement view with a field its card's key cannot take."""
     errors = []
     for index, placement in enumerate(data.cards or []):
-        view = placed_card_view(placement.view.model_dump(exclude_none=True))
+        view = MetricCardDefaultView.from_placement_view(
+            placement.view.model_dump(exclude_none=True)
+        )
         if message := saved_view_error(factory, placement.card_id, view):
             errors.append(
                 {
