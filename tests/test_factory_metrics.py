@@ -551,3 +551,201 @@ def test_a_declared_and_an_installed_view_use_the_same_size_names(view):
         assert view(size=size).size == size
     with pytest.raises(ValidationError):
         view(size="medium")
+
+
+async def submit_at(client, session, token: str, value: int, ago: timedelta):
+    response = await client.post(
+        SUBMIT,
+        json={
+            "values": [{"key": "merged_prs", "type": "number", "value": value}],
+            "effective_at": (factory_metrics.utcnow() - ago).isoformat(),
+        },
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert response.status_code == 201, response.text
+    await session.commit()
+
+
+@pytest.fixture
+async def windowed_world(async_client, async_session, metric_world):
+    """5 merged PRs two days ago and 2 now: 2 in the last 24h, 7 in 7d."""
+    factory, _automation, _run, token = metric_world
+    await submit_at(async_client, async_session, token, 5, timedelta(days=2))
+    await submit_at(async_client, async_session, token, 2, timedelta(minutes=1))
+    return factory
+
+
+async def read_cards(client, factory, window: str, cards: list[dict]):
+    response = await client.post(
+        reads_url(factory), json={"window": window, "cards": cards}
+    )
+    assert response.status_code == 200, response.text
+    return {entry["card_id"]: entry for entry in response.json()["cards"]}
+
+
+async def save_placements(client, session, factory, cards: list[dict]):
+    page = f"/api/automation/v1/factories/{factory.id}/pages/default"
+    version = (await client.get(page)).json()["version"]
+    response = await client.put(page, json={"cards": cards, "version": version})
+    assert response.status_code == 200, response.text
+    # The test client shares one session and does not commit for the route.
+    await session.commit()
+
+
+def declare_default_view(factory, card_id: str, **view):
+    metadata = dict(factory.spec_metadata)
+    cards = [
+        {**card, "default_view": {**card.get("default_view", {}), **view}}
+        if card["id"] == card_id
+        else card
+        for card in metadata["metrics"]["cards"]
+    ]
+    factory.spec_metadata = {**metadata, "metrics": {"cards": cards}}
+
+
+async def test_card_without_a_window_follows_the_page_window(
+    async_client, windowed_world
+):
+    factory = windowed_world
+
+    day = await read_cards(async_client, factory, "24h", [{"card_id": "merged-prs"}])
+    week = await read_cards(async_client, factory, "7d", [{"card_id": "merged-prs"}])
+
+    assert day["merged-prs"]["result"]["value"] == 2
+    assert day["merged-prs"]["result"]["window"]["label"] == "24h"
+    assert week["merged-prs"]["result"]["value"] == 7
+
+
+async def test_declared_window_wins_over_the_page_window(
+    async_client, async_session, windowed_world
+):
+    factory = windowed_world
+    declare_default_view(factory, "merged-prs", window="24h")
+    await async_session.commit()
+
+    read = await read_cards(async_client, factory, "7d", [{"card_id": "merged-prs"}])
+
+    assert read["merged-prs"]["result"]["value"] == 2
+    assert read["merged-prs"]["result"]["window"]["label"] == "24h"
+
+
+async def test_saved_placement_wins_over_the_declaration(
+    async_client, async_session, windowed_world
+):
+    factory = windowed_world
+    declare_default_view(factory, "merged-prs", window="24h")
+    await async_session.commit()
+    await save_placements(
+        async_client,
+        async_session,
+        factory,
+        [
+            {"card_id": "merged-prs", "view": {"window": "all"}},
+            {"card_id": "reviewed-prs"},
+        ],
+    )
+
+    read = await read_cards(
+        async_client,
+        factory,
+        "24h",
+        [{"card_id": "merged-prs"}, {"card_id": "reviewed-prs"}],
+    )
+
+    assert read["merged-prs"]["result"]["value"] == 7
+    assert read["merged-prs"]["result"]["window"]["label"] == "all"
+    assert read["reviewed-prs"]["result"]["window"]["label"] == "24h"
+
+
+async def test_preview_wins_over_the_saved_placement_and_is_not_saved(
+    async_client, async_session, windowed_world
+):
+    factory = windowed_world
+    await save_placements(
+        async_client,
+        async_session,
+        factory,
+        [{"card_id": "merged-prs", "view": {"window": "24h"}}],
+    )
+
+    preview = await read_cards(
+        async_client,
+        factory,
+        "24h",
+        [{"card_id": "merged-prs", "view": {"window": "7d"}}],
+    )
+    after = await read_cards(async_client, factory, "7d", [{"card_id": "merged-prs"}])
+    page = await async_client.get(
+        f"/api/automation/v1/factories/{factory.id}/pages/default"
+    )
+
+    assert preview["merged-prs"]["result"]["value"] == 7
+    assert after["merged-prs"]["result"]["window"]["label"] == "24h"
+    assert page.json()["cards"] == [
+        {"card_id": "merged-prs", "view": {"window": "24h"}}
+    ]
+
+
+async def test_stale_saved_placement_falls_back_to_the_declaration(
+    async_client, async_session, windowed_world
+):
+    factory = windowed_world
+    await save_placements(
+        async_client,
+        async_session,
+        factory,
+        [{"card_id": "merged-prs", "view": {"window": "24h", "group_by": "hour"}}],
+    )
+    # The key is now reported once a day: hourly buckets no longer fit it.
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "merged_prs": {"type": "number", "reporting": "periods", "grain": "day"},
+    }
+    await async_session.commit()
+
+    read = await read_cards(async_client, factory, "7d", [{"card_id": "merged-prs"}])
+
+    assert read["merged-prs"].get("error") is None
+    assert read["merged-prs"]["result"]["window"]["label"] == "7d"
+
+
+async def test_a_preview_that_does_not_fit_is_an_error_for_that_card_only(
+    async_client, windowed_world
+):
+    factory = windowed_world
+
+    read = await read_cards(
+        async_client,
+        factory,
+        "7d",
+        [
+            {"card_id": "merged-prs", "view": {"rate_of": "last"}},
+            {"card_id": "reviewed-prs"},
+        ],
+    )
+
+    assert read["merged-prs"]["error"]["code"] == "view_not_supported"
+    assert read["reviewed-prs"].get("error") is None
+
+
+def test_stream_notices_a_window_change_with_the_same_number():
+    now = factory_metrics.utcnow()
+
+    def entry(label: str, until):
+        return factory_metrics.FactoryPageCardRead(
+            card_id="merged-prs",
+            as_of=until,
+            result=factory_metrics.ScalarMetricResult(
+                value=2,
+                count=2,
+                window=factory_metrics.MetricWindow(
+                    label=label, since=None, until=until
+                ),
+            ),
+        )
+
+    fingerprint = factory_metrics._card_change_fingerprint
+    assert fingerprint(entry("7d", now)) == fingerprint(
+        entry("7d", now + timedelta(seconds=5))
+    )
+    assert fingerprint(entry("7d", now)) != fingerprint(entry("24h", now))

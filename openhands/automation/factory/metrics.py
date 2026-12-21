@@ -23,6 +23,7 @@ from openhands.automation.models import (
     Automation,
     AutomationOutcomeValue,
     Factory as FactoryRow,
+    FactoryPage,
 )
 from openhands.automation.outcome_aggregation import Aggregate, aggregate_total
 from openhands.automation.outcome_key_registry import unsupported_outcome_key_reason
@@ -197,6 +198,9 @@ class FactoryPageCardReadRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     card_id: str = Field(..., min_length=1, max_length=64, pattern=CARD_ID_PATTERN)
+    # An unsaved preview: the settings someone is trying before saving. It wins
+    # over the saved placement and the declaration, and is never stored.
+    view: MetricCardDefaultView | None = None
 
 
 class FactoryPageReadsRequest(BaseModel):
@@ -235,8 +239,7 @@ class FactoryPageReadsResponse(BaseModel):
     cards: list[FactoryPageCardRead]
 
 
-def _resolve_window(label: str) -> MetricWindow:
-    until = utcnow()
+def _resolve_window(label: str, until: UtcDatetime) -> MetricWindow:
     since = {
         "24h": until - timedelta(hours=24),
         "7d": until - timedelta(days=7),
@@ -286,13 +289,90 @@ def _operation_error(
     return None
 
 
+_GRAIN_ORDER = {"hour": 0, "day": 1, "week": 2, "month": 3}
+
+
+def _merge_view(
+    view: MetricCardDefaultView, layer: MetricCardDefaultView | None
+) -> MetricCardDefaultView:
+    """A sparse layer replaces only the fields it sets."""
+    if layer is None:
+        return view
+    return view.model_copy(update=layer.model_dump(exclude_none=True))
+
+
+def _view_error(
+    key: str, definition: OutcomeKeyDefinition, view: MetricCardDefaultView
+) -> str | None:
+    if view.rate_of is not None and (
+        message := _operation_error(key, definition, view.rate_of)
+    ):
+        return message
+    if view.headline == "rate" and definition.kind == "level":
+        return f"A rate headline does not apply to outcome key {key!r}, a level"
+    if (
+        view.group_by not in (None, "none")
+        and definition.grain is not None
+        and _GRAIN_ORDER[view.group_by] < _GRAIN_ORDER[definition.grain]
+    ):
+        return (
+            f"group_by {view.group_by} is finer than the {definition.grain} "
+            f"periods of outcome key {key!r}"
+        )
+    return None
+
+
+def _effective_view(
+    card: MetricCardDeclaration,
+    definition: OutcomeKeyDefinition,
+    saved: MetricCardDefaultView | None,
+    preview: MetricCardDefaultView | None,
+) -> MetricCardDefaultView | CardReadError:
+    """Declaration default, then the saved placement, then the preview.
+
+    A saved placement that no longer fits the card (the key changed since it was
+    saved) is left out, so the card falls back to its declaration. A preview that
+    does not fit, or a declaration that no longer fits its key, is an error for
+    this card only.
+    """
+    view = card.default_view or MetricCardDefaultView()
+    key = card.query.key
+    if message := _view_error(key, definition, view):
+        return CardReadError(code="view_not_supported", message=message)
+    with_saved = _merge_view(view, saved)
+    if _view_error(key, definition, with_saved) is None:
+        view = with_saved
+    view = _merge_view(view, preview)
+    if message := _view_error(key, definition, view):
+        return CardReadError(code="view_not_supported", message=message)
+    return view
+
+
+async def _saved_placement_views(
+    session: AsyncSession, factory_id: uuid.UUID
+) -> dict[str, MetricCardDefaultView]:
+    """The `view` of each card placed on the saved default page."""
+    row = await session.get(FactoryPage, (factory_id, "default"))
+    views: dict[str, MetricCardDefaultView] = {}
+    for placement in (row.cards if row is not None else None) or []:
+        try:
+            view = MetricCardDefaultView.model_validate(placement.get("view") or {})
+        except ValueError:
+            continue  # written by another release: read the card without it
+        views.setdefault(placement.get("card_id", ""), view)
+    return views
+
+
 async def _read_metric_card(
     *,
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
     card: MetricCardDeclaration,
-    window: MetricWindow,
+    page_window: str,
+    until: UtcDatetime,
+    saved: MetricCardDefaultView | None,
+    preview: MetricCardDefaultView | None,
 ) -> FactoryPageCardRead:
     as_of = utcnow()
     if reason := unsupported_outcome_key_reason(factory, card.query.key):
@@ -322,6 +402,11 @@ async def _read_metric_card(
             as_of=as_of,
             error=CardReadError(code="operation_not_supported", message=message),
         )
+    view = _effective_view(card, supported, saved, preview)
+    if isinstance(view, CardReadError):
+        return FactoryPageCardRead(card_id=card.id, as_of=as_of, error=view)
+    # A card with no window of its own follows the page.
+    window = _resolve_window(view.window or page_window, until)
     aggregate: Aggregate = await aggregate_total(
         session,
         _fact_conditions(
@@ -380,7 +465,8 @@ async def read_factory_page_cards(
                 for item in body.cards
             ]
         )
-    window = _resolve_window(body.window)
+    until = utcnow()
+    saved = await _saved_placement_views(session, factory.id)
     entries: list[FactoryPageCardRead] = []
     for item in body.cards:
         card = cards.get(item.card_id)
@@ -402,7 +488,10 @@ async def read_factory_page_cards(
                 user=user,
                 factory=factory,
                 card=card,
-                window=window,
+                page_window=body.window,
+                until=until,
+                saved=saved.get(card.id),
+                preview=item.view,
             )
         )
     return FactoryPageReadsResponse(cards=entries)
@@ -445,7 +534,9 @@ def _card_change_fingerprint(entry: FactoryPageCardRead) -> str:
     payload.pop("as_of", None)
     result = payload.get("result")
     if isinstance(result, dict):
-        result.pop("window", None)
+        # Keep the label: a card's window can change while the stream is open
+        # (a saved placement), and the number may happen to stay the same.
+        result["window"] = result["window"]["label"]
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
