@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.models import AutomationOutcomeValue
 from openhands.automation.outcome_values import OutcomeAggregation, OutcomeReporting
-from openhands.automation.utils.time import UtcDatetime
+from openhands.automation.utils.time import UtcDatetime, ensure_utc
 
 
 OutcomeGroupBy = Literal["hour", "day", "week", "month"]
@@ -183,6 +183,21 @@ def _operation_value(facts: Subquery, operation: OutcomeAggregation) -> ColumnEl
     ](numeric)
 
 
+async def earliest_fact_time(
+    session: AsyncSession,
+    conditions: Sequence[ColumnElement[bool]],
+    reporting: OutcomeReporting = "events",
+    stream_name: str | None = None,
+) -> datetime | None:
+    """When the first fact matching ``conditions`` counts at. ``None`` with no
+    facts. For a window with no lower bound, a time series anchors its first
+    bucket here instead of generating buckets back to year zero."""
+    facts = effective_facts(conditions, reporting, stream_name)
+    row = await session.execute(select(func.min(facts.c.at)).select_from(facts))
+    earliest = row.scalar_one()
+    return ensure_utc(earliest) if earliest is not None else None
+
+
 async def aggregate_total(
     session: AsyncSession,
     conditions: Sequence[ColumnElement[bool]],
@@ -248,3 +263,25 @@ async def aggregate_points(
         PointAggregate(time=_bucket_start(label, group_by), value=value, count=count)
         for label, value, count in rows
     ]
+
+
+async def reported_periods(
+    session: AsyncSession,
+    conditions: Sequence[ColumnElement[bool]],
+    group_by: OutcomeGroupBy,
+    stream_name: str | None = None,
+) -> dict[datetime, int]:
+    """How many distinct periods of a key reported by period have a report in
+    each bucket. Buckets with none are left out.
+
+    Not the bucket's fact count: several automations or sets of dimensions
+    reporting the same period still cover one period.
+    """
+    facts = effective_facts(conditions, "periods", stream_name)
+    bucket = _bucket(facts.c.at, group_by, session.get_bind().dialect.name)
+    rows = await session.execute(
+        select(bucket.label("bucket"), func.count(func.distinct(facts.c.at)))
+        .select_from(facts)
+        .group_by(bucket)
+    )
+    return {_bucket_start(label, group_by): count for label, count in rows}

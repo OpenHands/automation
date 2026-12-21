@@ -9,8 +9,8 @@ import uuid
 from collections import Counter
 from collections.abc import Iterable
 from contextlib import suppress
-from datetime import timedelta
-from enum import StrEnum
+from dataclasses import asdict
+from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -28,12 +28,27 @@ from openhands.automation.models import (
     Factory as FactoryRow,
     FactoryPage,
 )
-from openhands.automation.outcome_aggregation import Aggregate, aggregate_total
+from openhands.automation.outcome_aggregation import (
+    Aggregate,
+    aggregate_points,
+    aggregate_total,
+    earliest_fact_time,
+    reported_periods,
+)
 from openhands.automation.outcome_key_registry import unsupported_outcome_key_reason
 from openhands.automation.outcome_shapes import (
     MAX_TABLE_ROWS,
     TableColumn,
     validate_table_value,
+)
+from openhands.automation.outcome_timeseries import (
+    MAX_TIME_SERIES_POINTS,
+    TimeSeriesGroupBy,
+    cap_bucket_since,
+    fill_events_points,
+    fill_periods_points,
+    generate_bucket_starts,
+    group_by_finer_than_grain,
 )
 from openhands.automation.outcome_values import (
     CURRENT_OUTCOME_CONTRACT,
@@ -188,7 +203,7 @@ class MetricCardDefaultView(BaseModel):
         if (
             self.group_by not in (None, "none")
             and definition.grain is not None
-            and Grain(self.group_by).rank < Grain(definition.grain).rank
+            and group_by_finer_than_grain(self.group_by, definition.grain)
         ):
             return (
                 f"group_by {self.group_by} is finer than the {definition.grain} "
@@ -352,6 +367,24 @@ class ScalarMetricResult(BaseModel):
     window: MetricWindow
 
 
+class TimeSeriesMetricPoint(BaseModel):
+    time: UtcDatetime
+    value: float | int | None
+    count: int
+    state: Literal["complete", "partial", "missing"]
+    # Only for a key reported by period: how many of the bucket's periods
+    # have a report, out of how many the calendar expects.
+    reported: int | None = None
+    expected: int | None = None
+
+
+class TimeSeriesMetricResult(BaseModel):
+    type: Literal["time_series"] = "time_series"
+    group_by: TimeSeriesGroupBy
+    window: MetricWindow
+    points: list[TimeSeriesMetricPoint]
+
+
 class TableMetricResult(BaseModel):
     type: Literal["table"] = "table"
     columns: list[TableColumn]
@@ -371,7 +404,13 @@ class FactoryPageCardRead(BaseModel):
     placement_id: str
     card_id: str
     as_of: UtcDatetime
-    result: ScalarMetricResult | TableMetricResult | None = None
+    result: (
+        Annotated[
+            ScalarMetricResult | TimeSeriesMetricResult | TableMetricResult,
+            Field(discriminator="type"),
+        ]
+        | None
+    ) = None
     error: CardReadError | None = None
 
 
@@ -466,17 +505,74 @@ def _outcome_key_read_error(
     return None
 
 
-class Grain(StrEnum):
-    """Bucket and period sizes, finest first."""
+async def _read_time_series_card(
+    *,
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    card: ScalarMetricCardDeclaration,
+    supported: OutcomeKeyDefinition,
+    window: MetricWindow,
+    group_by: TimeSeriesGroupBy,
+) -> TimeSeriesMetricResult:
+    def conditions(since: datetime | None) -> list[ColumnElement[bool]]:
+        return _fact_conditions(
+            user, factory.id, key=card.query.key, since=since, until=window.until
+        )
 
-    HOUR = "hour"
-    DAY = "day"
-    WEEK = "week"
-    MONTH = "month"
-
-    @property
-    def rank(self) -> int:
-        return list(Grain).index(self)
+    stream_name = card.query.stream_name
+    since = window.since
+    if since is None:
+        # `all` has no lower bound to generate buckets from; anchor on the
+        # first fact instead of walking buckets back to year zero.
+        since = await earliest_fact_time(
+            session, conditions(None), supported.reporting, stream_name
+        )
+    if since is not None:
+        since = cap_bucket_since(since, window.until, group_by)
+    bucket_starts = (
+        generate_bucket_starts(since, window.until, group_by)[-MAX_TIME_SERIES_POINTS:]
+        if since is not None
+        else []
+    )
+    if not bucket_starts:
+        return TimeSeriesMetricResult(group_by=group_by, window=window, points=[])
+    # Read whole buckets: a rolling window starts mid-bucket, and a periods
+    # key's facts count at their period's start, before that cut.
+    covered = window.model_copy(update={"since": bucket_starts[0]})
+    bucket_conditions = conditions(covered.since)
+    reports = await aggregate_points(
+        session,
+        bucket_conditions,
+        card.query.operation,
+        group_by,
+        supported.reporting,
+        stream_name,
+    )
+    if supported.reporting == "periods":
+        # OutcomeKeyDefinition requires a grain on a key reported by period.
+        assert supported.grain is not None
+        points = fill_periods_points(
+            bucket_starts,
+            reports,
+            await reported_periods(session, bucket_conditions, group_by, stream_name),
+            now=window.until,
+            group_by=group_by,
+            grain=supported.grain,
+        )
+    else:
+        points = fill_events_points(
+            bucket_starts,
+            reports,
+            now=window.until,
+            group_by=group_by,
+            operation=card.query.operation,
+        )
+    return TimeSeriesMetricResult(
+        group_by=group_by,
+        window=covered,
+        points=[TimeSeriesMetricPoint(**asdict(point)) for point in points],
+    )
 
 
 def _effective_view(
@@ -576,6 +672,7 @@ async def _read_scalar_metric_card(
     placement_id: str,
     window: MetricWindow,
     as_of: UtcDatetime,
+    view: MetricCardDefaultView,
 ) -> FactoryPageCardRead:
     supported = OutcomeKeyDefinition.model_validate(
         factory.outcome_keys[card.query.key]
@@ -588,27 +685,44 @@ async def _read_scalar_metric_card(
             code="operation_not_supported",
             message=message,
         )
-    aggregate: Aggregate = await aggregate_total(
-        session,
-        _fact_conditions(
-            user,
-            factory.id,
-            key=card.query.key,
-            since=window.since,
-            until=window.until,
-        ),
-        card.query.operation,
-        supported.reporting,
-        card.query.stream_name,
-    )
+    if view.group_by is None or view.group_by == "none":
+        aggregate: Aggregate = await aggregate_total(
+            session,
+            _fact_conditions(
+                user,
+                factory.id,
+                key=card.query.key,
+                since=window.since,
+                until=window.until,
+            ),
+            card.query.operation,
+            supported.reporting,
+            card.query.stream_name,
+        )
+        return FactoryPageCardRead(
+            placement_id=placement_id,
+            card_id=card.id,
+            as_of=as_of,
+            result=ScalarMetricResult(
+                value=aggregate.value,
+                count=aggregate.count,
+                window=window,
+            ),
+        )
+    # _effective_view already refused a group_by finer than the key's grain.
+    group_by: TimeSeriesGroupBy = view.group_by
     return FactoryPageCardRead(
         placement_id=placement_id,
         card_id=card.id,
         as_of=as_of,
-        result=ScalarMetricResult(
-            value=aggregate.value,
-            count=aggregate.count,
+        result=await _read_time_series_card(
+            session=session,
+            user=user,
+            factory=factory,
+            card=card,
+            supported=supported,
             window=window,
+            group_by=group_by,
         ),
     )
 
@@ -776,6 +890,7 @@ async def _read_metric_card(
         placement_id=placement_id,
         window=window,
         as_of=as_of,
+        view=view,
     )
 
 
