@@ -889,8 +889,8 @@ also checks the version before syncing. Check `uv --version` before direct
 
 ## SDK dependency compatibility
 
-- `pyproject.toml` pins SDK/workspace 1.66.0 and declares LiteLLM
-  `>=1.108.3,<1.113`; `uv.lock` currently resolves LiteLLM 1.108.12. Check
+- `pyproject.toml` pins SDK/workspace 1.73.1 and declares LiteLLM
+  `>=1.108.3,<1.114`; `uv.lock` currently resolves LiteLLM 1.108.12. Check
   the SDK's constraints when updating these dependencies, and keep the security
   floor `filelock>=4.2.1` when resolving.
 - The lockfile currently resolves Pydantic 2.14.4. Use pyright >=1.1.414
