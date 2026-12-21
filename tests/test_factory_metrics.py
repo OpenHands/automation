@@ -17,6 +17,7 @@ from openhands.automation.models import (
     AutomationRunStatus,
     Base,
     Factory,
+    FactoryPage,
 )
 from openhands.automation.schemas import FactoryMetricCardDefaultView
 from openhands.automation.utils.kv import create_kv_token
@@ -673,6 +674,34 @@ async def test_each_layer_of_the_view_wins_over_the_ones_before_it(
     assert read["merged-prs"]["result"]["value"] == value
     # A card with no window of its own still follows the page.
     assert read["reviewed-prs"]["result"]["window"]["label"] == page
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({"title": "All merged"}, id="title"),
+        pytest.param({"title": "All merged", "pinned": True}, id="unknown-field"),
+    ],
+)
+async def test_a_saved_view_keeps_its_window_next_to_placement_only_fields(
+    async_client, async_session, windowed_world, extra
+):
+    # A newer service saves fields such as a card's title with the placement.
+    factory = windowed_world
+    async_session.add(
+        FactoryPage(
+            factory_id=factory.id,
+            page_id="default",
+            version=1,
+            cards=[{"card_id": "merged-prs", "view": {"window": "all", **extra}}],
+        )
+    )
+    await async_session.commit()
+
+    read = await read_cards(async_client, factory, "24h", [{"card_id": "merged-prs"}])
+
+    assert read["merged-prs"]["result"]["window"]["label"] == "all"
+    assert read["merged-prs"]["result"]["value"] == 7
 
 
 async def test_a_preview_is_not_saved(async_client, async_session, windowed_world):

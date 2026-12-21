@@ -381,6 +381,18 @@ def saved_view_error(
     return _view_error(key, definition, view)
 
 
+def placed_card_view(view: dict[str, Any]) -> MetricCardDefaultView:
+    """The card view in a placement's view. Placement-only fields (a title) are
+    left out: they do not change what the card reads."""
+    return MetricCardDefaultView.model_validate(
+        {
+            name: value
+            for name, value in view.items()
+            if name in MetricCardDefaultView.model_fields
+        }
+    )
+
+
 async def _saved_placement_views(
     session: AsyncSession, factory_id: uuid.UUID
 ) -> dict[str, MetricCardDefaultView]:
@@ -390,7 +402,7 @@ async def _saved_placement_views(
     for placement in (row.cards if row is not None else None) or []:
         # A view written by another release is left out: the card reads without it.
         with suppress(ValueError):
-            view = MetricCardDefaultView.model_validate(placement.get("view") or {})
+            view = placed_card_view(placement.get("view") or {})
             views.setdefault(placement.get("card_id", ""), view)
     return views
 
