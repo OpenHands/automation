@@ -1,6 +1,7 @@
 """Factory metric card JSON and SSE reads."""
 
 import asyncio
+import copy
 import uuid
 from collections.abc import AsyncGenerator
 from datetime import timedelta
@@ -464,6 +465,26 @@ def test_card_change_fingerprint_changes_with_window_label():
         entry("7d").model_copy(update={"as_of": until + timedelta(seconds=5)})
     )
     assert same != factory_metrics._card_change_fingerprint(entry("24h"))
+
+
+@pytest.mark.parametrize("stored_in", ["default_view", "view_overrides"])
+async def test_stored_unknown_window_label_is_a_card_error_not_a_500(
+    async_client, async_session, metric_world, stored_in
+):
+    factory, *_ = metric_world
+    metadata = copy.deepcopy(factory.spec_metadata)
+    if stored_in == "default_view":
+        metadata["metrics"]["cards"][0]["default_view"]["window"] = "1y"
+    else:
+        metadata["metric_view_overrides"] = {"cards": {"merged-prs": {"window": "1y"}}}
+    factory.spec_metadata = metadata
+    await async_session.commit()
+
+    entry = await read_card(async_client, factory)
+
+    assert entry["result"] is None
+    assert entry["error"]["code"] == "metrics_declaration_invalid"
+    assert "1y" in entry["error"]["message"]
 
 
 async def test_factory_metric_view_overrides_reject_unknown_metric(
