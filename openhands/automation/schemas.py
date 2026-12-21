@@ -1894,6 +1894,10 @@ class FactoryPagePlacement(BaseModel):
         default_factory=FactoryMetricCardDefaultView
     )
 
+    @property
+    def key(self) -> str:
+        return self.placement_id or self.card_id
+
 
 class FactoryPageUpdate(BaseModel):
     """The whole layout, in order. ``cards: null`` goes back to the default."""
@@ -1913,7 +1917,7 @@ class FactoryPageUpdate(BaseModel):
     def each_placement_once(
         cls, value: list[FactoryPagePlacement] | None
     ) -> list[FactoryPagePlacement] | None:
-        ids = [card.placement_id or card.card_id for card in value or []]
+        ids = [card.key for card in value or []]
         if len(ids) != len(set(ids)):
             raise ValueError("a placement id can be used only once on a page")
         return value
