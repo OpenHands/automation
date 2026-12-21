@@ -182,6 +182,33 @@ class FactoryPage(Base):
     )
 
 
+class FactoryPageCardOptions(Base):
+    """The settings someone changed on one placement of a card on a factory page.
+
+    A placement is known by its ``placement_id``, or by its ``card_id`` when the
+    layout gave it none. ``options`` holds only what was changed, and a placement
+    nobody changed has no row.
+    """
+
+    __tablename__ = "factory_page_card_options"
+
+    factory_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("factories.id", ondelete="CASCADE"), primary_key=True
+    )
+    page_id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    placement_id: Mapped[str] = mapped_column(String(73), primary_key=True)
+    # Kept so a card a spec update removed can take its options with it.
+    card_id: Mapped[str] = mapped_column(String(73), nullable=False)
+    options: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utcnow,
+        server_default=text("CURRENT_TIMESTAMP"),
+        onupdate=utcnow,
+        nullable=False,
+    )
+
+
 class Automation(Base):
     """An automation definition: what to run and when to trigger it."""
 

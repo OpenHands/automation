@@ -1,0 +1,570 @@
+"""Per-placement card options: sparse, and kept in step with the layout."""
+
+import asyncio
+import uuid
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from openhands.automation.app import app
+from openhands.automation.auth import authenticate_request, create_http_client
+from openhands.automation.models import Factory, FactoryPageCardOptions
+
+
+TEST_ORG_ID = uuid.UUID("87654321-4321-8765-4321-876543218765")
+FACTORIES = "/api/automation/v1/factories"
+
+
+def _card(card_id: str, key: str, **extra) -> dict:
+    return {
+        "id": card_id,
+        "type": "metric",
+        "title": card_id,
+        "query": {"key": key, "stream_name": "code-review", "operation": "sum"},
+        **extra,
+    }
+
+
+SPEC_METADATA = {
+    "kind": "factory_spec",
+    "identifier": "options-factory",
+    "factory_plugin": {"source": "github:OpenHands/extensions"},
+    "inputs": {},
+    "manifest": {"name": "Options factory"},
+    "automations": [],
+    "metrics": {
+        "cards": [
+            _card("merged-prs", "merged_prs"),
+            _card("reviewed-prs", "reviewed_prs"),
+            _card("queue-depth", "queue_depth"),
+        ]
+    },
+}
+OUTCOME_KEYS = {
+    "merged_prs": {"type": "number"},
+    "reviewed_prs": {"type": "number"},
+    "queue_depth": {"type": "number", "kind": "level"},
+}
+
+
+@pytest.fixture
+async def async_engine(dual_db_production_engine):
+    return dual_db_production_engine
+
+
+async def _factory(session, **extra) -> Factory:
+    factory = Factory(
+        org_id=TEST_ORG_ID,
+        name="F",
+        outcome_keys=OUTCOME_KEYS,
+        spec_metadata=SPEC_METADATA,
+        **extra,
+    )
+    session.add(factory)
+    await session.commit()
+    return factory
+
+
+def _urls(factory: Factory) -> tuple[str, str]:
+    base = f"{FACTORIES}/{factory.id}/pages/default"
+    return base, f"{base}/card-options"
+
+
+async def _put_layout(client, page: str, cards: list[dict], version: int) -> None:
+    saved = await client.put(page, json={"cards": cards, "version": version})
+    assert saved.status_code == 200, saved.text
+
+
+async def _rows(session) -> dict[str, dict]:
+    session.expire_all()
+    rows = await session.scalars(select(FactoryPageCardOptions))
+    return {row.placement_id: row.options for row in rows}
+
+
+async def _listed(client, options: str) -> dict[str, dict]:
+    listed = await client.get(options)
+    assert listed.status_code == 200, listed.text
+    return {item["placement_id"]: item["options"] for item in listed.json()["options"]}
+
+
+TWO_PLACEMENTS = [
+    {"card_id": "merged-prs", "placement_id": "total", "view": {}},
+    {"card_id": "merged-prs", "placement_id": "bars", "view": {}},
+]
+
+
+async def test_two_placements_of_one_card_keep_their_own_options(
+    async_client, async_session
+):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+
+    total = await async_client.patch(
+        f"{options}/total", json={"options": {"window": "7d", "headline": "last"}}
+    )
+    bars = await async_client.patch(
+        f"{options}/bars", json={"options": {"window": "30d", "group_by": "day"}}
+    )
+
+    assert total.status_code == bars.status_code == 200, (total.text, bars.text)
+    assert total.json() == {
+        "placement_id": "total",
+        "card_id": "merged-prs",
+        "options": {"window": "7d", "headline": "last"},
+    }
+    assert await _listed(async_client, options) == {
+        "total": {"window": "7d", "headline": "last"},
+        "bars": {"window": "30d", "group_by": "day"},
+    }
+
+
+async def test_nothing_is_stored_until_someone_changes_something(
+    async_client, async_session
+):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+
+    assert await _listed(async_client, options) == {}
+    assert await _rows(async_session) == {}
+
+    noop = await async_client.patch(f"{options}/total", json={"options": {}})
+    assert noop.status_code == 200 and noop.json()["options"] == {}
+    assert await _rows(async_session) == {}
+
+
+async def test_a_patch_changes_only_the_fields_it_names(async_client, async_session):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+    await async_client.patch(
+        f"{options}/total", json={"options": {"window": "7d", "headline": "last"}}
+    )
+
+    patched = await async_client.patch(
+        f"{options}/total", json={"options": {"window": "30d"}}
+    )
+
+    assert patched.json()["options"] == {"window": "30d", "headline": "last"}
+
+
+async def test_a_null_field_goes_back_to_the_declaration_and_the_last_one_drops_the_row(
+    async_client, async_session
+):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+    await async_client.patch(
+        f"{options}/total", json={"options": {"window": "7d", "headline": "last"}}
+    )
+
+    cleared = await async_client.patch(
+        f"{options}/total", json={"options": {"window": None}}
+    )
+    assert cleared.json()["options"] == {"headline": "last"}
+    assert await _rows(async_session) == {"total": {"headline": "last"}}
+
+    emptied = await async_client.patch(
+        f"{options}/total", json={"options": {"headline": None}}
+    )
+    assert emptied.json()["options"] == {}
+    assert await _rows(async_session) == {}
+
+
+async def test_reset_removes_one_placement_and_leaves_the_other(
+    async_client, async_session
+):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+    for placement, window in (("total", "7d"), ("bars", "30d")):
+        await async_client.patch(
+            f"{options}/{placement}", json={"options": {"window": window}}
+        )
+
+    assert (await async_client.delete(f"{options}/total")).status_code == 204
+    assert (await async_client.delete(f"{options}/total")).status_code == 204
+
+    assert await _listed(async_client, options) == {"bars": {"window": "30d"}}
+
+
+async def test_a_placement_saved_without_an_id_is_known_by_its_card_id(
+    async_client, async_session
+):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(
+        async_client, page, [{"card_id": "merged-prs", "view": {"size": "large"}}], 0
+    )
+
+    saved = await async_client.patch(
+        f"{options}/merged-prs", json={"options": {"window": "24h"}}
+    )
+
+    assert saved.status_code == 200, saved.text
+    assert await _listed(async_client, options) == {"merged-prs": {"window": "24h"}}
+
+
+async def test_a_page_nobody_arranged_takes_options_by_card_id(
+    async_client, async_session
+):
+    _page, options = _urls(await _factory(async_session))
+
+    saved = await async_client.patch(
+        f"{options}/reviewed-prs", json={"options": {"chart": "none"}}
+    )
+
+    assert saved.status_code == 200, saved.text
+
+
+async def test_a_platform_card_can_have_options(async_client, async_session):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, [{"card_id": "platform:runs"}], 0)
+
+    saved = await async_client.patch(
+        f"{options}/platform:runs", json={"options": {"window": "7d"}}
+    )
+
+    assert saved.status_code == 200, saved.text
+
+
+async def test_a_placement_not_on_the_page_is_404(async_client, async_session):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+
+    for placement in ("missing", "merged-prs"):
+        refused = await async_client.patch(
+            f"{options}/{placement}", json={"options": {"window": "7d"}}
+        )
+        assert refused.status_code == 404, refused.text
+    assert await _rows(async_session) == {}
+
+
+async def test_a_card_the_factory_does_not_declare_is_404(async_client, async_session):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, [{"card_id": "gone-card"}], 0)
+
+    refused = await async_client.patch(
+        f"{options}/gone-card", json={"options": {"window": "7d"}}
+    )
+
+    assert refused.status_code == 404, refused.text
+
+
+async def test_unknown_factory_is_404(async_client):
+    options = f"{FACTORIES}/{uuid.uuid4()}/pages/default/card-options"
+    assert (await async_client.get(options)).status_code == 404
+    assert (
+        await async_client.patch(f"{options}/a", json={"options": {}})
+    ).status_code == 404
+    assert (await async_client.delete(f"{options}/a")).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param({"options": {"size": "large"}}, id="size belongs to the layout"),
+        pytest.param({"options": {"window": "1y"}}, id="unknown window"),
+        pytest.param({"options": {"colour": "red"}}, id="unknown field"),
+        pytest.param({"options": {}, "version": 1}, id="unknown top-level field"),
+        pytest.param({}, id="no options"),
+    ],
+)
+async def test_invalid_options_are_422(async_client, async_session, body):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+
+    refused = await async_client.patch(f"{options}/total", json=body)
+
+    assert refused.status_code == 422, refused.text
+    assert await _rows(async_session) == {}
+
+
+async def test_options_its_outcome_key_cannot_take_are_422(async_client, async_session):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(
+        async_client,
+        page,
+        [
+            {"card_id": "merged-prs"},
+            {"card_id": "queue-depth"},
+        ],
+        0,
+    )
+
+    level_rate = await async_client.patch(
+        f"{options}/queue-depth", json={"options": {"headline": "rate"}}
+    )
+    flow_last = await async_client.patch(
+        f"{options}/merged-prs", json={"options": {"rate_of": "last"}}
+    )
+
+    assert level_rate.status_code == flow_last.status_code == 422
+    assert level_rate.json()["detail"][0]["type"] == "view_not_supported"
+    assert "does not apply" in flow_last.json()["detail"][0]["msg"]
+    assert await _rows(async_session) == {}
+
+
+async def test_the_merged_options_are_what_is_checked(async_client, async_session):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, [{"card_id": "queue-depth"}], 0)
+    await async_client.patch(
+        f"{options}/queue-depth", json={"options": {"headline": "last"}}
+    )
+
+    # Setting `rate` is refused, and clearing it in the same call changes nothing.
+    refused = await async_client.patch(
+        f"{options}/queue-depth", json={"options": {"headline": "rate"}}
+    )
+    assert refused.status_code == 422
+    assert await _rows(async_session) == {"queue-depth": {"headline": "last"}}
+
+
+async def test_who_may_read_and_write(readonly_client, async_session):
+    page, options = _urls(await _factory(async_session))
+    for placement in ("total", "bars"):
+        async_session.add(
+            FactoryPageCardOptions(
+                factory_id=uuid.UUID(page.split("/")[-3]),
+                page_id="default",
+                placement_id=placement,
+                card_id="merged-prs",
+                options={"window": "7d"},
+            )
+        )
+    await async_session.commit()
+
+    assert (await readonly_client.get(options)).status_code == 200
+    assert (
+        await readonly_client.patch(f"{options}/total", json={"options": {}})
+    ).status_code == 403
+    assert (await readonly_client.delete(f"{options}/total")).status_code == 403
+
+
+async def test_another_orgs_factory_is_404(async_client, async_session):
+    other = Factory(org_id=uuid.uuid4(), name="Other")
+    async_session.add(other)
+    await async_session.commit()
+    options = f"{FACTORIES}/{other.id}/pages/default/card-options"
+
+    assert (await async_client.get(options)).status_code == 404
+    assert (
+        await async_client.patch(f"{options}/a", json={"options": {}})
+    ).status_code == 404
+
+
+# --- A layout save and a spec update keep the options in step ---
+
+
+async def test_removing_a_placement_from_the_layout_deletes_its_options(
+    async_client, async_session
+):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+    for placement, window in (("total", "7d"), ("bars", "30d")):
+        await async_client.patch(
+            f"{options}/{placement}", json={"options": {"window": window}}
+        )
+
+    await _put_layout(async_client, page, TWO_PLACEMENTS[:1], 1)
+
+    assert await _rows(async_session) == {"total": {"window": "7d"}}
+    # Placing it again starts from the declaration, not from the old options.
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 2)
+    assert await _listed(async_client, options) == {"total": {"window": "7d"}}
+
+
+async def test_reordering_or_resizing_keeps_the_options(async_client, async_session):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+    await async_client.patch(f"{options}/bars", json={"options": {"window": "30d"}})
+
+    resized = [
+        {**TWO_PLACEMENTS[1], "view": {"size": "large"}},
+        TWO_PLACEMENTS[0],
+    ]
+    await _put_layout(async_client, page, resized, 1)
+
+    assert await _rows(async_session) == {"bars": {"window": "30d"}}
+
+
+async def test_a_placement_id_reused_for_another_card_loses_its_options(
+    async_client, async_session
+):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+    await async_client.patch(f"{options}/bars", json={"options": {"window": "30d"}})
+
+    await _put_layout(
+        async_client, page, [{"card_id": "reviewed-prs", "placement_id": "bars"}], 1
+    )
+
+    assert await _rows(async_session) == {}
+
+
+async def test_resetting_the_layout_to_the_default_deletes_options_of_named_placements(
+    async_client, async_session
+):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(
+        async_client,
+        page,
+        [*TWO_PLACEMENTS, {"card_id": "reviewed-prs"}],
+        0,
+    )
+    for placement in ("total", "reviewed-prs"):
+        await async_client.patch(
+            f"{options}/{placement}", json={"options": {"window": "7d"}}
+        )
+
+    await _put_layout_null(async_client, page, 1)
+
+    # The default layout knows placements by card id: "total" is gone,
+    # "reviewed-prs" is the same placement as before.
+    assert await _rows(async_session) == {"reviewed-prs": {"window": "7d"}}
+
+
+async def _put_layout_null(client, page: str, version: int) -> None:
+    saved = await client.put(page, json={"cards": None, "version": version})
+    assert saved.status_code == 200, saved.text
+
+
+async def test_a_refused_layout_save_leaves_the_options(async_client, async_session):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+    await async_client.patch(f"{options}/bars", json={"options": {"window": "30d"}})
+
+    stale = await async_client.put(page, json={"cards": [], "version": 0})
+
+    assert stale.status_code == 409
+    assert await _rows(async_session) == {"bars": {"window": "30d"}}
+
+
+async def test_options_of_a_placement_no_longer_on_the_layout_are_not_listed(
+    async_client, async_session
+):
+    factory = await _factory(async_session)
+    page, options = _urls(factory)
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+    async_session.add(
+        FactoryPageCardOptions(
+            factory_id=factory.id,
+            page_id="default",
+            placement_id="orphan",
+            card_id="merged-prs",
+            options={"window": "7d"},
+        )
+    )
+    await async_session.commit()
+
+    assert await _listed(async_client, options) == {}
+
+
+async def test_deleting_the_factory_deletes_its_options(async_client, async_session):
+    factory = Factory(org_id=TEST_ORG_ID, name="Plain")
+    async_session.add(factory)
+    await async_session.commit()
+    async_session.add(
+        FactoryPageCardOptions(
+            factory_id=factory.id,
+            page_id="default",
+            placement_id="merged-prs",
+            card_id="merged-prs",
+            options={"window": "7d"},
+        )
+    )
+    await async_session.commit()
+
+    assert (await async_client.delete(f"{FACTORIES}/{factory.id}")).status_code == 204
+
+    count = await async_session.scalar(
+        select(func.count()).select_from(FactoryPageCardOptions)
+    )
+    assert count == 0
+
+
+# --- Concurrency: one request, one session, as in production ---
+
+
+@pytest.fixture
+async def race_client(dual_db_production_engine, mock_authenticated_user):
+    """A client whose requests each get their own session. The shared
+    ``async_client`` session serializes requests, so it cannot show a race."""
+    app.state.engine = dual_db_production_engine
+    app.state.session_factory = async_sessionmaker(
+        dual_db_production_engine, class_=AsyncSession, expire_on_commit=False
+    )
+    app.state.http_client = create_http_client()
+    app.dependency_overrides[authenticate_request] = lambda: mock_authenticated_user
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            yield client
+    finally:
+        await app.state.http_client.aclose()
+        app.dependency_overrides.pop(authenticate_request, None)
+
+
+async def _seed_factory(race_client_session_factory) -> Factory:
+    async with race_client_session_factory() as session:
+        return await _factory(session)
+
+
+async def test_two_editors_changing_different_placements_never_conflict(race_client):
+    factory = await _seed_factory(app.state.session_factory)
+    page, options = _urls(factory)
+    placements = [
+        {"card_id": "merged-prs", "placement_id": f"p{n}", "view": {}} for n in range(8)
+    ]
+    await _put_layout(race_client, page, placements, 0)
+
+    answers = await asyncio.gather(
+        *(
+            race_client.patch(
+                f"{options}/p{n}", json={"options": {"window": ("7d", "30d")[n % 2]}}
+            )
+            for n in range(8)
+        )
+    )
+
+    assert [a.status_code for a in answers] == [200] * 8, [a.text for a in answers]
+    saved = await _listed(race_client, options)
+    assert saved == {f"p{n}": {"window": ("7d", "30d")[n % 2]} for n in range(8)}
+
+
+async def test_two_editors_changing_different_fields_of_one_placement_keep_both(
+    race_client,
+):
+    factory = await _seed_factory(app.state.session_factory)
+    page, options = _urls(factory)
+    await _put_layout(race_client, page, TWO_PLACEMENTS, 0)
+
+    answers = await asyncio.gather(
+        race_client.patch(f"{options}/total", json={"options": {"window": "7d"}}),
+        race_client.patch(f"{options}/total", json={"options": {"chart": "none"}}),
+        race_client.patch(f"{options}/total", json={"options": {"headline": "last"}}),
+    )
+
+    assert [a.status_code for a in answers] == [200] * 3, [a.text for a in answers]
+    assert await _listed(race_client, options) == {
+        "total": {"window": "7d", "chart": "none", "headline": "last"}
+    }
+
+
+async def test_an_options_write_racing_a_layout_save_never_leaves_a_stale_row(
+    race_client,
+):
+    for round_number in range(10):
+        factory = await _seed_factory(app.state.session_factory)
+        page, options = _urls(factory)
+        await _put_layout(race_client, page, TWO_PLACEMENTS, 0)
+
+        saved, layout = await asyncio.gather(
+            race_client.patch(f"{options}/bars", json={"options": {"window": "30d"}}),
+            race_client.put(page, json={"cards": TWO_PLACEMENTS[:1], "version": 1}),
+        )
+
+        # The options write ran before the layout (200, then swept) or after it (404).
+        assert layout.status_code == 200, layout.text
+        assert saved.status_code in {200, 404}, saved.text
+        async with app.state.session_factory() as session:
+            rows = await _rows(session)
+        assert rows == {}, (round_number, saved.status_code, rows)

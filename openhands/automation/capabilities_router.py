@@ -87,6 +87,8 @@ _STATIC_FEATURES = (
     "factories",
     # A card placed on a factory page can be saved with its own title and footer.
     "factoryPageCardDisplay",
+    # A placement on a factory page keeps its own saved options.
+    "factoryPageCardOptions",
     "mcpTools",
     "presetPlugin",
     "presetPrompt",

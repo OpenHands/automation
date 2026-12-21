@@ -22,6 +22,10 @@ from openhands.automation.auth import (
 )
 from openhands.automation.db import get_session, using_sqlite
 from openhands.automation.factory.metrics import MetricCardDefaultView, saved_view_error
+from openhands.automation.factory.card_options import (
+    lock_page_writes,
+    sweep_page_options,
+)
 from openhands.automation.factory.spec_protection import (
     assert_direct_automation_edit_allowed,
     assert_direct_factory_edit_allowed,
@@ -440,6 +444,7 @@ async def put_factory_page(
     """
     factory = await get_org_factory(session, user.org_id, factory_id)
     _check_placement_views(factory, data)
+    await lock_page_writes(session, factory.id)
     cards = (
         None
         if data.cards is None
@@ -468,6 +473,7 @@ async def put_factory_page(
         raise HTTPException(
             status.HTTP_409_CONFLICT, "Someone else changed this page. Load it again."
         )
+    await sweep_page_options(session, factory.id, cards)
     return FactoryPage(cards=row.cards, version=row.version)
 
 

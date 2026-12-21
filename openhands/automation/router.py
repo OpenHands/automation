@@ -38,6 +38,7 @@ from openhands.automation.auth import (
 from openhands.automation.backends import get_backend
 from openhands.automation.config import get_config
 from openhands.automation.db import get_session, using_sqlite
+from openhands.automation.factory.card_options import sweep_removed_cards
 from openhands.automation.factory.metrics import collect_factory_outcome_keys
 from openhands.automation.factory.router import (
     authorize_factory_change,
@@ -1311,6 +1312,7 @@ async def update_factory_spec_instance(
     )
     factory.spec_metadata = spec_metadata.model_dump(mode="json", exclude_none=True)
     await session.flush()
+    await sweep_removed_cards(session, factory)
     for automation in touched:
         await mark_git_sync_dirty(session, automation)
     return await _factory_spec_install_response(session, factory)
