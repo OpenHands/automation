@@ -7,7 +7,9 @@ import json
 import time
 import uuid
 from collections.abc import Iterable
+from contextlib import suppress
 from datetime import timedelta
+from enum import StrEnum
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -289,7 +291,17 @@ def _operation_error(
     return None
 
 
-_GRAIN_ORDER = {"hour": 0, "day": 1, "week": 2, "month": 3}
+class Grain(StrEnum):
+    """Bucket and period sizes, finest first."""
+
+    HOUR = "hour"
+    DAY = "day"
+    WEEK = "week"
+    MONTH = "month"
+
+    @property
+    def rank(self) -> int:
+        return list(Grain).index(self)
 
 
 def _merge_view(
@@ -313,7 +325,7 @@ def _view_error(
     if (
         view.group_by not in (None, "none")
         and definition.grain is not None
-        and _GRAIN_ORDER[view.group_by] < _GRAIN_ORDER[definition.grain]
+        and Grain(view.group_by).rank < Grain(definition.grain).rank
     ):
         return (
             f"group_by {view.group_by} is finer than the {definition.grain} "
@@ -355,10 +367,9 @@ def saved_view_error(
     Only the fields the view sets are checked: a card that is not declared, or
     whose key is not readable, is left to the read, which reports it.
     """
-    try:
+    card = None
+    with suppress(ValueError):
         card = _card_by_id(_stored_metrics(factory)).get(card_id)
-    except ValueError:
-        return None
     key = card.query.key if card is not None else None
     if (
         key is None
@@ -377,11 +388,10 @@ async def _saved_placement_views(
     row = await session.get(FactoryPage, (factory_id, "default"))
     views: dict[str, MetricCardDefaultView] = {}
     for placement in (row.cards if row is not None else None) or []:
-        try:
+        # A view written by another release is left out: the card reads without it.
+        with suppress(ValueError):
             view = MetricCardDefaultView.model_validate(placement.get("view") or {})
-        except ValueError:
-            continue  # written by another release: read the card without it
-        views.setdefault(placement.get("card_id", ""), view)
+            views.setdefault(placement.get("card_id", ""), view)
     return views
 
 

@@ -603,63 +603,79 @@ def declare_default_view(factory, card_id: str, **view):
     factory.spec_metadata = {**metadata, "metrics": {"cards": cards}}
 
 
-async def test_card_without_a_window_follows_the_page_window(
-    async_client, windowed_world
+FLOW = {"type": "number"}
+LEVEL = {"type": "number", "kind": "level"}
+DAILY = {"type": "number", "reporting": "periods", "grain": "day"}
+
+
+def redefine_merged_prs(factory, definition: dict, operation: str = "sum"):
+    """Give `merged_prs` another definition, and its card an operation it allows."""
+    factory.outcome_keys = {**factory.outcome_keys, "merged_prs": definition}
+    metadata = dict(factory.spec_metadata)
+    cards = [
+        {**card, "query": {**card["query"], "operation": operation}}
+        if card["id"] == "merged-prs"
+        else card
+        for card in metadata["metrics"]["cards"]
+    ]
+    factory.spec_metadata = {**metadata, "metrics": {"cards": cards}}
+
+
+def window_view(window: str | None) -> dict:
+    return {} if window is None else {"window": window}
+
+
+@pytest.mark.parametrize(
+    ("page", "declared", "saved", "preview", "label", "value"),
+    [
+        pytest.param("24h", None, None, None, "24h", 2, id="follows-page-24h"),
+        pytest.param("7d", None, None, None, "7d", 7, id="follows-page-7d"),
+        pytest.param("7d", "24h", None, None, "24h", 2, id="declared-over-page"),
+        pytest.param("24h", "24h", "all", None, "all", 7, id="saved-over-declared"),
+        pytest.param("24h", None, "24h", "7d", "7d", 7, id="preview-over-saved"),
+        pytest.param("24h", "7d", "all", "24h", "24h", 2, id="preview-over-all"),
+    ],
+)
+async def test_each_layer_of_the_view_wins_over_the_ones_before_it(
+    async_client,
+    async_session,
+    windowed_world,
+    page,
+    declared,
+    saved,
+    preview,
+    label,
+    value,
 ):
     factory = windowed_world
-
-    day = await read_cards(async_client, factory, "24h", [{"card_id": "merged-prs"}])
-    week = await read_cards(async_client, factory, "7d", [{"card_id": "merged-prs"}])
-
-    assert day["merged-prs"]["result"]["value"] == 2
-    assert day["merged-prs"]["result"]["window"]["label"] == "24h"
-    assert week["merged-prs"]["result"]["value"] == 7
-
-
-async def test_declared_window_wins_over_the_page_window(
-    async_client, async_session, windowed_world
-):
-    factory = windowed_world
-    declare_default_view(factory, "merged-prs", window="24h")
-    await async_session.commit()
-
-    read = await read_cards(async_client, factory, "7d", [{"card_id": "merged-prs"}])
-
-    assert read["merged-prs"]["result"]["value"] == 2
-    assert read["merged-prs"]["result"]["window"]["label"] == "24h"
-
-
-async def test_saved_placement_wins_over_the_declaration(
-    async_client, async_session, windowed_world
-):
-    factory = windowed_world
-    declare_default_view(factory, "merged-prs", window="24h")
-    await async_session.commit()
-    await save_placements(
-        async_client,
-        async_session,
-        factory,
-        [
-            {"card_id": "merged-prs", "view": {"window": "all"}},
-            {"card_id": "reviewed-prs"},
-        ],
-    )
+    if declared is not None:
+        declare_default_view(factory, "merged-prs", window=declared)
+        await async_session.commit()
+    if saved is not None:
+        await save_placements(
+            async_client,
+            async_session,
+            factory,
+            [{"card_id": "merged-prs", "view": window_view(saved)}],
+        )
 
     read = await read_cards(
         async_client,
         factory,
-        "24h",
-        [{"card_id": "merged-prs"}, {"card_id": "reviewed-prs"}],
+        page,
+        [
+            {"card_id": "merged-prs", "view": window_view(preview)},
+            {"card_id": "reviewed-prs"},
+        ],
     )
 
-    assert read["merged-prs"]["result"]["value"] == 7
-    assert read["merged-prs"]["result"]["window"]["label"] == "all"
-    assert read["reviewed-prs"]["result"]["window"]["label"] == "24h"
+    assert read["merged-prs"]["result"]["window"]["label"] == label
+    assert read["merged-prs"]["result"]["value"] == value
+    # A card with no window of its own still follows the page.
+    assert read["reviewed-prs"]["result"]["window"]["label"] == page
 
 
-async def test_preview_wins_over_the_saved_placement_and_is_not_saved(
-    async_client, async_session, windowed_world
-):
+async def test_a_preview_is_not_saved(async_client, async_session, windowed_world):
     factory = windowed_world
     await save_placements(
         async_client,
@@ -668,7 +684,7 @@ async def test_preview_wins_over_the_saved_placement_and_is_not_saved(
         [{"card_id": "merged-prs", "view": {"window": "24h"}}],
     )
 
-    preview = await read_cards(
+    await read_cards(
         async_client,
         factory,
         "24h",
@@ -679,56 +695,113 @@ async def test_preview_wins_over_the_saved_placement_and_is_not_saved(
         f"/api/automation/v1/factories/{factory.id}/pages/default"
     )
 
-    assert preview["merged-prs"]["result"]["value"] == 7
     assert after["merged-prs"]["result"]["window"]["label"] == "24h"
     assert page.json()["cards"] == [
         {"card_id": "merged-prs", "view": {"window": "24h"}}
     ]
 
 
-async def test_stale_saved_placement_falls_back_to_the_declaration(
-    async_client, async_session, windowed_world
+@pytest.mark.parametrize(
+    ("preview", "label"),
+    [
+        # Hourly buckets no longer fit a daily key: the whole saved view goes.
+        pytest.param(None, "24h", id="falls-back-to-declaration"),
+        # The preview replaces the stale field, so the saved window stays.
+        pytest.param({"group_by": "day"}, "all", id="preview-replaces-stale-field"),
+        pytest.param({"group_by": "week"}, "all", id="preview-coarser-than-key"),
+    ],
+)
+async def test_a_saved_view_that_no_longer_fits_its_key(
+    async_client, async_session, windowed_world, preview, label
 ):
     factory = windowed_world
     await save_placements(
         async_client,
         async_session,
         factory,
-        [{"card_id": "merged-prs", "view": {"window": "24h", "group_by": "hour"}}],
+        [{"card_id": "merged-prs", "view": {"window": "all", "group_by": "hour"}}],
     )
-    # The key is now reported once a day: hourly buckets no longer fit it.
-    factory.outcome_keys = {
-        **factory.outcome_keys,
-        "merged_prs": {"type": "number", "reporting": "periods", "grain": "day"},
-    }
+    redefine_merged_prs(factory, DAILY)
     await async_session.commit()
 
-    read = await read_cards(async_client, factory, "7d", [{"card_id": "merged-prs"}])
+    read = await read_cards(
+        async_client, factory, "24h", [{"card_id": "merged-prs", "view": preview}]
+    )
 
     assert read["merged-prs"].get("error") is None
-    assert read["merged-prs"]["result"]["window"]["label"] == "7d"
+    assert read["merged-prs"]["result"]["window"]["label"] == label
 
 
+@pytest.mark.parametrize(
+    ("definition", "operation", "view"),
+    [
+        pytest.param(FLOW, "sum", {"rate_of": "last"}, id="rate-of-the-key-refuses"),
+        pytest.param(
+            LEVEL, "last", {"headline": "rate"}, id="rate-headline-on-a-level"
+        ),
+        pytest.param(
+            DAILY, "sum", {"group_by": "hour"}, id="group-by-finer-than-grain"
+        ),
+    ],
+)
 async def test_a_preview_that_does_not_fit_is_an_error_for_that_card_only(
-    async_client, windowed_world
+    async_client, async_session, windowed_world, definition, operation, view
 ):
     factory = windowed_world
+    redefine_merged_prs(factory, definition, operation)
+    await async_session.commit()
 
     read = await read_cards(
         async_client,
         factory,
         "7d",
-        [
-            {"card_id": "merged-prs", "view": {"rate_of": "last"}},
-            {"card_id": "reviewed-prs"},
-        ],
+        [{"card_id": "merged-prs", "view": view}, {"card_id": "reviewed-prs"}],
     )
 
     assert read["merged-prs"]["error"]["code"] == "view_not_supported"
     assert read["reviewed-prs"].get("error") is None
 
 
-def test_stream_notices_a_window_change_with_the_same_number():
+@pytest.mark.parametrize(
+    ("saved", "preview", "error"),
+    [
+        pytest.param(None, None, "view_not_supported", id="declared-alone"),
+        pytest.param({"rate_of": "sum"}, None, None, id="saved-replaces-it"),
+        pytest.param(None, {"rate_of": "sum"}, None, id="preview-replaces-it"),
+    ],
+)
+async def test_a_later_layer_can_replace_a_declared_field_that_does_not_fit(
+    async_client, async_session, windowed_world, saved, preview, error
+):
+    factory = windowed_world
+    # `last` does not apply to a flow, so the declared view alone does not fit.
+    declare_default_view(factory, "merged-prs", rate_of="last")
+    await async_session.commit()
+    if saved is not None:
+        await save_placements(
+            async_client,
+            async_session,
+            factory,
+            [{"card_id": "merged-prs", "view": saved}],
+        )
+
+    read = await read_cards(
+        async_client, factory, "7d", [{"card_id": "merged-prs", "view": preview}]
+    )
+
+    assert (read["merged-prs"].get("error") or {}).get("code") == error
+    if error is None:
+        assert read["merged-prs"]["result"]["value"] == 7
+
+
+@pytest.mark.parametrize(
+    ("label", "later", "changed"),
+    [
+        pytest.param("7d", "7d", False, id="same-window-later-tick"),
+        pytest.param("7d", "24h", True, id="window-changed"),
+    ],
+)
+def test_stream_notices_a_window_change_with_the_same_number(label, later, changed):
     now = factory_metrics.utcnow()
 
     def entry(label: str, until):
@@ -745,80 +818,29 @@ def test_stream_notices_a_window_change_with_the_same_number():
         )
 
     fingerprint = factory_metrics._card_change_fingerprint
-    assert fingerprint(entry("7d", now)) == fingerprint(
-        entry("7d", now + timedelta(seconds=5))
-    )
-    assert fingerprint(entry("7d", now)) != fingerprint(entry("24h", now))
+    first = fingerprint(entry(label, now))
+    second = fingerprint(entry(later, now + timedelta(seconds=5)))
+    assert (first != second) is changed
 
 
-async def test_a_saved_view_or_preview_replaces_a_declared_field_that_does_not_fit(
-    async_client, async_session, windowed_world
-):
-    factory = windowed_world
-    # `last` does not apply to a flow, so the declared view alone does not fit.
-    declare_default_view(factory, "merged-prs", rate_of="last")
-    await async_session.commit()
-
-    declared = await read_cards(
-        async_client, factory, "7d", [{"card_id": "merged-prs"}]
-    )
-    preview = await read_cards(
-        async_client,
-        factory,
-        "7d",
-        [{"card_id": "merged-prs", "view": {"rate_of": "sum"}}],
-    )
-    await save_placements(
-        async_client,
-        async_session,
-        factory,
-        [{"card_id": "merged-prs", "view": {"rate_of": "sum"}}],
-    )
-    saved = await read_cards(async_client, factory, "7d", [{"card_id": "merged-prs"}])
-
-    assert declared["merged-prs"]["error"]["code"] == "view_not_supported"
-    assert preview["merged-prs"].get("error") is None
-    assert saved["merged-prs"].get("error") is None
-    assert saved["merged-prs"]["result"]["value"] == 7
-
-
-async def test_a_preview_can_replace_the_stale_field_of_a_saved_view(
-    async_client, async_session, windowed_world
-):
-    factory = windowed_world
-    await save_placements(
-        async_client,
-        async_session,
-        factory,
-        [{"card_id": "merged-prs", "view": {"window": "all", "group_by": "hour"}}],
-    )
-    factory.outcome_keys = {
-        **factory.outcome_keys,
-        "merged_prs": {"type": "number", "reporting": "periods", "grain": "day"},
-    }
-    await async_session.commit()
-
-    read = await read_cards(
-        async_client,
-        factory,
-        "24h",
-        [{"card_id": "merged-prs", "view": {"group_by": "day"}}],
-    )
-
-    # The saved window is kept: only hourly buckets stopped fitting the key.
-    assert read["merged-prs"]["result"]["window"]["label"] == "all"
-    assert read["merged-prs"]["result"]["value"] == 7
-
-
+@pytest.mark.parametrize(
+    ("definition", "operation", "view"),
+    [
+        pytest.param(FLOW, "sum", {"rate_of": "last"}, id="rate-of-the-key-refuses"),
+        pytest.param(
+            LEVEL, "last", {"headline": "rate"}, id="rate-headline-on-a-level"
+        ),
+        pytest.param(
+            DAILY, "sum", {"group_by": "hour"}, id="group-by-finer-than-grain"
+        ),
+    ],
+)
 async def test_saving_a_view_its_key_cannot_take_is_refused(
-    async_client, async_session, windowed_world
+    async_client, async_session, windowed_world, definition, operation, view
 ):
     factory = windowed_world
     page = f"/api/automation/v1/factories/{factory.id}/pages/default"
-    factory.outcome_keys = {
-        **factory.outcome_keys,
-        "merged_prs": {"type": "number", "reporting": "periods", "grain": "day"},
-    }
+    redefine_merged_prs(factory, definition, operation)
     await async_session.commit()
 
     refused = await async_client.put(
@@ -826,21 +848,7 @@ async def test_saving_a_view_its_key_cannot_take_is_refused(
         json={
             "cards": [
                 {"card_id": "reviewed-prs"},
-                {"card_id": "merged-prs", "view": {"group_by": "hour"}},
-            ],
-            "version": 0,
-        },
-    )
-    kept = await async_client.get(page)
-    # Undeclared and platform cards are not checked: a spec update may remove a
-    # card, and the page must still save.
-    unknown = await async_client.put(
-        page,
-        json={
-            "cards": [
-                {"card_id": "removed-card", "view": {"group_by": "hour"}},
-                {"card_id": "platform:runs", "view": {"group_by": "hour"}},
-                {"card_id": "merged-prs", "view": {"group_by": "week"}},
+                {"card_id": "merged-prs", "view": view},
             ],
             "version": 0,
         },
@@ -849,5 +857,29 @@ async def test_saving_a_view_its_key_cannot_take_is_refused(
     assert refused.status_code == 422, refused.text
     assert refused.json()["detail"][0]["type"] == "view_not_supported"
     assert refused.json()["detail"][0]["loc"] == ["body", "cards", 1, "view"]
-    assert kept.json()["cards"] is None
-    assert unknown.status_code == 200, unknown.text
+    assert (await async_client.get(page)).json()["cards"] is None
+
+
+@pytest.mark.parametrize(
+    ("card_id", "view"),
+    [
+        # A spec update may remove a card: the page must still save.
+        pytest.param("removed-card", {"group_by": "hour"}, id="undeclared-card"),
+        pytest.param("platform:runs", {"group_by": "hour"}, id="platform-card"),
+        pytest.param("merged-prs", {"group_by": "week"}, id="coarser-than-grain"),
+        pytest.param("merged-prs", {"group_by": "day"}, id="same-as-grain"),
+    ],
+)
+async def test_saving_a_view_that_is_not_checked_or_fits_is_accepted(
+    async_client, async_session, windowed_world, card_id, view
+):
+    factory = windowed_world
+    page = f"/api/automation/v1/factories/{factory.id}/pages/default"
+    redefine_merged_prs(factory, DAILY)
+    await async_session.commit()
+
+    saved = await async_client.put(
+        page, json={"cards": [{"card_id": card_id, "view": view}], "version": 0}
+    )
+
+    assert saved.status_code == 200, saved.text

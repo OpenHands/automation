@@ -423,7 +423,7 @@ def _check_placement_views(factory: FactoryRow, data: FactoryPageUpdate) -> None
                 }
             )
     if errors:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, errors)
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, errors)
 
 
 @router.put("/{factory_id}/pages/default")
