@@ -2109,14 +2109,11 @@ async def test_factory_page_read_returns_card_scoped_error(async_client, metric_
     assert response.json()["cards"][0]["error"]["code"] == "card_not_found"
 
 
-@pytest.mark.parametrize(
-    "view", [factory_metrics.MetricCardDefaultView, FactoryMetricCardDefaultView]
-)
-def test_a_declared_and_an_installed_view_use_the_same_size_names(view):
+def test_a_card_view_uses_the_same_size_names_everywhere():
     for size in ("small", "tall", "large", "full"):
-        assert view(size=size).size == size
+        assert FactoryMetricCardDefaultView(size=size).size == size
     with pytest.raises(ValidationError):
-        view(size="medium")
+        FactoryMetricCardDefaultView.model_validate({"size": "medium"})
 
 
 async def submit_at(client, session, token: str, value: int, ago: timedelta):
@@ -2811,8 +2808,8 @@ def _card_models(module) -> list[type[BaseModel]]:
 
 
 def test_a_card_model_is_declared_once():
-    # A second copy of a model's fields lets the two drift: a view setting added to
-    # one is accepted in a manifest and refused when the card is read, or the reverse.
+    # A second copy of a model's fields lets the two drift: a setting added to one
+    # is accepted in a manifest and refused when the card is read, or the reverse.
     models = _card_models(factory_metrics) + _card_models(schemas)
     copies = [
         (first.__name__, second.__name__)
@@ -2823,63 +2820,51 @@ def test_a_card_model_is_declared_once():
         and _field_definitions(first) == _field_definitions(second)
     ]
     assert copies == []
-    assert issubclass(
-        factory_metrics.MetricCardDefaultView, FactoryMetricCardDefaultView
-    )
+    for model in _card_models(factory_metrics):
+        inherited = set().union(*(base.model_fields for base in model.__bases__))
+        assert set(model.model_fields) == inherited, model.__name__
 
 
-def test_an_installed_card_keeps_the_shape_written_to_spec_metadata():
-    declaration = factory_metrics.FactoryMetricsDefinition.model_validate(
+def test_a_manifest_card_is_stored_as_declared():
+    cards = [
         {
-            "cards": [
-                {
-                    "id": "prs",
-                    "type": "metric",
-                    "title": " PRs ",
-                    "query": {"key": "prs", "operation": "sum"},
-                    "default_view": {"size": "full", "max_rows": 5},
-                },
-                {
-                    "id": "queue",
-                    "type": "table",
-                    "title": "Queue",
-                    "query": {"key": "queue", "stream_name": "main"},
-                },
-            ]
-        }
-    )
-    stored = FactorySpecMetricsMetadata.model_validate(
-        declaration.model_dump(mode="json", exclude_none=True)
-    ).model_dump(mode="json")
-    assert stored == {
-        "cards": [
-            {
-                "id": "prs",
-                "type": "metric",
-                "title": "PRs",
-                "query": {"key": "prs", "operation": "sum"},
-                "default_view": {"size": "full", "max_rows": 5},
-            },
-            {
-                "id": "queue",
-                "type": "table",
-                "title": "Queue",
-                "query": {"key": "queue", "stream_name": "main"},
-            },
-        ]
-    }
+            "id": "prs",
+            "type": "metric",
+            "title": "PRs",
+            "query": {"key": "prs", "operation": "sum"},
+            "display": {"format": "currency", "unit": "usd"},
+            "default_view": {"size": "full", "chart": "sparkline"},
+        },
+        {
+            "id": "queue",
+            "type": "table",
+            "title": "Queue",
+            "query": {"key": "queue", "stream_name": "main", "headline_key": "n"},
+            "default_view": {"max_rows": 5},
+        },
+    ]
+    metrics = FactorySpecMetricsMetadata.model_validate({"cards": cards})
+    assert metrics.model_dump(mode="json") == {"cards": cards}
 
 
-def test_a_stored_card_is_not_held_to_the_limits_of_a_new_declaration():
-    # Rows saved by an earlier release must still load if a limit tightens, so the
-    # installed query and display models stay separate from the declared ones.
-    stored = {
-        "id": "prs",
-        "type": "metric",
-        "title": "PRs",
-        "query": {"key": "k" * 101, "operation": "sum"},
-        "display": {"unit": "u" * 41, "precision": 9},
-    }
-    assert FactorySpecMetricsMetadata.model_validate({"cards": [stored]})
+@pytest.mark.parametrize(
+    "card",
+    [
+        {"query": {"key": "k" * 101, "operation": "sum"}},
+        {"query": {"key": "prs", "operation": "sum"}, "display": {"precision": 9}},
+        {"query": {"key": "prs", "operation": "sum"}, "description": "d" * 501},
+    ],
+)
+def test_a_card_over_a_limit_is_refused(card):
     with pytest.raises(ValidationError):
-        factory_metrics.FactoryMetricsDefinition.model_validate({"cards": [stored]})
+        FactorySpecMetricsMetadata.model_validate(
+            {"cards": [{"id": "a", "type": "metric", "title": "A", **card}]}
+        )
+
+
+def test_duplicate_card_ids_are_refused():
+    card = {"type": "metric", "title": "A", "query": {"key": "k", "operation": "sum"}}
+    with pytest.raises(ValidationError, match="Duplicate metric card id"):
+        FactorySpecMetricsMetadata.model_validate(
+            {"cards": [{"id": "a", **card}, {"id": "a", **card}]}
+        )

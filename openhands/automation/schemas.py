@@ -48,6 +48,7 @@ from openhands.automation.outcome_values import (
     OutcomeShape,
     OutcomeValueType,
     validate_outcome_key,
+    validate_outcome_stream_name,
 )
 from openhands.automation.providers import (
     DEFAULT_VERIFIER,
@@ -1660,46 +1661,55 @@ class FactoryUpdate(BaseModel):
         return stripped
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+CARD_ID_PATTERN: Final[str] = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
+
+
 class FactoryMetricCardDisplay(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     format: Literal["number", "currency", "percent", "duration"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
-    unit: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    precision: int | None = Field(default=None, exclude_if=lambda value: value is None)
-    currency: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    unit: str | None = Field(
+        default=None, min_length=1, max_length=40, exclude_if=_is_none
+    )
+    precision: int | None = Field(default=None, ge=0, le=6, exclude_if=_is_none)
+    currency: str | None = Field(
+        default=None, min_length=3, max_length=3, exclude_if=_is_none
+    )
 
 
 class FactoryMetricCardDefaultView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     size: Literal["small", "tall", "large", "full"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
     chart: Literal["none", "sparkline"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
     window: Literal["24h", "7d", "30d", "all"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
     group_by: Literal["none", "hour", "day", "week"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
     headline: Literal["window_total", "rate", "last"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
     per: Literal["hour", "day", "week"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
-    rate_of: OutcomeAggregation | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
+    rate_of: OutcomeAggregation | None = Field(default=None, exclude_if=_is_none)
     compare: Literal["previous_window"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
     max_rows: int | None = Field(
-        default=None, ge=1, le=MAX_TABLE_ROWS, exclude_if=lambda value: value is None
+        default=None, ge=1, le=MAX_TABLE_ROWS, exclude_if=_is_none
     )
 
 
@@ -1727,31 +1737,35 @@ class FactorySpecAutomationMetadata(BaseModel):
 
 
 class FactorySpecAggregateMetricCardQueryMetadata(BaseModel):
+    """One aggregation of one outcome key: a plain metric, or a ratio operand."""
+
     model_config = ConfigDict(extra="forbid")
 
-    key: str
+    key: str = Field(..., min_length=1, max_length=100)
     stream_name: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, min_length=1, max_length=50, exclude_if=_is_none
     )
     operation: OutcomeAggregation
 
+    @field_validator("key")
+    @classmethod
+    def validate_key(cls, value: str) -> str:
+        return validate_outcome_key(value)
 
-class FactorySpecRatioMetricOperandMetadata(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    key: str
-    stream_name: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    operation: OutcomeAggregation
+    @field_validator("stream_name")
+    @classmethod
+    def validate_stream_name(cls, value: str | None) -> str | None:
+        return validate_outcome_stream_name(value) if value is not None else None
 
 
 class FactorySpecRatioMetricCardQueryMetadata(BaseModel):
+    """`numerator / denominator`, each read as its own aggregation."""
+
     model_config = ConfigDict(extra="forbid")
 
     operation: Literal["ratio"]
-    numerator: FactorySpecRatioMetricOperandMetadata
-    denominator: FactorySpecRatioMetricOperandMetadata
+    numerator: FactorySpecAggregateMetricCardQueryMetadata
+    denominator: FactorySpecAggregateMetricCardQueryMetadata
 
 
 FactorySpecMetricCardQueryMetadata = Annotated[
@@ -1764,31 +1778,43 @@ FactorySpecMetricCardQueryMetadata = Annotated[
 class FactorySpecTableMetricCardQueryMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    key: str
+    key: str = Field(..., min_length=1, max_length=100)
     stream_name: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, min_length=1, max_length=50, exclude_if=_is_none
     )
     headline_key: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, min_length=1, max_length=100, exclude_if=_is_none
     )
+
+    @field_validator("key", "headline_key")
+    @classmethod
+    def validate_key(cls, value: str | None) -> str | None:
+        return validate_outcome_key(value) if value is not None else None
+
+    @field_validator("stream_name")
+    @classmethod
+    def validate_stream_name(cls, value: str | None) -> str | None:
+        return validate_outcome_stream_name(value) if value is not None else None
 
 
 class FactorySpecBaseMetricCardMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    id: str = Field(
-        ..., min_length=1, max_length=64, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
-    )
+    id: str = Field(..., min_length=1, max_length=64, pattern=CARD_ID_PATTERN)
     title: str = Field(..., min_length=1, max_length=120)
-    description: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    display: FactoryMetricCardDisplay | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
+    description: str | None = Field(default=None, max_length=500, exclude_if=_is_none)
+    display: FactoryMetricCardDisplay | None = Field(default=None, exclude_if=_is_none)
     default_view: FactoryMetricCardDefaultView | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
+
+    @field_validator("title")
+    @classmethod
+    def strip_title(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("title must not be blank")
+        return stripped
 
 
 class FactorySpecScalarMetricCardMetadata(FactorySpecBaseMetricCardMetadata):
@@ -1808,9 +1834,25 @@ FactorySpecMetricCardMetadata = Annotated[
 
 
 class FactorySpecMetricsMetadata(BaseModel):
+    """The cards a factory declares, as written in its manifest and as stored."""
+
     model_config = ConfigDict(extra="forbid")
 
     cards: list[FactorySpecMetricCardMetadata] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_card_ids(self) -> Self:
+        seen: set[str] = set()
+        duplicates: list[str] = []
+        for card in self.cards:
+            if card.id in seen:
+                duplicates.append(card.id)
+            seen.add(card.id)
+        if duplicates:
+            raise ValueError(
+                "Duplicate metric card id(s): " + ", ".join(sorted(set(duplicates)))
+            )
+        return self
 
 
 class FactorySpecMetadata(BaseModel):
