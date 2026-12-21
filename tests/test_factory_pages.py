@@ -62,6 +62,27 @@ async def test_keeps_the_order_and_only_the_changed_settings(
     assert (await async_client.get(page)).json()["cards"] == [trend, RUNS]
 
 
+@pytest.mark.parametrize(
+    ("sent", "kept"),
+    [
+        pytest.param("All runs", "All runs", id="title"),
+        pytest.param("  All runs ", "All runs", id="trimmed"),
+        pytest.param("x" * 80, "x" * 80, id="longest"),
+    ],
+)
+async def test_keeps_the_title_given_to_a_card(async_client, async_session, sent, kept):
+    page = await _factory(async_session) + "/pages/default"
+    body = {
+        "cards": [
+            {"card_id": "platform:runs", "view": {"size": "tall", "title": sent}}
+        ],
+        "version": 0,
+    }
+    saved = {"card_id": "platform:runs", "view": {"size": "tall", "title": kept}}
+    assert (await async_client.put(page, json=body)).json()["cards"] == [saved]
+    assert (await async_client.get(page)).json()["cards"] == [saved]
+
+
 async def test_the_second_of_two_editors_gets_409(async_client, async_session):
     page = await _factory(async_session) + "/pages/default"
     for version in (0, 1):
@@ -143,6 +164,14 @@ async def test_who_may_read_and_write(readonly_client, async_session):
         pytest.param(
             {"cards": [{"card_id": str(i)} for i in range(101)], "version": 0},
             id="too many cards",
+        ),
+        pytest.param(
+            {"cards": [{"card_id": "a", "view": {"title": "   "}}], "version": 0},
+            id="blank title",
+        ),
+        pytest.param(
+            {"cards": [{"card_id": "a", "view": {"title": "x" * 81}}], "version": 0},
+            id="title too long",
         ),
         pytest.param({"version": 0}, id="no cards"),
         pytest.param({"cards": []}, id="no version"),
