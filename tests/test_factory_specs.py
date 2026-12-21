@@ -1583,6 +1583,75 @@ async def test_preflight_factory_spec_requires_stream_for_ambiguous_table_key(tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream_name", [None, "tracker"], ids=["no-stream", "stream"])
+async def test_preflight_factory_spec_accepts_one_plugin_written_twice_to_a_table_key(
+    tmp_path, stream_name
+):
+    """Pins today's rule, which is still open in OpenHands/OpenHands#20068.
+
+    The stream name comes from the plugin, so one plugin installed twice writes
+    one stream from two automations. Preflight counts streams, not automations,
+    and accepts the card; the card then shows the newest snapshot of either.
+    """
+    repo = tmp_path / "table-metrics-same-plugin"
+    repo.mkdir()
+    _write_automation_plugin(
+        repo,
+        "tracker",
+        runtime=_install_runtime(),
+        config_schema={"type": "object", "additionalProperties": False},
+        outcomes={
+            "stream_name": "tracker",
+            "keys": {
+                "active_conversations": {
+                    "type": "json",
+                    "shape": "table.v1",
+                    "columns": TABLE_COLUMNS,
+                }
+            },
+        },
+    )
+    query = {"key": "active_conversations"}
+    if stream_name is not None:
+        query["stream_name"] = stream_name
+    factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "inputs_schema": {"type": "object"},
+            "automations": [
+                {
+                    "id": member,
+                    "plugin": {"repo_path": "tracker"},
+                    "trigger": {"type": "cron", "schedule": f"{index} 9 * * *"},
+                }
+                for index, member in enumerate(("repo-a", "repo-b"))
+            ],
+            "metrics": {
+                "cards": [
+                    {
+                        "id": "active-conversations",
+                        "type": "table",
+                        "title": "Active conversations",
+                        "query": query,
+                    }
+                ]
+            },
+        },
+    )
+
+    response = await preflight_factory_spec(
+        _preflight_request(
+            {"source": str(repo), "repo_path": factory.relative_to(repo).as_posix()}
+        ),
+        allow_local_sources=True,
+    )
+
+    assert response.errors == []
+    assert response.valid is True
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "metrics",
     [None, {"cards": []}],
