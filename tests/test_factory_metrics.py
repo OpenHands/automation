@@ -397,6 +397,38 @@ async def test_two_placements_of_one_card_are_read_independently(
     assert [e["result"]["value"] for e in entries] == [1, 1, None]
 
 
+async def test_a_card_repeated_without_placement_ids_is_still_answered(
+    async_client, async_session, metric_world
+):
+    factory, _automation, _run, token = metric_world
+    await submit(async_client, async_session, token, "pr-1")
+    response = await async_client.post(
+        reads_url(factory),
+        json={"window": "7d", "cards": [{"card_id": "merged-prs"}] * 2},
+    )
+    assert response.status_code == 200, response.text
+    entries = response.json()["cards"]
+    assert [(e["placement_id"], e["card_id"]) for e in entries] == [
+        ("merged-prs", "merged-prs")
+    ] * 2
+    assert [e["result"]["value"] for e in entries] == [1, 1]
+
+
+async def test_a_placement_id_the_layout_accepts_can_be_read(
+    async_client, metric_world
+):
+    factory, _automation, _run, _token = metric_world
+    response = await async_client.post(
+        reads_url(factory),
+        json={
+            "window": "7d",
+            "cards": [{"card_id": "merged-prs", "placement_id": "platform:second"}],
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["cards"][0]["placement_id"] == "platform:second"
+
+
 async def test_a_read_without_a_placement_id_answers_with_the_card_id(
     async_client, metric_world
 ):
@@ -416,8 +448,11 @@ async def test_a_read_without_a_placement_id_answers_with_the_card_id(
             id="same placement id twice",
         ),
         pytest.param(
-            [{"card_id": "merged-prs"}, {"card_id": "merged-prs"}],
-            id="same card twice without placement ids",
+            [
+                {"card_id": "merged-prs"},
+                {"card_id": "merged-prs", "placement_id": "merged-prs"},
+            ],
+            id="explicit placement id equal to a placement's card id",
         ),
         pytest.param(
             [{"card_id": "merged-prs", "placement_id": "Bad Id"}],

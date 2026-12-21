@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 import uuid
+from collections import Counter
 from collections.abc import Iterable
 from datetime import timedelta
 from typing import Annotated, Any, Literal
@@ -39,7 +40,11 @@ from openhands.automation.outcome_values import (
     validate_outcome_key,
     validate_outcome_stream_name,
 )
-from openhands.automation.schemas import FactorySpecMetadata, OutcomeKeyDefinition
+from openhands.automation.schemas import (
+    PLACED_CARD_ID_PATTERN,
+    FactorySpecMetadata,
+    OutcomeKeyDefinition,
+)
 from openhands.automation.utils import utcnow
 from openhands.automation.utils.time import UtcDatetime
 from openhands.automation.utils.visibility import visible_to
@@ -198,7 +203,7 @@ class FactoryPageCardReadRequest(BaseModel):
 
     card_id: str = Field(..., min_length=1, max_length=64, pattern=CARD_ID_PATTERN)
     placement_id: str | None = Field(
-        default=None, min_length=1, max_length=73, pattern=CARD_ID_PATTERN
+        default=None, min_length=1, max_length=73, pattern=PLACED_CARD_ID_PATTERN
     )
 
     @property
@@ -217,8 +222,9 @@ class FactoryPageReadsRequest(BaseModel):
     def each_placement_once(
         cls, value: list[FactoryPageCardReadRequest]
     ) -> list[FactoryPageCardReadRequest]:
-        keys = [item.key for item in value]
-        if len(keys) != len(set(keys)):
+        counts = Counter(item.key for item in value)
+        # A card repeated with no placement id was always answered; keep that.
+        if any(item.placement_id and counts[item.key] > 1 for item in value):
             raise ValueError("a placement id can be read only once per request")
         return value
 
