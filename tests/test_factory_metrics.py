@@ -6,10 +6,11 @@ from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+from openhands.automation import schemas
 from openhands.automation.config import clear_config_cache
 from openhands.automation.db import set_sqlite_mode, using_sqlite
 from openhands.automation.factory import metrics as factory_metrics
@@ -23,7 +24,10 @@ from openhands.automation.models import (
     Factory,
     FactoryPage,
 )
-from openhands.automation.schemas import FactoryMetricCardDefaultView
+from openhands.automation.schemas import (
+    FactoryMetricCardDefaultView,
+    FactorySpecMetricsMetadata,
+)
 from openhands.automation.utils.kv import create_kv_token
 from tests.test_outcome_api import make_automation, outcome_auth  # noqa: F401
 
@@ -2786,3 +2790,96 @@ async def test_ratio_of_periods_counts_only_periods_both_operands_reported(
         unreported = (midnight - timedelta(days=1)).date().isoformat()
         assert by_day[unreported]["value"] is None
         assert by_day[unreported]["state"] == "missing"
+
+
+def _field_definitions(model: type[BaseModel]) -> dict[str, tuple[str, ...]]:
+    return {
+        name: (repr(field.annotation), repr(field.metadata), repr(field.default))
+        for name, field in model.model_fields.items()
+    }
+
+
+def _card_models(module) -> list[type[BaseModel]]:
+    return [
+        value
+        for value in vars(module).values()
+        if isinstance(value, type)
+        and issubclass(value, BaseModel)
+        and value.__module__ == module.__name__
+        and "MetricCard" in value.__name__
+    ]
+
+
+def test_a_card_model_is_declared_once():
+    # A second copy of a model's fields lets the two drift: a view setting added to
+    # one is accepted in a manifest and refused when the card is read, or the reverse.
+    models = _card_models(factory_metrics) + _card_models(schemas)
+    copies = [
+        (first.__name__, second.__name__)
+        for index, first in enumerate(models)
+        for second in models[index + 1 :]
+        if not issubclass(first, second)
+        and not issubclass(second, first)
+        and _field_definitions(first) == _field_definitions(second)
+    ]
+    assert copies == []
+    assert issubclass(
+        factory_metrics.MetricCardDefaultView, FactoryMetricCardDefaultView
+    )
+
+
+def test_an_installed_card_keeps_the_shape_written_to_spec_metadata():
+    declaration = factory_metrics.FactoryMetricsDefinition.model_validate(
+        {
+            "cards": [
+                {
+                    "id": "prs",
+                    "type": "metric",
+                    "title": " PRs ",
+                    "query": {"key": "prs", "operation": "sum"},
+                    "default_view": {"size": "full", "max_rows": 5},
+                },
+                {
+                    "id": "queue",
+                    "type": "table",
+                    "title": "Queue",
+                    "query": {"key": "queue", "stream_name": "main"},
+                },
+            ]
+        }
+    )
+    stored = FactorySpecMetricsMetadata.model_validate(
+        declaration.model_dump(mode="json", exclude_none=True)
+    ).model_dump(mode="json")
+    assert stored == {
+        "cards": [
+            {
+                "id": "prs",
+                "type": "metric",
+                "title": "PRs",
+                "query": {"key": "prs", "operation": "sum"},
+                "default_view": {"size": "full", "max_rows": 5},
+            },
+            {
+                "id": "queue",
+                "type": "table",
+                "title": "Queue",
+                "query": {"key": "queue", "stream_name": "main"},
+            },
+        ]
+    }
+
+
+def test_a_stored_card_is_not_held_to_the_limits_of_a_new_declaration():
+    # Rows saved by an earlier release must still load if a limit tightens, so the
+    # installed query and display models stay separate from the declared ones.
+    stored = {
+        "id": "prs",
+        "type": "metric",
+        "title": "PRs",
+        "query": {"key": "k" * 101, "operation": "sum"},
+        "display": {"unit": "u" * 41, "precision": 9},
+    }
+    assert FactorySpecMetricsMetadata.model_validate({"cards": [stored]})
+    with pytest.raises(ValidationError):
+        factory_metrics.FactoryMetricsDefinition.model_validate({"cards": [stored]})
