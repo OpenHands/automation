@@ -1840,7 +1840,8 @@ MAX_PAGE_VERSION: Final[int] = 2_147_483_646
 
 
 class FactoryPagePlacementView(FactoryMetricCardDefaultView):
-    """A placed card's view: a declaration's fields, and the title someone gave it."""
+    """A placed card's view: a declaration's fields, and the title and footer
+    someone chose for it."""
 
     title: (
         Annotated[
@@ -1853,6 +1854,9 @@ class FactoryPagePlacementView(FactoryMetricCardDefaultView):
         ]
         | None
     ) = Field(default=None, exclude_if=lambda value: value is None)
+    footer: Literal["count", "total", "as_of", "none"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class FactoryPagePlacement(BaseModel):
