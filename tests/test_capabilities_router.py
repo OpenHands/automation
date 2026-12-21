@@ -216,7 +216,7 @@ class TestGetCapabilities:
         assert "kvStore" in body["features"]
         assert "customTarball" in body["features"]
         assert "factories" in body["features"]
-        assert "factoryPageCardTitles" in body["features"]
+        assert "factoryPageCardDisplay" in body["features"]
         assert "factoryMetricCardReads" in body["features"]
         assert "outcomes" in body["features"]
         assert "automationDescription" in body["features"]
