@@ -6,6 +6,7 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -56,10 +57,9 @@ def _uuid(engine, value: uuid.UUID):
     return value.hex if engine.dialect.name == "sqlite" else value
 
 
-def _json(value):
-    return (
-        value if isinstance(value, (dict, list)) or value is None else json.loads(value)
-    )
+def _json(value) -> Any:
+    # SQLite returns JSON columns read with text() as strings.
+    return value if not isinstance(value, str) else json.loads(value)
 
 
 SPEC = {
