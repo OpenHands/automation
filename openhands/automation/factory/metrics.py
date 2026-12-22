@@ -92,14 +92,13 @@ def _is_none(value: object) -> bool:
     return value is None
 
 
-class MetricCardQuery(BaseModel):
+class _MetricCardKeyQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     key: str = Field(..., min_length=1, max_length=100)
     stream_name: str | None = Field(
         default=None, min_length=1, max_length=50, exclude_if=_is_none
     )
-    operation: OutcomeAggregation
 
     @field_validator("key")
     @classmethod
@@ -110,6 +109,50 @@ class MetricCardQuery(BaseModel):
     @classmethod
     def validate_stream_name(cls, value: str | None) -> str | None:
         return validate_outcome_stream_name(value) if value is not None else None
+
+
+class AggregateMetricCardQuery(_MetricCardKeyQuery):
+    operation: OutcomeAggregation
+
+
+class RatioMetricOperand(_MetricCardKeyQuery):
+    operation: OutcomeAggregation
+
+
+class RatioMetricCardQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operation: Literal["ratio"]
+    numerator: RatioMetricOperand
+    denominator: RatioMetricOperand
+
+    @property
+    def key(self) -> str:
+        return self.numerator.key
+
+    @property
+    def stream_name(self) -> str | None:
+        return self.numerator.stream_name
+
+    def unsupported_operand_reason(
+        self, role: str, definition: OutcomeKeyDefinition, operation: OutcomeAggregation
+    ) -> str | None:
+        try:
+            check_aggregation(
+                role,
+                definition.value_type,
+                definition.kind,
+                definition.reporting,
+                operation,
+            )
+        except ValueError as exc:
+            return str(exc)
+        return None
+
+
+MetricCardQuery = Annotated[
+    AggregateMetricCardQuery | RatioMetricCardQuery, Field(discriminator="operation")
+]
 
 
 class TableMetricCardQuery(BaseModel):
@@ -515,12 +558,16 @@ async def _read_time_series_card(
     window: MetricWindow,
     group_by: TimeSeriesGroupBy,
 ) -> TimeSeriesMetricResult:
+    query = card.query
+    if isinstance(query, RatioMetricCardQuery):
+        raise AssertionError("ratio metric cards do not support time-series reads yet")
+
     def conditions(since: datetime | None) -> list[ColumnElement[bool]]:
         return _fact_conditions(
-            user, factory.id, key=card.query.key, since=since, until=window.until
+            user, factory.id, key=query.key, since=since, until=window.until
         )
 
-    stream_name = card.query.stream_name
+    stream_name = query.stream_name
     since = window.since
     if since is None:
         # `all` has no lower bound to generate buckets from; anchor on the
@@ -544,7 +591,7 @@ async def _read_time_series_card(
     reports = await aggregate_points(
         session,
         bucket_conditions,
-        card.query.operation,
+        query.operation,
         group_by,
         supported.reporting,
         stream_name,
@@ -566,7 +613,7 @@ async def _read_time_series_card(
             reports,
             now=window.until,
             group_by=group_by,
-            operation=card.query.operation,
+            operation=query.operation,
         )
     return TimeSeriesMetricResult(
         group_by=group_by,
@@ -677,6 +724,14 @@ async def _read_scalar_metric_card(
     supported = OutcomeKeyDefinition.model_validate(
         factory.outcome_keys[card.query.key]
     )
+    if isinstance(card.query, RatioMetricCardQuery):
+        return _card_read_error(
+            placement_id=placement_id,
+            card_id=card.id,
+            as_of=as_of,
+            code="operation_not_supported",
+            message="Ratio metric reads are not implemented by this service release",
+        )
     if message := _operation_error(card.query.key, supported, card.query.operation):
         return _card_read_error(
             placement_id=placement_id,
