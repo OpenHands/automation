@@ -29,9 +29,14 @@ from openhands.automation.factory.metrics import (
     _stored_metrics,
     saved_view_error,
 )
+from openhands.automation.factory.page_options import (
+    PAGE_ID,
+    placed_options,
+    placement_key,
+    saved_layout,
+)
 from openhands.automation.models import (
     Factory as FactoryRow,
-    FactoryPage as FactoryPageRow,
     FactoryPageCardOptions as OptionsRow,
 )
 from openhands.automation.schemas import (
@@ -40,7 +45,6 @@ from openhands.automation.schemas import (
 )
 
 
-PAGE_ID: Final = "default"
 PLATFORM_PREFIX: Final = "platform:"
 
 router = APIRouter(prefix="/v1/factories", tags=["Factory page card options"])
@@ -91,9 +95,44 @@ class FactoryCardOptionsList(BaseModel):
     options: list[FactoryCardOptionsEntry]
 
 
-def placement_key(placement: dict[str, Any]) -> str:
-    """The identity of a stored placement: its ``placement_id``, else its card."""
-    return placement.get("placement_id") or placement["card_id"]
+# Canvas's built-in cards, in the order it draws them on a page nobody arranged
+# when the factory declares no card (`BUILTIN_CARDS` in Canvas's factory-cards.ts).
+PLATFORM_CARD_IDS: Final = (
+    "platform:runs",
+    "platform:completed",
+    "platform:failed",
+    "platform:success-rate",
+    "platform:runs-per-day",
+)
+
+
+def _draws_as_table(definition: Any) -> bool:
+    return (
+        isinstance(definition, dict)
+        and definition.get("type") == "json"
+        and definition.get("shape") == "table.v1"
+    )
+
+
+def default_layout(
+    factory: FactoryRow, options: dict[str, OptionsRow]
+) -> list[dict[str, Any]]:
+    """The placements of a page nobody arranged, as Canvas draws it: every
+    declared card it can draw, in declared order, else the built-in cards. A
+    card-id placement that has options and is not in that list is added at the
+    end, so every saved option has its placement."""
+    try:
+        declared = _stored_metrics(factory).cards
+    except ValueError:
+        declared = []
+    keys = factory.outcome_keys or {}
+    ids = [
+        card.id
+        for card in declared
+        if card.type != "table" or _draws_as_table(keys.get(card.query.key))
+    ] or list(PLATFORM_CARD_IDS)
+    ids += [placement for placement in options if placement not in ids]
+    return [{"card_id": card_id, "view": {}} for card_id in ids]
 
 
 def _declared(factory: FactoryRow) -> set[str]:
@@ -141,26 +180,62 @@ async def sweep_page_options(
             )
         )
     ).all()
-    placed = None if cards is None else {placement_key(p): p["card_id"] for p in cards}
-    stale = [
-        row.placement_id
-        for row in rows
-        if (
-            row.placement_id != row.card_id
-            if placed is None
-            else placed.get(row.placement_id) != row.card_id
-        )
-    ]
-    if stale:
-        await session.execute(
-            delete(OptionsRow)
-            .where(
-                OptionsRow.factory_id == factory_id,
-                OptionsRow.page_id == PAGE_ID,
-                OptionsRow.placement_id.in_(stale),
+    kept = await placed_options(session, factory_id, cards)
+    for row in rows:
+        if row.placement_id not in kept:
+            # Through the session, so a row written again for the same placement
+            # later in this transaction is a new one, not a stale identity.
+            await session.delete(row)
+    await session.flush()
+
+
+async def save_sent_options(
+    session: AsyncSession,
+    factory_id: uuid.UUID,
+    sent: dict[str, tuple[str, dict[str, Any]]],
+) -> None:
+    """Save the option fields a layout save sent in ``view``.
+
+    ``sent`` is ``{placement id: (card id, options)}`` for each placement that
+    sent any; the layout save has already checked them. A field sent with a value
+    is set and one sent as ``None`` is cleared, as a ``PATCH`` does. One left out
+    keeps its saved value, since older clients send only ``size``. Run after the
+    layout is written and swept, so a placement id that now names another card
+    starts from nothing.
+    """
+    if not sent:
+        return
+    rows = {
+        row.placement_id: row
+        for row in (
+            await session.scalars(
+                select(OptionsRow).where(
+                    OptionsRow.factory_id == factory_id,
+                    OptionsRow.page_id == PAGE_ID,
+                    OptionsRow.placement_id.in_(sent),
+                )
             )
-            .execution_options(synchronize_session=False)
-        )
+        ).all()
+    }
+    for placement_id, (card_id, options) in sent.items():
+        row = rows.get(placement_id)
+        merged = {**(row.options if row else {}), **options}
+        merged = {name: value for name, value in merged.items() if value is not None}
+        if row is not None and not merged:
+            await session.delete(row)
+        elif row is not None:
+            row.options = merged
+        elif merged:
+            session.add(
+                OptionsRow(
+                    factory_id=factory_id,
+                    page_id=PAGE_ID,
+                    placement_id=placement_id,
+                    card_id=card_id,
+                    options=merged,
+                )
+            )
+    await session.flush()
 
 
 async def sweep_removed_cards(session: AsyncSession, factory: FactoryRow) -> None:
@@ -206,12 +281,8 @@ async def _layout(
 ) -> dict[str, str] | None:
     """Placement id -> card id of the saved layout. ``None``: no layout is saved,
     so the page shows the default one, whose placements are card ids."""
-    page = await session.get(
-        FactoryPageRow, (factory_id, PAGE_ID), populate_existing=True
-    )
-    if page is None or page.cards is None:
-        return None
-    return {placement_key(p): p["card_id"] for p in page.cards}
+    cards = await saved_layout(session, factory_id)
+    return None if cards is None else {placement_key(p): p["card_id"] for p in cards}
 
 
 def _entry(row: OptionsRow) -> FactoryCardOptionsEntry:
@@ -229,25 +300,10 @@ async def list_card_options(
     """The saved options of the page's placements. A placement with none is left
     out. Rows of placements no longer on the layout are never returned."""
     factory = await _get_org_factory(session, user.org_id, factory_id)
-    layout = await _layout(session, factory.id)
-    rows = (
-        await session.scalars(
-            select(OptionsRow)
-            .where(OptionsRow.factory_id == factory.id, OptionsRow.page_id == PAGE_ID)
-            .order_by(OptionsRow.placement_id)
-        )
-    ).all()
-    return FactoryCardOptionsList(
-        options=[
-            _entry(row)
-            for row in rows
-            if (
-                row.placement_id == row.card_id
-                if layout is None
-                else layout.get(row.placement_id) == row.card_id
-            )
-        ]
+    options = await placed_options(
+        session, factory.id, await saved_layout(session, factory.id)
     )
+    return FactoryCardOptionsList(options=[_entry(row) for row in options.values()])
 
 
 @router.patch("/{factory_id}/pages/default/card-options/{placement_id}")

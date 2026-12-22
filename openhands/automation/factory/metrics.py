@@ -22,11 +22,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from openhands.automation.auth import AuthenticatedUser, require_permission
 from openhands.automation.config import get_config
 from openhands.automation.db import get_read_session_factory
+from openhands.automation.factory.page_options import (
+    placed_options,
+    placement_key,
+    saved_layout,
+)
 from openhands.automation.models import (
     Automation,
     AutomationOutcomeValue,
     Factory as FactoryRow,
-    FactoryPage,
 )
 from openhands.automation.outcome_aggregation import (
     Aggregate,
@@ -625,16 +629,29 @@ def saved_view_error(
 async def _saved_placement_views(
     session: AsyncSession, factory_id: uuid.UUID
 ) -> dict[str, MetricCardDefaultView]:
-    """The `view` of each card placed on the saved default page."""
-    row = await session.get(FactoryPage, (factory_id, "default"))
-    views: dict[str, MetricCardDefaultView] = {}
-    for placement in (row.cards if row is not None else None) or []:
-        # A view written by another release is left out: the card reads without it.
-        with suppress(ValueError):
-            view = MetricCardDefaultView.from_placement_view(
+    """The saved view of each placement on the default page.
+
+    The layout's `view` (written by 2.2.0, normally empty since migration 054),
+    then the placement's saved options on top. A layer written by another
+    release is left out: the card reads without it.
+    """
+    cards = await saved_layout(session, factory_id)
+    options = await placed_options(session, factory_id, cards)
+    layers: dict[str, list[dict[str, Any]]] = {}
+    for placement in cards or []:
+        with suppress(KeyError, TypeError):
+            layers.setdefault(placement_key(placement), []).append(
                 placement.get("view") or {}
             )
-            views[placement.get("placement_id") or placement.get("card_id", "")] = view
+    for placement_id, row in options.items():
+        layers.setdefault(placement_id, []).append(row.options)
+    views: dict[str, MetricCardDefaultView] = {}
+    for placement_id, placement_layers in layers.items():
+        view = MetricCardDefaultView()
+        for layer in placement_layers:
+            with suppress(ValueError, AttributeError):
+                view = view.with_layer(MetricCardDefaultView.from_placement_view(layer))
+        views[placement_id] = view
     return views
 
 

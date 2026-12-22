@@ -1892,6 +1892,13 @@ class FactoryPagePlacementView(FactoryMetricCardDefaultView):
     )
 
 
+# What a placement's view holds that is not layout. They are saved per placement
+# in ``factory_page_card_options``; the layout keeps only ``size``.
+PLACEMENT_OPTION_FIELDS: Final[frozenset[str]] = frozenset(
+    FactoryPagePlacementView.model_fields
+) - {"size"}
+
+
 class FactoryPagePlacement(BaseModel):
     """One card on a page. ``view`` holds only the settings someone changed.
 
@@ -1912,7 +1919,17 @@ class FactoryPagePlacement(BaseModel):
         pattern=PLACED_CARD_ID_PATTERN,
         exclude_if=lambda value: value is None,
     )
-    view: FactoryPagePlacementView = Field(default_factory=FactoryPagePlacementView)
+    view: FactoryPagePlacementView = Field(
+        default_factory=FactoryPagePlacementView,
+        description=(
+            "`size` is the layout's. Every other field is deprecated here: it is "
+            "a card option, saved per placement through `PATCH .../card-options/"
+            "{placement_id}`. A layout save still accepts them, for older "
+            "clients: one sent with a value is saved as the placement's option, "
+            "one sent as null clears it, and one left out keeps the saved option. "
+            "A read returns the saved options in `view`."
+        ),
+    )
 
     @property
     def key(self) -> str:
