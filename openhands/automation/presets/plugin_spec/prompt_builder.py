@@ -5,7 +5,7 @@ import os
 from collections.abc import Mapping
 from typing import Any
 
-from outcome_prompt import outcome_context_section
+from outcome_prompt import outcome_context_section, worklog_context_section
 
 
 def build_user_prompt(
@@ -40,6 +40,11 @@ More activity arrived on the same subject while this run was queued:
         os.environ if environ is None else environ
     ):
         context_sections.append(outcome_section)
+
+    if worklog_section := worklog_context_section(
+        os.environ if environ is None else environ
+    ):
+        context_sections.append(worklog_section)
 
     if not context_sections:
         return base_prompt

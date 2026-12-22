@@ -62,7 +62,7 @@ import os
 import sys
 import uuid
 
-from outcome_prompt import outcome_secret_env
+from outcome_prompt import outcome_secret_env, worklog_secret_env
 
 
 def _detect_execution_mode(environ) -> tuple[str, str]:
@@ -351,6 +351,9 @@ with workspace_ctx as workspace:
         print(f"  session URL: {session_url}")
     if outcome_env := outcome_secret_env(os.environ):
         conversation.update_secrets(outcome_env)
+
+    if worklog_env := worklog_secret_env(os.environ):
+        conversation.update_secrets(worklog_env)
 
     try:
         print("  sending prompt")

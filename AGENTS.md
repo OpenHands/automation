@@ -440,6 +440,12 @@ scoped to a factory), which the OpenHands server stores and serves
   `deleted` notification, until the receiver's orphan purge runs. A run
   sends it as a Bearer token to a route of a service that accepts it, which
   decides what the factory may do (Enterprise's worklog routes are the first).
+  The conversation presets (`prompt`, `plugin`, `plugin_spec`) hand the token to
+  the agent as the secret `AUTOMATION_FACTORY_TOKEN`, with
+  `AUTOMATION_WORKLOG_URL` (`$OPENHANDS_CLOUD_API_URL/api/service/worklog`), and
+  document both in the prompt (`presets/outcome_prompt.py`, next to the outcome
+  variables; `plugin_spec` builds the section in `prompt_builder.py`). Neither
+  is set when the run has no token or no server URL.
   The token carries the authority of the automation's code: whoever controls
   what a factory automation runs can use it. `PATCH` of a factory automation needs
   `manage_automations` (see Factories), but git sync, plugin refs and external

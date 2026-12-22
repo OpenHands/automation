@@ -103,7 +103,12 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from outcome_prompt import outcome_context_section, outcome_secret_env
+from outcome_prompt import (
+    outcome_context_section,
+    outcome_secret_env,
+    worklog_context_section,
+    worklog_secret_env,
+)
 
 
 def _detect_execution_mode(environ) -> tuple[str, str]:
@@ -690,6 +695,9 @@ More activity arrived on the same subject while this run was queued:
     if outcome_section := outcome_context_section(os.environ):
         context_sections.append(outcome_section)
 
+    if worklog_section := worklog_context_section(os.environ):
+        context_sections.append(worklog_section)
+
     # Prepend context sections to the user prompt
     if context_sections:
         context_block = "\n\n".join(context_sections)
@@ -872,6 +880,9 @@ More activity arrived on the same subject while this run was queued:
 
     if outcome_env := outcome_secret_env(os.environ):
         conversation.update_secrets(outcome_env)
+
+    if worklog_env := worklog_secret_env(os.environ):
+        conversation.update_secrets(worklog_env)
 
     report_phase("Agent is working on the task")
     threading.Thread(target=_phase_poster, name="phase-poster", daemon=True).start()
