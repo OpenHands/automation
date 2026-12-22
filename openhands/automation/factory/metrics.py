@@ -30,6 +30,7 @@ from openhands.automation.models import (
 )
 from openhands.automation.outcome_aggregation import (
     Aggregate,
+    PointAggregate,
     aggregate_points,
     aggregate_total,
     earliest_fact_time,
@@ -523,28 +524,56 @@ def _card_read_error(
     )
 
 
+def _ratio_operands(
+    query: RatioMetricCardQuery,
+) -> tuple[RatioMetricOperand, RatioMetricOperand]:
+    return query.numerator, query.denominator
+
+
+def _operand_definition(
+    factory: FactoryRow, operand: RatioMetricOperand
+) -> OutcomeKeyDefinition:
+    return OutcomeKeyDefinition.model_validate(factory.outcome_keys[operand.key])
+
+
+def _operand_conditions(
+    user: AuthenticatedUser,
+    factory_id: uuid.UUID,
+    operand: RatioMetricOperand,
+    *,
+    since: datetime | None,
+    until: datetime,
+) -> list[ColumnElement[bool]]:
+    return _fact_conditions(user, factory_id, key=operand.key, since=since, until=until)
+
+
 def _outcome_key_read_error(
     factory: FactoryRow,
     card: MetricCardDeclaration,
     placement_id: str,
     as_of: UtcDatetime,
 ) -> FactoryPageCardRead | None:
-    if reason := unsupported_outcome_key_reason(factory, card.query.key):
-        return _card_read_error(
-            placement_id=placement_id,
-            card_id=card.id,
-            as_of=as_of,
-            code="unsupported_outcome_key",
-            message=f"Outcome key {card.query.key!r} is not supported: {reason}",
-        )
-    if card.query.key not in factory.outcome_key_types:
-        return _card_read_error(
-            placement_id=placement_id,
-            card_id=card.id,
-            as_of=as_of,
-            code="outcome_key_not_found",
-            message=f"Outcome key {card.query.key!r} is not registered",
-        )
+    if isinstance(card.query, RatioMetricCardQuery):
+        operands = _ratio_operands(card.query)
+    else:
+        operands = (card.query,)
+    for operand in operands:
+        if reason := unsupported_outcome_key_reason(factory, operand.key):
+            return _card_read_error(
+                placement_id=placement_id,
+                card_id=card.id,
+                as_of=as_of,
+                code="unsupported_outcome_key",
+                message=f"Outcome key {operand.key!r} is not supported: {reason}",
+            )
+        if operand.key not in factory.outcome_key_types:
+            return _card_read_error(
+                placement_id=placement_id,
+                card_id=card.id,
+                as_of=as_of,
+                code="outcome_key_not_found",
+                message=f"Outcome key {operand.key!r} is not registered",
+            )
     return None
 
 
@@ -559,8 +588,6 @@ async def _read_time_series_card(
     group_by: TimeSeriesGroupBy,
 ) -> TimeSeriesMetricResult:
     query = card.query
-    if isinstance(query, RatioMetricCardQuery):
-        raise AssertionError("ratio metric cards do not support time-series reads yet")
 
     def conditions(since: datetime | None) -> list[ColumnElement[bool]]:
         return _fact_conditions(
@@ -572,9 +599,29 @@ async def _read_time_series_card(
     if since is None:
         # `all` has no lower bound to generate buckets from; anchor on the
         # first fact instead of walking buckets back to year zero.
-        since = await earliest_fact_time(
-            session, conditions(None), supported.reporting, stream_name
-        )
+        if isinstance(query, RatioMetricCardQuery):
+            earliest: list[datetime] = []
+            for operand in _ratio_operands(query):
+                definition = _operand_definition(factory, operand)
+                found = await earliest_fact_time(
+                    session,
+                    _operand_conditions(
+                        user,
+                        factory.id,
+                        operand,
+                        since=None,
+                        until=window.until,
+                    ),
+                    definition.reporting,
+                    operand.stream_name,
+                )
+                if found is not None:
+                    earliest.append(found)
+            since = min(earliest) if earliest else None
+        else:
+            since = await earliest_fact_time(
+                session, conditions(None), supported.reporting, stream_name
+            )
     if since is not None:
         since = cap_bucket_since(since, window.until, group_by)
     bucket_starts = (
@@ -588,6 +635,77 @@ async def _read_time_series_card(
     # key's facts count at their period's start, before that cut.
     covered = window.model_copy(update={"since": bucket_starts[0]})
     bucket_conditions = conditions(covered.since)
+    if isinstance(query, RatioMetricCardQuery):
+        numerator, denominator = _ratio_operands(query)
+        numerator_definition = _operand_definition(factory, numerator)
+        denominator_definition = _operand_definition(factory, denominator)
+        numerator_conditions = _operand_conditions(
+            user,
+            factory.id,
+            numerator,
+            since=covered.since,
+            until=window.until,
+        )
+        denominator_conditions = _operand_conditions(
+            user,
+            factory.id,
+            denominator,
+            since=covered.since,
+            until=window.until,
+        )
+        numerator_reports = await aggregate_points(
+            session,
+            numerator_conditions,
+            numerator.operation,
+            group_by,
+            numerator_definition.reporting,
+            numerator.stream_name,
+        )
+        denominator_reports = await aggregate_points(
+            session,
+            denominator_conditions,
+            denominator.operation,
+            group_by,
+            denominator_definition.reporting,
+            denominator.stream_name,
+        )
+        if denominator_definition.reporting == "periods":
+            assert denominator_definition.grain is not None
+            denominator_points = [
+                TimeSeriesMetricPoint(**asdict(point))
+                for point in fill_periods_points(
+                    bucket_starts,
+                    denominator_reports,
+                    await reported_periods(
+                        session,
+                        denominator_conditions,
+                        group_by,
+                        denominator.stream_name,
+                    ),
+                    now=window.until,
+                    group_by=group_by,
+                    grain=denominator_definition.grain,
+                )
+            ]
+        else:
+            denominator_points = [
+                TimeSeriesMetricPoint(**asdict(point))
+                for point in fill_events_points(
+                    bucket_starts,
+                    denominator_reports,
+                    now=window.until,
+                    group_by=group_by,
+                    operation=denominator.operation,
+                )
+            ]
+        return TimeSeriesMetricResult(
+            group_by=group_by,
+            window=covered,
+            points=_ratio_time_series_points(
+                bucket_starts, numerator_reports, denominator_points
+            ),
+        )
+
     reports = await aggregate_points(
         session,
         bucket_conditions,
@@ -693,6 +811,43 @@ def _stream_conditions(
     return [*conditions, AutomationOutcomeValue.stream_name == stream_name]
 
 
+def _ratio_aggregate(numerator: Aggregate, denominator: Aggregate) -> Aggregate:
+    denominator_value = float(denominator.value or 0)
+    numerator_value = float(numerator.value or 0)
+    return Aggregate(
+        value=None if denominator_value == 0 else numerator_value / denominator_value,
+        count=denominator.count,
+    )
+
+
+def _ratio_time_series_points(
+    bucket_starts: list[datetime],
+    numerator_reports: list[PointAggregate],
+    denominator_points: list[TimeSeriesMetricPoint],
+) -> list[TimeSeriesMetricPoint]:
+    numerator_by_time = {point.time: point for point in numerator_reports}
+    denominator_by_time = {point.time: point for point in denominator_points}
+    points: list[TimeSeriesMetricPoint] = []
+    for start in bucket_starts:
+        denominator = denominator_by_time[start]
+        denominator_value = float(denominator.value or 0)
+        numerator = numerator_by_time.get(start)
+        numerator_value = float(numerator.value or 0) if numerator is not None else 0
+        points.append(
+            TimeSeriesMetricPoint(
+                time=start,
+                value=None
+                if denominator_value == 0
+                else numerator_value / denominator_value,
+                count=denominator.count,
+                state=denominator.state,
+                reported=denominator.reported,
+                expected=denominator.expected,
+            )
+        )
+    return points
+
+
 async def _latest_outcome_value(
     session: AsyncSession,
     conditions: list[ColumnElement[bool]],
@@ -725,12 +880,62 @@ async def _read_scalar_metric_card(
         factory.outcome_keys[card.query.key]
     )
     if isinstance(card.query, RatioMetricCardQuery):
-        return _card_read_error(
+        numerator, denominator = _ratio_operands(card.query)
+        if view.group_by is None or view.group_by == "none":
+            numerator_definition = _operand_definition(factory, numerator)
+            denominator_definition = _operand_definition(factory, denominator)
+            aggregate = _ratio_aggregate(
+                await aggregate_total(
+                    session,
+                    _operand_conditions(
+                        user,
+                        factory.id,
+                        numerator,
+                        since=window.since,
+                        until=window.until,
+                    ),
+                    numerator.operation,
+                    numerator_definition.reporting,
+                    numerator.stream_name,
+                ),
+                await aggregate_total(
+                    session,
+                    _operand_conditions(
+                        user,
+                        factory.id,
+                        denominator,
+                        since=window.since,
+                        until=window.until,
+                    ),
+                    denominator.operation,
+                    denominator_definition.reporting,
+                    denominator.stream_name,
+                ),
+            )
+            return FactoryPageCardRead(
+                placement_id=placement_id,
+                card_id=card.id,
+                as_of=as_of,
+                result=ScalarMetricResult(
+                    value=aggregate.value,
+                    count=aggregate.count,
+                    window=window,
+                ),
+            )
+        group_by: TimeSeriesGroupBy = view.group_by
+        return FactoryPageCardRead(
             placement_id=placement_id,
             card_id=card.id,
             as_of=as_of,
-            code="operation_not_supported",
-            message="Ratio metric reads are not implemented by this service release",
+            result=await _read_time_series_card(
+                session=session,
+                user=user,
+                factory=factory,
+                card=card,
+                supported=supported,
+                window=window,
+                group_by=group_by,
+            ),
         )
     if message := _operation_error(card.query.key, supported, card.query.operation):
         return _card_read_error(
