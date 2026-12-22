@@ -170,6 +170,124 @@ async def test_a_null_field_goes_back_to_the_declaration_and_the_last_one_drops_
     assert await _rows(async_session) == {}
 
 
+async def test_title_and_footer_are_options(async_client, async_session):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+
+    total = await async_client.patch(
+        f"{options}/total",
+        json={"options": {"title": "  Merged this week  ", "footer": "as_of"}},
+    )
+    bars = await async_client.patch(
+        f"{options}/bars", json={"options": {"title": "x" * 80, "window": "7d"}}
+    )
+
+    assert total.status_code == bars.status_code == 200, (total.text, bars.text)
+    assert total.json()["options"] == {"title": "Merged this week", "footer": "as_of"}
+    assert await _rows(async_session) == {
+        "total": {"title": "Merged this week", "footer": "as_of"},
+        "bars": {"title": "x" * 80, "window": "7d"},
+    }
+    assert await _listed(async_client, options) == await _rows(async_session)
+
+
+@pytest.mark.parametrize("footer", ["count", "total", "as_of", "none"])
+async def test_each_footer_value_is_accepted(async_client, async_session, footer):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+
+    saved = await async_client.patch(
+        f"{options}/total", json={"options": {"footer": footer}}
+    )
+
+    assert saved.status_code == 200, saved.text
+    assert await _rows(async_session) == {"total": {"footer": footer}}
+
+
+async def test_a_null_title_or_footer_is_cleared_and_leaves_the_rest(
+    async_client, async_session
+):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+    await async_client.patch(
+        f"{options}/total",
+        json={"options": {"title": "Merged", "footer": "count", "window": "7d"}},
+    )
+
+    no_title = await async_client.patch(
+        f"{options}/total", json={"options": {"title": None}}
+    )
+    assert no_title.json()["options"] == {"footer": "count", "window": "7d"}
+
+    no_footer = await async_client.patch(
+        f"{options}/total", json={"options": {"footer": None, "window": None}}
+    )
+    assert no_footer.status_code == 200, no_footer.text
+    assert no_footer.json()["options"] == {}
+    assert await _rows(async_session) == {}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param({"title": ""}, id="empty title"),
+        pytest.param({"title": "   "}, id="blank title"),
+        pytest.param({"title": "x" * 81}, id="title over 80 characters"),
+        pytest.param({"title": 7}, id="title not a string"),
+        pytest.param({"footer": "sum"}, id="unknown footer"),
+        pytest.param({"title": "Merged", "size": "large"}, id="title with a size"),
+    ],
+)
+async def test_invalid_title_or_footer_is_422_and_keeps_what_was_saved(
+    async_client, async_session, value
+):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, TWO_PLACEMENTS, 0)
+    await async_client.patch(
+        f"{options}/total", json={"options": {"title": "Merged", "footer": "count"}}
+    )
+
+    refused = await async_client.patch(f"{options}/total", json={"options": value})
+
+    assert refused.status_code == 422, refused.text
+    assert await _rows(async_session) == {
+        "total": {"title": "Merged", "footer": "count"}
+    }
+
+
+async def test_a_title_does_not_let_an_option_the_key_cannot_take_through(
+    async_client, async_session
+):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, [{"card_id": "queue-depth"}], 0)
+
+    refused = await async_client.patch(
+        f"{options}/queue-depth",
+        json={"options": {"title": "Queue", "headline": "rate"}},
+    )
+    titled = await async_client.patch(
+        f"{options}/queue-depth", json={"options": {"title": "Queue"}}
+    )
+
+    assert refused.status_code == 422
+    assert refused.json()["detail"][0]["type"] == "view_not_supported"
+    assert titled.status_code == 200, titled.text
+    assert await _rows(async_session) == {"queue-depth": {"title": "Queue"}}
+
+
+async def test_a_platform_card_can_have_a_title_and_footer(async_client, async_session):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, [{"card_id": "platform:runs"}], 0)
+
+    saved = await async_client.patch(
+        f"{options}/platform:runs",
+        json={"options": {"title": "Runs", "footer": "none"}},
+    )
+
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["options"] == {"title": "Runs", "footer": "none"}
+
+
 async def test_reset_removes_one_placement_and_leaves_the_other(
     async_client, async_session
 ):

@@ -1,9 +1,9 @@
 """Saved options of each card placement on a factory page.
 
-The layout (``factory_pages``) says which cards are on the page and in what
-order. What someone changed about one placement of a card (its window, chart,
-headline...) is stored here, one row per placement, so two people changing
-different placements never write the same row.
+The layout (``factory_pages``) says which cards are on the page, in what order
+and at what size. What someone changed about one placement of a card (its title,
+footer, window, chart, headline...) is stored here, one row per placement, so
+two people changing different placements never write the same row.
 
 Every write to a factory's page (a layout save, an options write, a spec update
 that removes a card) takes ``lock_page_writes`` first. They run one after the
@@ -24,27 +24,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from openhands.automation.auth import AuthenticatedUser, require_permission
 from openhands.automation.db import get_session, using_sqlite
 from openhands.automation.factory.metrics import (
+    MetricCardDefaultView,
     _card_by_id,
-    _operation_error,
     _stored_metrics,
+    saved_view_error,
 )
 from openhands.automation.models import (
     Factory as FactoryRow,
     FactoryPage as FactoryPageRow,
     FactoryPageCardOptions as OptionsRow,
 )
-from openhands.automation.outcome_key_registry import unsupported_outcome_key_reason
 from openhands.automation.schemas import (
     PLACED_CARD_ID_PATTERN,
-    FactoryMetricCardDefaultView,
-    OutcomeKeyDefinition,
+    FactoryPagePlacementView,
 )
 
 
 PAGE_ID: Final = "default"
 PLATFORM_PREFIX: Final = "platform:"
-# Bucket and period sizes, finest first.
-_GRAINS: Final = ("hour", "day", "week", "month")
 
 router = APIRouter(prefix="/v1/factories", tags=["Factory page card options"])
 
@@ -60,21 +57,22 @@ _PlacementId = Annotated[
 class FactoryCardOptionsPatch(BaseModel):
     """Options to change on one placement.
 
-    ``options`` has the fields of a declaration's ``default_view`` except
-    ``size``, which belongs to the layout. A field sent with a value is set. A
-    field sent as ``null`` is cleared, so the card falls back to what the
-    declaration says. A field left out is not touched.
+    ``options`` has the fields of a placement's ``view`` except ``size``, which
+    belongs to the layout: a declaration's ``default_view`` fields, ``title`` and
+    ``footer``. A field sent with a value is set. A field sent as ``null`` is
+    cleared, so the card falls back to what the declaration says. A field left
+    out is not touched.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    options: FactoryMetricCardDefaultView
+    options: FactoryPagePlacementView
 
     @field_validator("options")
     @classmethod
     def no_layout_fields(
-        cls, value: FactoryMetricCardDefaultView
-    ) -> FactoryMetricCardDefaultView:
+        cls, value: FactoryPagePlacementView
+    ) -> FactoryPagePlacementView:
         if "size" in value.model_fields_set:
             raise ValueError("size is part of the page layout, not a card option")
         return value
@@ -103,43 +101,6 @@ def _declared(factory: FactoryRow) -> set[str]:
         return set(_card_by_id(_stored_metrics(factory)))
     except ValueError:
         return set()
-
-
-def options_error(
-    factory: FactoryRow, card_id: str, options: dict[str, Any]
-) -> str | None:
-    """Why ``options`` do not fit the card's outcome key, if they do not.
-
-    The checks of a placement view saved on the layout: ``rate_of`` must fit the
-    key, no ``rate`` headline on a level, no ``group_by`` finer than the key's
-    period. A platform card has no key. Only the fields set are checked.
-    """
-    card = _card_by_id(_stored_metrics(factory)).get(card_id)
-    if card is None:
-        return None
-    key = card.query.key
-    if unsupported_outcome_key_reason(factory, key) or (
-        key not in factory.outcome_key_types
-    ):
-        return None
-    definition = OutcomeKeyDefinition.model_validate(factory.outcome_keys[key])
-    if options.get("rate_of") is not None and (
-        message := _operation_error(key, definition, options["rate_of"])
-    ):
-        return message
-    if options.get("headline") == "rate" and definition.kind == "level":
-        return f"A rate headline does not apply to outcome key {key!r}, a level"
-    group_by = options.get("group_by")
-    if (
-        group_by not in (None, "none")
-        and definition.grain is not None
-        and _GRAINS.index(group_by) < _GRAINS.index(definition.grain)
-    ):
-        return (
-            f"group_by {group_by} is finer than the {definition.grain} "
-            f"periods of outcome key {key!r}"
-        )
-    return None
 
 
 async def lock_page_writes(session: AsyncSession, factory_id: uuid.UUID) -> None:
@@ -327,7 +288,9 @@ async def patch_card_options(
     )
     merged = {**(row.options if row else {}), **changes}
     merged = {name: value for name, value in merged.items() if value is not None}
-    if message := options_error(factory, card_id, merged):
+    if message := saved_view_error(
+        factory, card_id, MetricCardDefaultView.from_placement_view(merged)
+    ):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             [

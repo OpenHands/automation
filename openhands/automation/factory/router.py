@@ -21,11 +21,11 @@ from openhands.automation.auth import (
     require_permission,
 )
 from openhands.automation.db import get_session, using_sqlite
-from openhands.automation.factory.metrics import MetricCardDefaultView, saved_view_error
 from openhands.automation.factory.card_options import (
     lock_page_writes,
     sweep_page_options,
 )
+from openhands.automation.factory.metrics import MetricCardDefaultView, saved_view_error
 from openhands.automation.factory.spec_protection import (
     assert_direct_automation_edit_allowed,
     assert_direct_factory_edit_allowed,
