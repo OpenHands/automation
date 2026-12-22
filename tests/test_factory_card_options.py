@@ -332,6 +332,129 @@ async def test_a_page_nobody_arranged_takes_options_by_card_id(
     assert saved.status_code == 200, saved.text
 
 
+MADE_UP_PLACEMENTS = ["platform:runs-2", "platform:nope"]
+
+
+async def _unarranged(client, session, how: str) -> tuple[str, str, Factory]:
+    factory = await _factory(session)
+    page, options = _urls(factory)
+    if how == "reset":
+        await _put_layout(client, page, [], 0)
+        await _put_layout_null(client, page, 1)
+    return page, options, factory
+
+
+@pytest.mark.parametrize("how", ["no_row", "reset"])
+@pytest.mark.parametrize("placement", MADE_UP_PLACEMENTS)
+async def test_a_page_nobody_arranged_refuses_an_id_that_is_not_a_card(
+    async_client, async_session, how, placement
+):
+    _page, options, _factory_row = await _unarranged(async_client, async_session, how)
+
+    refused = await async_client.patch(
+        f"{options}/{placement}", json={"options": {"window": "7d"}}
+    )
+
+    assert refused.status_code == 404, refused.text
+    assert refused.json()["detail"] == "That placement is not on the page"
+    assert await _rows(async_session) == {}
+
+
+@pytest.mark.parametrize("how", ["no_row", "reset"])
+@pytest.mark.parametrize(
+    "placement", ["platform:runs", "platform:runs-per-day", "merged-prs"]
+)
+async def test_a_page_nobody_arranged_takes_a_platform_or_declared_card(
+    async_client, async_session, how, placement
+):
+    _page, options, _factory_row = await _unarranged(async_client, async_session, how)
+
+    saved = await async_client.patch(
+        f"{options}/{placement}", json={"options": {"title": "T"}}
+    )
+
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["card_id"] == placement
+    assert await _rows(async_session) == {placement: {"title": "T"}}
+
+
+async def test_an_arranged_page_still_takes_any_placement_id_it_names(
+    async_client, async_session
+):
+    page, options = _urls(await _factory(async_session))
+    await _put_layout(
+        async_client,
+        page,
+        [{"card_id": "platform:runs", "placement_id": "platform:runs-2"}],
+        0,
+    )
+
+    saved = await async_client.patch(
+        f"{options}/platform:runs-2", json={"options": {"window": "7d"}}
+    )
+    refused = await async_client.patch(
+        f"{options}/platform:nope", json={"options": {"window": "7d"}}
+    )
+
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["card_id"] == "platform:runs"
+    assert refused.status_code == 404, refused.text
+    assert await _rows(async_session) == {"platform:runs-2": {"window": "7d"}}
+
+
+async def _store_made_up_rows(session, factory: Factory) -> None:
+    for placement in MADE_UP_PLACEMENTS:
+        session.add(
+            FactoryPageCardOptions(
+                factory_id=factory.id,
+                page_id="default",
+                placement_id=placement,
+                card_id=placement,
+                options={"window": "7d"},
+            )
+        )
+    await session.commit()
+
+
+async def test_a_made_up_row_already_stored_is_not_on_the_page(
+    async_client, async_session
+):
+    factory = await _factory(async_session)
+    page, options = _urls(factory)
+    await _store_made_up_rows(async_session, factory)
+
+    assert (await async_client.get(page)).json()["cards"] is None
+    assert await _listed(async_client, options) == {}
+
+    await async_client.patch(
+        f"{options}/platform:runs", json={"options": {"window": "30d"}}
+    )
+
+    cards = (await async_client.get(page)).json()["cards"]
+    assert [card["card_id"] for card in cards] == [
+        "merged-prs",
+        "reviewed-prs",
+        "queue-depth",
+        "platform:runs",
+    ]
+    assert await _listed(async_client, options) == {"platform:runs": {"window": "30d"}}
+
+
+async def test_a_made_up_row_can_be_reset_and_goes_when_the_page_is_reset(
+    async_client, async_session
+):
+    factory = await _factory(async_session)
+    page, options = _urls(factory)
+    await _store_made_up_rows(async_session, factory)
+
+    reset = await async_client.delete(f"{options}/platform:runs-2")
+    assert reset.status_code == 204
+    assert set(await _rows(async_session)) == {"platform:nope"}
+
+    await _put_layout_null(async_client, page, 0)
+    assert await _rows(async_session) == {}
+
+
 async def test_a_platform_card_can_have_options(async_client, async_session):
     page, options = _urls(await _factory(async_session))
     await _put_layout(async_client, page, [{"card_id": "platform:runs"}], 0)

@@ -363,3 +363,42 @@ def test_upgrade_leaves_a_layout_2_2_0_could_not_have_written(db_url):
         assert "repeats one" in logged
     finally:
         world.engine.dispose()
+
+
+def test_downgrade_does_not_put_a_made_up_placement_in_the_default_layout(db_url):
+    world = World(db_url)
+    try:
+        migrate(db_url, "upgrade", "053")
+        world.seed_053()
+        migrate(db_url, "upgrade", "054")
+        # Rows an earlier build of this branch stored for ids that are not cards.
+        for factory_id in (world.unarranged, world.reset):
+            for made_up in ("platform:runs-2", "platform:nope"):
+                world.add_option(factory_id, made_up, made_up, {"window": "7d"})
+        world.add_option(
+            world.unarranged, "merged-prs", "merged-prs", {"window": "30d"}
+        )
+        world.add_option(
+            world.reset, "platform:failed", "platform:failed", {"title": "F"}
+        )
+        logged = migrate(db_url, "downgrade", "053")
+
+        pages = world.pages()
+        assert pages[world.unarranged] == (
+            [{"card_id": "merged-prs", "view": {"window": "30d"}}],
+            1,
+        )
+        reset_layout = pages[world.reset][0]
+        assert reset_layout is not None
+        assert [p["card_id"] for p in reset_layout] == [
+            "platform:runs",
+            "platform:completed",
+            "platform:failed",
+            "platform:success-rate",
+            "platform:runs-per-day",
+        ]
+        assert reset_layout[2]["view"] == {"title": "F"}
+        assert "'platform:runs-2'" in logged and "'platform:nope'" in logged
+        assert "it is not on the page's layout" in logged
+    finally:
+        world.engine.dispose()

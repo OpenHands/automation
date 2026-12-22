@@ -24,13 +24,13 @@ from openhands.automation.db import get_session, using_sqlite
 from openhands.automation.factory.card_options import (
     default_layout,
     lock_page_writes,
+    page_options,
     save_sent_options,
     sweep_page_options,
 )
 from openhands.automation.factory.metrics import MetricCardDefaultView, saved_view_error
 from openhands.automation.factory.page_options import (
     layout_placement,
-    placed_options,
     sent_options,
     with_options,
 )
@@ -422,7 +422,7 @@ async def _page_with_options(
     session: AsyncSession, factory: FactoryRow, row: FactoryPageRow | None
 ) -> FactoryPage:
     cards = None if row is None else row.cards
-    options = await placed_options(session, factory.id, cards)
+    options = await page_options(session, factory, cards)
     if cards is None and options:
         # The page shows the default layout, and some of its placements have
         # options. Older clients read options only from saved placements, so
@@ -501,7 +501,7 @@ async def put_factory_page(
         raise HTTPException(
             status.HTTP_409_CONFLICT, "Someone else changed this page. Load it again."
         )
-    await sweep_page_options(session, factory.id, cards)
+    await sweep_page_options(session, factory, cards)
     await save_sent_options(
         session,
         factory.id,

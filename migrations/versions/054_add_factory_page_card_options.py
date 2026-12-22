@@ -193,19 +193,27 @@ def _valid_for_2_2_0(name: str, value: Any) -> Any:
     return None
 
 
-def _default_card_ids(spec_metadata: Any, outcome_keys: Any) -> list[str]:
-    """The cards Canvas draws on a page nobody arranged."""
+def _declared_cards(spec_metadata: Any) -> list[dict[str, Any]]:
     metadata = spec_metadata if isinstance(spec_metadata, dict) else {}
     metrics = metadata.get("metrics")
     if not isinstance(metrics, dict):
         manifest = metadata.get("manifest")
         metrics = manifest.get("metrics") if isinstance(manifest, dict) else None
     cards = metrics.get("cards") if isinstance(metrics, dict) else None
+    if not isinstance(cards, list):
+        return []
+    return [
+        card
+        for card in cards
+        if isinstance(card, dict) and isinstance(card.get("id"), str)
+    ]
+
+
+def _default_card_ids(spec_metadata: Any, outcome_keys: Any) -> list[str]:
+    """The cards Canvas draws on a page nobody arranged."""
     keys = outcome_keys if isinstance(outcome_keys, dict) else {}
     ids = []
-    for card in cards if isinstance(cards, list) else []:
-        if not isinstance(card, dict) or not isinstance(card.get("id"), str):
-            continue
+    for card in _declared_cards(spec_metadata):
         if card.get("type") == "table":
             query = card.get("query")
             key = query.get("key") if isinstance(query, dict) else None
@@ -256,10 +264,21 @@ def _write_options_back_into_layouts() -> None:
                 factory.spec_metadata if factory else None,
                 factory.outcome_keys if factory else None,
             )
+            # Only a card the page can have: a made-up id (`platform:runs-2`)
+            # stored by an earlier build is not a card, and is dropped below.
+            placeable = {
+                *PLATFORM_CARD_IDS,
+                *(
+                    card["id"]
+                    for card in _declared_cards(
+                        factory.spec_metadata if factory else None
+                    )
+                ),
+            }
             ids += [
                 key
                 for key, (card_id, _options) in placements.items()
-                if key == card_id and key not in ids
+                if key == card_id and key not in ids and key in placeable
             ]
             cards = [{"card_id": card_id, "view": {}} for card_id in ids]
         layout = []

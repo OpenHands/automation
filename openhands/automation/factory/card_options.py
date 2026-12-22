@@ -131,7 +131,8 @@ def default_layout(
         for card in declared
         if card.type != "table" or _draws_as_table(keys.get(card.query.key))
     ] or list(PLATFORM_CARD_IDS)
-    ids += [placement for placement in options if placement not in ids]
+    placeable = placeable_on_default_page(factory)
+    ids += [p for p in options if p not in ids and p in placeable]
     return [{"card_id": card_id, "view": {}} for card_id in ids]
 
 
@@ -140,6 +141,26 @@ def _declared(factory: FactoryRow) -> set[str]:
         return set(_card_by_id(_stored_metrics(factory)))
     except ValueError:
         return set()
+
+
+def placeable_on_default_page(factory: FactoryRow) -> set[str]:
+    """The placement ids a page nobody arranged can have: a declared card or one
+    of the platform cards. Its placements are card ids, so this also holds every
+    placement of the default layout. Anything else, such as ``platform:runs-2``,
+    is not a card."""
+    return _declared(factory) | set(PLATFORM_CARD_IDS)
+
+
+async def page_options(
+    session: AsyncSession, factory: FactoryRow, cards: list[dict[str, Any]] | None
+) -> dict[str, OptionsRow]:
+    """``placed_options``, and on a page nobody arranged only the rows of
+    placements it can have, so a row stored for a made-up id is never shown."""
+    options = await placed_options(session, factory.id, cards)
+    if cards is not None:
+        return options
+    placeable = placeable_on_default_page(factory)
+    return {key: row for key, row in options.items() if key in placeable}
 
 
 async def lock_page_writes(session: AsyncSession, factory_id: uuid.UUID) -> None:
@@ -165,22 +186,23 @@ async def lock_page_writes(session: AsyncSession, factory_id: uuid.UUID) -> None
 
 
 async def sweep_page_options(
-    session: AsyncSession, factory_id: uuid.UUID, cards: list[dict[str, Any]] | None
+    session: AsyncSession, factory: FactoryRow, cards: list[dict[str, Any]] | None
 ) -> None:
     """Delete the options of placements a saved layout no longer has.
 
     Run in the transaction of the layout save. A placement id that now names
     another card loses its options too. ``cards`` of ``None`` is the default
-    layout, where a placement is known by its card id.
+    layout, where a placement is known by its card id and only a card the page
+    can have keeps its options.
     """
     rows = (
         await session.scalars(
             select(OptionsRow).where(
-                OptionsRow.factory_id == factory_id, OptionsRow.page_id == PAGE_ID
+                OptionsRow.factory_id == factory.id, OptionsRow.page_id == PAGE_ID
             )
         )
     ).all()
-    kept = await placed_options(session, factory_id, cards)
+    kept = await page_options(session, factory, cards)
     for row in rows:
         if row.placement_id not in kept:
             # Through the session, so a row written again for the same placement
@@ -300,8 +322,8 @@ async def list_card_options(
     """The saved options of the page's placements. A placement with none is left
     out. Rows of placements no longer on the layout are never returned."""
     factory = await _get_org_factory(session, user.org_id, factory_id)
-    options = await placed_options(
-        session, factory.id, await saved_layout(session, factory.id)
+    options = await page_options(
+        session, factory, await saved_layout(session, factory.id)
     )
     return FactoryCardOptionsList(options=[_entry(row) for row in options.values()])
 
@@ -326,7 +348,12 @@ async def patch_card_options(
     factory = await _get_org_factory(session, user.org_id, factory_id)
     await lock_page_writes(session, factory.id)
     layout = await _layout(session, factory.id)
-    card_id = placement_id if layout is None else layout.get(placement_id)
+    if layout is None:
+        card_id = (
+            placement_id if placement_id in placeable_on_default_page(factory) else None
+        )
+    else:
+        card_id = layout.get(placement_id)
     declared = _declared(factory)
     if card_id is None or (
         not card_id.startswith(PLATFORM_PREFIX) and card_id not in declared
@@ -387,7 +414,9 @@ async def reset_card_options(
     user: AuthenticatedUser = Depends(_require_manage_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> None:
-    """Reset a placement to its declaration. 204 whether or not it had options."""
+    """Reset a placement to its declaration. 204 whether or not it had options,
+    and for a placement id the page cannot have: that is how a row stored for
+    one before the page checked ids is removed."""
     factory = await _get_org_factory(session, user.org_id, factory_id)
     await lock_page_writes(session, factory.id)
     await session.execute(
