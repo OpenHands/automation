@@ -30,10 +30,12 @@ from pydantic import (
 )
 
 from openhands.automation.factory.metrics import (
+    AggregateMetricCardQuery,
     FactoryMetricsDefinition,
     RatioMetricCardQuery,
     ScalarMetricCardDeclaration,
     TableMetricCardDeclaration,
+    TableMetricCardQuery,
     outcome_declarations_for_manifest,
 )
 from openhands.automation.outcome_values import OutcomeAggregation, check_aggregation
@@ -1025,111 +1027,82 @@ def _factory_metrics_reference_errors(
             )
         )
 
+    def referenced_definition(
+        card_id: str,
+        query: AggregateMetricCardQuery | TableMetricCardQuery,
+        location: str,
+        role: str = "",
+    ) -> dict[str, Any] | None:
+        """The definition of the query's key, after checking its key and stream."""
+        definition = registered_definition(
+            card_id=card_id,
+            key=query.key,
+            role=f"{role or 'outcome'}_key",
+            location=f"{location}.key",
+        )
+        if definition is not None and query.stream_name is not None:
+            validate_stream_reference(
+                card_id=card_id,
+                key=query.key,
+                stream_name=query.stream_name,
+                role=role,
+                location=f"{location}.stream_name",
+            )
+        return definition
+
+    def validate_aggregate(
+        card_id: str,
+        query: AggregateMetricCardQuery,
+        location: str,
+        role: str = "",
+    ) -> None:
+        definition = referenced_definition(card_id, query, location, role)
+        if definition is None:
+            return
+        if message := _metric_operation_error(query.key, definition, query.operation):
+            errors.append(
+                FactorySpecPreflightError(
+                    code=f"metric_card_{'ratio_' if role else ''}operation_unsupported",
+                    location=f"{location}.operation",
+                    message=f"Metric card `{card_id}` is invalid: {message}.",
+                    hint=(
+                        "Choose an operation compatible with the declared outcome "
+                        "key type."
+                    ),
+                )
+            )
+
     for index, card in enumerate(metrics.cards):
         errors += _metric_card_view_errors(card, index)
-        query = card.query
         location = f"factory.metrics.cards.{index}.query"
         if isinstance(card, ScalarMetricCardDeclaration):
-            scalar_query = card.query
-            if isinstance(scalar_query, RatioMetricCardQuery):
-                for role in ("numerator", "denominator"):
-                    operand = getattr(scalar_query, role)
-                    definition = registered_definition(
-                        card_id=card.id,
-                        key=operand.key,
-                        role=f"{role}_key",
-                        location=f"{location}.{role}.key",
-                    )
-                    if definition is None:
-                        continue
-                    if operand.stream_name is not None:
-                        validate_stream_reference(
-                            card_id=card.id,
-                            key=operand.key,
-                            stream_name=operand.stream_name,
-                            role=role,
-                            location=f"{location}.{role}.stream_name",
-                        )
-                    typed = OutcomeKeyDefinition.model_validate(definition)
-                    if message := scalar_query.unsupported_operand_reason(
-                        role, typed, operand.operation
-                    ):
-                        errors.append(
-                            FactorySpecPreflightError(
-                                code="metric_card_ratio_operation_unsupported",
-                                location=f"{location}.{role}.operation",
-                                message=(
-                                    f"Metric card `{card.id}` is invalid: {message}."
-                                ),
-                                hint=(
-                                    "Choose an operation compatible with the "
-                                    f"{role} outcome key type."
-                                ),
-                            )
-                        )
-                if card.display is not None and card.display.format not in (
-                    None,
-                    "percent",
-                ):
-                    errors.append(
-                        FactorySpecPreflightError(
-                            code="metric_card_display_unsupported",
-                            location=f"factory.metrics.cards.{index}.display.format",
-                            message=(
-                                f"Metric card `{card.id}` is invalid: ratio "
-                                "queries must use percent display format."
-                            ),
-                            hint="Set display.format to `percent` or omit it.",
-                        )
-                    )
+            if not isinstance(card.query, RatioMetricCardQuery):
+                validate_aggregate(card.id, card.query, location)
                 continue
-            definition = registered_definition(
-                card_id=card.id,
-                key=query.key,
-                role="outcome_key",
-                location=f"{location}.key",
-            )
-            if definition is None:
-                continue
-            if query.stream_name is not None:
-                validate_stream_reference(
-                    card_id=card.id,
-                    key=query.key,
-                    stream_name=query.stream_name,
-                    role="",
-                    location=f"{location}.stream_name",
+            for role in ("numerator", "denominator"):
+                validate_aggregate(
+                    card.id, getattr(card.query, role), f"{location}.{role}", role
                 )
-            if message := _metric_operation_error(
-                scalar_query.key, definition, scalar_query.operation
+            if card.display is not None and card.display.format not in (
+                None,
+                "percent",
             ):
                 errors.append(
                     FactorySpecPreflightError(
-                        code="metric_card_operation_unsupported",
-                        location=f"{location}.operation",
-                        message=f"Metric card `{card.id}` is invalid: {message}.",
-                        hint=(
-                            "Choose an operation compatible with the declared outcome "
-                            "key type."
+                        code="metric_card_display_unsupported",
+                        location=f"factory.metrics.cards.{index}.display.format",
+                        message=(
+                            f"Metric card `{card.id}` is invalid: ratio "
+                            "queries must use percent display format."
                         ),
+                        hint="Set display.format to `percent` or omit it.",
                     )
                 )
             continue
-        definition = registered_definition(
-            card_id=card.id,
-            key=query.key,
-            role="outcome_key",
-            location=f"{location}.key",
-        )
+        query = card.query
+        definition = referenced_definition(card.id, query, location)
         if definition is None:
             continue
-        if query.stream_name is not None:
-            validate_stream_reference(
-                card_id=card.id,
-                key=query.key,
-                stream_name=query.stream_name,
-                role="",
-                location=f"{location}.stream_name",
-            )
         if not isinstance(card, TableMetricCardDeclaration):
             continue
         table_query = card.query

@@ -416,6 +416,24 @@ NULL`). Zero factories is a valid state; there is no default factory.
   sync, plugin refs and external tarball URLs are trusted as the source of an
   automation's code, so whoever controls them controls what runs in a factory.
 
+### Ratio metric cards
+
+A scalar metric card query is either one aggregation (`key`, `stream_name`,
+`operation`) or `{"operation": "ratio", "numerator": {...}, "denominator":
+{...}}`, each operand being such an aggregation. A ratio has no `key` or
+`stream_name` of its own; code that needs a card's keys goes through
+`metric_card_queries`, so both operands are checked. Release the schema and
+preflight change together with the read support: with only the first, a ratio
+card installs and every read answers `operation_not_supported`.
+
+Rolling back is unsafe once a ratio card is installed. The stored
+`spec_metadata` of that factory no longer validates against the previous
+release's models, so `GET /v1/factories` and `GET /v1/factories/{id}` answer
+500 for it, and one such factory breaks the whole list. A release cannot be
+made tolerant after it shipped, so before rolling back, reinstall every factory
+spec that declares a ratio card without it (or remove the card and re-save the
+spec).
+
 ### Factory references from other services
 
 Other services keep a factory's id as a plain reference with no foreign key,
