@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import stat
 import sys
 import uuid
 from collections.abc import AsyncGenerator
@@ -299,6 +300,22 @@ class TestDeleteWorkspace:
         delete_result = _delete_workspace(workspace_base, run_id)
         assert delete_result.outcome is DeleteOutcome.DELETED
         assert delete_result.bytes_freed > 0
+        assert not path.exists()
+
+    def test_deletes_read_only_git_objects(self, workspace_base):
+        # Git writes object and pack files read-only; Windows refuses to
+        # delete those, which left every checkout-holding workspace behind.
+        run_id = _run_id()
+        path = _make_workspace(workspace_base, run_id)
+        objects = path / ".git" / "objects" / "pack"
+        objects.mkdir(parents=True)
+        pack = objects / "pack-0123.pack"
+        pack.write_bytes(b"PACK" + b"\0" * 64)
+        os.chmod(pack, stat.S_IREAD)
+
+        delete_result = _delete_workspace(workspace_base, run_id)
+
+        assert delete_result.outcome is DeleteOutcome.DELETED
         assert not path.exists()
 
     def test_missing_is_idempotent(self, workspace_base):
@@ -1202,7 +1219,7 @@ class TestPurgeTerminalWorkspaces:
         path = _make_workspace(workspace_base, run_id)
         real_rmtree = workspace_utils.shutil.rmtree
 
-        def fail_rmtree(_path):
+        def fail_rmtree(_path, **_kwargs):
             raise PermissionError("locked")
 
         monkeypatch.setattr(workspace_utils.shutil, "rmtree", fail_rmtree)
