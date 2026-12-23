@@ -62,6 +62,7 @@ from openhands.automation.factory.specs import (
     FactorySpecDeleteResponse,
     FactorySpecInstallRequest,
     FactorySpecInstallResponse,
+    FactorySpecPreflightError,
     FactorySpecPreflightRequest,
     FactorySpecPreflightResponse,
     FactorySpecUpdatePreviewResponse,
@@ -718,6 +719,9 @@ def _factory_spec_automation_metadata(
         "manifest": factory_automation.manifest.model_dump(mode="json"),
         # Compared by the next update preview, in the form preflight returns.
         "runtime": factory_automation.runtime.model_dump(mode="json"),
+        **factory_automation.model_dump(
+            include={"max_budget_per_run"}, exclude_unset=True
+        ),
     }
 
 
@@ -986,7 +990,11 @@ def _factory_automation_change(
             after=_change_source(target.plugin.model_dump()),
             after_max_budget_per_run=target.max_budget_per_run,
             changed_fields=["source", "rendered_config", "trigger"]
-            + (["max_budget_per_run"] if target.max_budget_per_run is not None else []),
+            + (
+                ["max_budget_per_run"]
+                if "max_budget_per_run" in target.model_fields_set
+                else []
+            ),
             warnings=_runtime_warnings(target, None),
         )
     metadata = automation.factory_spec_metadata or {}
@@ -1015,6 +1023,20 @@ def _factory_automation_change(
         else ["source"]
     )
     destructive = bool({"source", "repo_path"} & set(changed))
+    declared_budget = target.model_dump(
+        include={"max_budget_per_run"}, exclude_unset=True
+    )
+    installed_budget = (
+        {"max_budget_per_run": metadata["max_budget_per_run"]}
+        if "max_budget_per_run" in metadata
+        else {}
+    )
+    budget_declaration_changed = installed_budget != declared_budget
+    after_budget = (
+        target.max_budget_per_run
+        if destructive or budget_declaration_changed
+        else automation.max_budget_per_run
+    )
     if metadata.get("config") != target.config:
         changed.append("rendered_config")
     target_trigger = target.trigger.model_dump() if target.trigger else None
@@ -1022,7 +1044,7 @@ def _factory_automation_change(
         changed.append("trigger")
     if automation.outcome_stream_name != target.manifest.outcome_stream_name:
         changed.append("outcome_stream_name")
-    if automation.max_budget_per_run != target.max_budget_per_run:
+    if budget_declaration_changed or automation.max_budget_per_run != after_budget:
         changed.append("max_budget_per_run")
     # Members installed before the runtime was recorded have nothing to compare.
     installed_runtime = metadata.get("runtime")
@@ -1053,7 +1075,7 @@ def _factory_automation_change(
         before=before,
         after=after,
         before_max_budget_per_run=automation.max_budget_per_run,
-        after_max_budget_per_run=target.max_budget_per_run,
+        after_max_budget_per_run=after_budget,
         changed_fields=changed,
         warnings=warnings,
     )
@@ -1080,6 +1102,28 @@ def _build_factory_spec_update_preview(
         )
         for factory_automation_key in sorted(current_by_id.keys() | target_by_id.keys())
     ]
+    errors = [
+        FactorySpecPreflightError(
+            code="factory_automation_budget_invalid",
+            location=f"factory.automations.{change.factory_automation_key}.max_budget_per_run",
+            message=conflict,
+            hint="Remove the budget or use the dispatch_run destination.",
+        )
+        for change in changes
+        if (target := target_by_id.get(change.factory_automation_key)) is not None
+        and (
+            conflict := max_budget_per_run_conflict(
+                change.after_max_budget_per_run, trigger=target.trigger
+            )
+        )
+    ]
+    if errors:
+        return FactorySpecUpdatePreviewResponse(
+            valid=False,
+            errors=errors,
+            factory=preflight.factory,
+            inputs=preflight.inputs,
+        )
     counts = Counter(change.type for change in changes)
     # Ties a confirmation to these changes of these rows.
     fingerprint = hashlib.sha256(
@@ -1144,6 +1188,7 @@ def _require_applicable_update(
 async def _soft_delete_factory_spec_automation(
     session: AsyncSession, automation: Automation
 ) -> None:
+    automation.max_budget_per_run = None
     await _soft_delete_automation(
         session,
         automation,
@@ -1293,7 +1338,7 @@ async def update_factory_spec_instance(
             automation.trigger = trigger.model_dump()
             automation.keep_alive = keep_alive
             if "max_budget_per_run" in change.changed_fields:
-                automation.max_budget_per_run = target.max_budget_per_run
+                automation.max_budget_per_run = change.after_max_budget_per_run
             automation.factory_spec_metadata = metadata
         touched.append(automation)
         factory_automations.append(

@@ -1236,8 +1236,8 @@ async def _preflight_factory_automation(
         manifest=manifest,
         config=config,
         trigger=trigger,
-        max_budget_per_run=member.max_budget_per_run,
         runtime=_runtime_summary(source, manifest, required_plugins),
+        **member.model_dump(include={"max_budget_per_run"}, exclude_unset=True),
     )
 
 

@@ -263,8 +263,11 @@ Installs persist each member's cap. Update previews expose
 `before_max_budget_per_run` and `after_max_budget_per_run`, include cap changes
 in `changed_fields` and the fingerprint, and apply them to the stored member.
 Removing the field from a factory declaration or setting it to null clears the
-cap on update. An unchanged cap stays in place, and newly created runs snapshot
-the member's current value through the existing run-creation path.
+cap on update. An unchanged declaration preserves the member's current budget,
+including a Git Sync override. The effective budget is checked against the
+updated trigger. Removed members have their stored cap cleared, and existing
+run snapshots retain the value from launch. Newly created runs snapshot the
+member's current value through the existing run-creation path.
 
 Dispatch fails closed. If a run has a subject key, `_budget_mode_conflict` fails
 it before sandbox creation. Otherwise the dispatcher exports
