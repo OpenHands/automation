@@ -13,6 +13,31 @@ OTHER_ORG_ID = uuid.UUID("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
 FACTORIES = "/api/automation/v1/factories"
 LARGE = {"card_id": "merged-prs", "view": {"size": "large"}}
 RUNS = {"card_id": "platform:runs", "view": {}}
+DECLARES_MERGED_PRS = {
+    "outcome_keys": {"merged_prs": {"type": "number"}},
+    "spec_metadata": {
+        "kind": "factory_spec",
+        "identifier": "pages-factory",
+        "factory_plugin": {"source": "github:OpenHands/extensions"},
+        "inputs": {},
+        "manifest": {"name": "Pages factory"},
+        "automations": [],
+        "metrics": {
+            "cards": [
+                {
+                    "id": "merged-prs",
+                    "type": "metric",
+                    "title": "Merged PRs",
+                    "query": {
+                        "key": "merged_prs",
+                        "stream_name": "code-review",
+                        "operation": "sum",
+                    },
+                }
+            ]
+        },
+    },
+}
 NEVER_SAVED = {"id": "default", "name": "Default", "cards": None, "version": 0}
 
 
@@ -52,7 +77,7 @@ async def test_never_saved_emptied_and_reset_are_different(async_client, async_s
 async def test_keeps_the_order_and_only_the_changed_settings(
     async_client, async_session
 ):
-    page = await _factory(async_session) + "/pages/default"
+    page = await _factory(async_session, **DECLARES_MERGED_PRS) + "/pages/default"
     trend = {
         "card_id": "merged-prs",
         "view": {"size": "tall", "window": "30d", "group_by": "day"},
@@ -122,7 +147,7 @@ async def test_a_spec_managed_factory_can_be_arranged(async_client, async_sessio
 async def test_one_card_is_placed_twice_with_its_own_view_each(
     async_client, async_session
 ):
-    page = await _factory(async_session) + "/pages/default"
+    page = await _factory(async_session, **DECLARES_MERGED_PRS) + "/pages/default"
     total = {"card_id": "merged-prs", "placement_id": "total", "view": {}}
     bars = {
         "card_id": "merged-prs",

@@ -21,7 +21,19 @@ from openhands.automation.auth import (
     require_permission,
 )
 from openhands.automation.db import get_session, using_sqlite
+from openhands.automation.factory.card_options import (
+    default_layout,
+    lock_page_writes,
+    page_options,
+    save_sent_options,
+    sweep_page_options,
+)
 from openhands.automation.factory.metrics import MetricCardDefaultView, saved_view_error
+from openhands.automation.factory.page_options import (
+    layout_placement,
+    sent_options,
+    with_options,
+)
 from openhands.automation.factory.spec_protection import (
     assert_direct_automation_edit_allowed,
     assert_direct_factory_edit_allowed,
@@ -396,12 +408,29 @@ async def get_factory_page(
     user: AuthenticatedUser = Depends(_require_view_automations),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> FactoryPage:
-    """The page and its saved layout. Reading never creates the page."""
+    """The page and its saved layout. Reading never creates the page.
+
+    Each placement's saved options are merged into its ``view``, for clients
+    that read them there (Canvas 1.58.0 and earlier).
+    """
     factory = await get_org_factory(session, user.org_id, factory_id)
     row = await session.get(FactoryPageRow, (factory.id, _PAGE_ID))
-    if row is None:
-        return FactoryPage(cards=None, version=0)
-    return FactoryPage(cards=row.cards, version=row.version)
+    return await _page_with_options(session, factory, row)
+
+
+async def _page_with_options(
+    session: AsyncSession, factory: FactoryRow, row: FactoryPageRow | None
+) -> FactoryPage:
+    cards = None if row is None else row.cards
+    options = await page_options(session, factory, cards)
+    if cards is None and options:
+        # The page shows the default layout, and some of its placements have
+        # options. Older clients read options only from saved placements, so
+        # the default layout is returned as placements (nothing is stored).
+        cards = default_layout(factory, options)
+    return FactoryPage(
+        cards=with_options(cards, options), version=0 if row is None else row.version
+    )
 
 
 def _check_placement_views(factory: FactoryRow, data: FactoryPageUpdate) -> None:
@@ -437,14 +466,19 @@ async def put_factory_page(
     declarations, so a page still saves after a spec update removed one of its
     cards. A declared card's view is checked against its key: a field the key
     cannot take is a 422, since the card's reads would leave it out.
+
+    The layout stores only ``size`` in a placement's ``view``. The option fields
+    (deprecated here) are saved as the placement's options in the same
+    transaction: one sent with a value is set, one sent as ``null`` is cleared,
+    and one left out keeps what is saved. ``cards: null`` keeps the options of
+    the default layout's placements, which are card ids.
     """
     factory = await get_org_factory(session, user.org_id, factory_id)
+    await lock_page_writes(session, factory.id)
+    await session.refresh(factory)
     _check_placement_views(factory, data)
-    cards = (
-        None
-        if data.cards is None
-        else [card.model_dump(mode="json") for card in data.cards]
-    )
+    sent = [card.model_dump(mode="json") for card in data.cards or []]
+    cards = None if data.cards is None else [layout_placement(p) for p in sent]
     if data.version == 0:
         insert = sqlite_insert if using_sqlite() else pg_insert
         statement = (
@@ -468,7 +502,17 @@ async def put_factory_page(
         raise HTTPException(
             status.HTTP_409_CONFLICT, "Someone else changed this page. Load it again."
         )
-    return FactoryPage(cards=row.cards, version=row.version)
+    await sweep_page_options(session, factory, cards)
+    await save_sent_options(
+        session,
+        factory,
+        {
+            card.key: (card.card_id, options)
+            for card in data.cards or []
+            if (options := sent_options(card.view))
+        },
+    )
+    return await _page_with_options(session, factory, row)
 
 
 @router.delete("/{factory_id}", status_code=status.HTTP_204_NO_CONTENT)

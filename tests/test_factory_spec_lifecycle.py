@@ -7,11 +7,17 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 import openhands.automation.router as router_module
+from openhands.automation.factory.metrics import FactoryMetricsDefinition
 from openhands.automation.factory.specs import (
     FactorySpecPreflightError,
     FactorySpecPreflightResponse,
 )
-from openhands.automation.models import Automation, AutomationOutcomeValue, Factory
+from openhands.automation.models import (
+    Automation,
+    AutomationOutcomeValue,
+    Factory,
+    FactoryPageCardOptions,
+)
 from openhands.automation.schemas import CronTrigger
 
 
@@ -490,6 +496,66 @@ async def test_update_removes_stale_metric_metadata_when_manifest_omits_metrics(
     assert body["factory"]["metric_cards"] == []
     await async_session.refresh(factory)
     assert "metrics" not in (factory.spec_metadata or {})
+
+
+@pytest.mark.asyncio
+async def test_update_sweeps_the_options_of_a_card_the_spec_no_longer_declares(
+    async_client, async_session, monkeypatch
+):
+    factory, _automations = await _seed_factory(async_session, {"keep": {}})
+    factory.spec_metadata = {
+        **(factory.spec_metadata or {}),
+        "metrics": {
+            "cards": [
+                {
+                    "id": card_id,
+                    "type": "metric",
+                    "title": card_id,
+                    "query": {"key": "merged_prs", "operation": "sum"},
+                }
+                for card_id in ("merged-prs", "reviewed-prs")
+            ]
+        },
+    }
+    async_session.add_all(
+        FactoryPageCardOptions(
+            factory_id=factory.id,
+            page_id="default",
+            placement_id=placement,
+            card_id=card_id,
+            options={"window": "7d"},
+        )
+        for placement, card_id in (
+            ("first", "merged-prs"),
+            ("second", "merged-prs"),
+            ("reviewed-prs", "reviewed-prs"),
+            ("platform:runs", "platform:runs"),
+        )
+    )
+    await async_session.commit()
+    manifest = _preflight_response([_factory_automation_preview("keep")])
+    assert manifest.factory is not None
+    manifest.factory.manifest.metrics = FactoryMetricsDefinition.model_validate(
+        {
+            "cards": [
+                {
+                    "id": "reviewed-prs",
+                    "type": "metric",
+                    "title": "Reviewed",
+                    "query": {"key": "merged_prs", "operation": "sum"},
+                }
+            ]
+        }
+    )
+    _install_fake_preflight(monkeypatch, manifest)
+    _install_fake_runtime(monkeypatch)
+
+    response = await _update(async_client, factory.id)
+
+    assert response.status_code == 200, response.text
+    async_session.expire_all()
+    kept = await async_session.scalars(select(FactoryPageCardOptions.placement_id))
+    assert set(kept) == {"reviewed-prs", "platform:runs"}
 
 
 @pytest.mark.asyncio
