@@ -430,6 +430,13 @@ same grain; `ratio_alignment_error`): a periods key counts at the start of its
 period and an events key at each event, so over one rolling window they cover
 different hours.
 
+A ratio read divides the operands' totals, never the bucket ratios. A ratio
+with a `group_by` returns its per-bucket points plus `window_value`, the ratio
+of the two totals over the covered window: a client must show that as the
+headline, because summing or averaging the points is wrong. An operand with no
+report is unknown, not 0 (a ratio over it is `null`); only a count or sum of an
+events key reads 0 when nothing happened.
+
 Rolling back is unsafe once a ratio card is installed. The stored
 `spec_metadata` of that factory no longer validates against the previous
 release's models, so `GET /v1/factories` and `GET /v1/factories/{id}` answer
