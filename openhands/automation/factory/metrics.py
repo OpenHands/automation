@@ -37,6 +37,7 @@ from openhands.automation.outcome_aggregation import (
     aggregate_points,
     aggregate_total,
     earliest_fact_time,
+    in_reported_periods,
     reported_periods,
 )
 from openhands.automation.outcome_key_registry import unsupported_outcome_key_reason
@@ -47,6 +48,7 @@ from openhands.automation.outcome_shapes import (
 )
 from openhands.automation.outcome_timeseries import (
     MAX_TIME_SERIES_POINTS,
+    BucketState,
     TimeSeriesGroupBy,
     cap_bucket_since,
     fill_events_points,
@@ -348,6 +350,35 @@ def _fact_conditions(
     return conditions
 
 
+def _ratio_conditions(
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    query: RatioMetricCardQuery,
+    *,
+    since: UtcDatetime | None,
+    until: UtcDatetime | None,
+) -> tuple[list[ColumnElement[bool]], list[ColumnElement[bool]]]:
+    """The numerator's and the denominator's fact conditions.
+
+    Keys reported by period count only the periods both operands reported. A
+    period with one side alone would add to one total and not the other, and
+    pull the ratio away from every period that has both.
+    """
+    numerator, denominator = (
+        _fact_conditions(user, factory.id, key=op.key, since=since, until=until)
+        for op in (query.numerator, query.denominator)
+    )
+    reporting = OutcomeKeyDefinition.model_validate(
+        factory.outcome_keys[query.numerator.key]
+    ).reporting
+    if reporting != "periods":
+        return numerator, denominator
+    return (
+        [*numerator, in_reported_periods(denominator, query.denominator.stream_name)],
+        [*denominator, in_reported_periods(numerator, query.numerator.stream_name)],
+    )
+
+
 class FactoryPageCardReadRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -411,6 +442,9 @@ class TimeSeriesMetricResult(BaseModel):
     group_by: TimeSeriesGroupBy
     window: MetricWindow
     points: list[TimeSeriesMetricPoint]
+    # Ratio cards only: the ratio of the totals over the window. Summing or
+    # averaging the bucket ratios does not give it back.
+    window_value: float | None = None
 
 
 class TableMetricResult(BaseModel):
@@ -569,33 +603,144 @@ def _outcome_key_read_error(
     return None
 
 
+# An empty bucket of these is 0. Any other operation has no value over no facts.
+_ZERO_WHEN_EMPTY: frozenset[str] = frozenset(
+    {"count", "count_true", "count_false", "sum"}
+)
+
+
+def _operand_total(
+    total: Aggregate, operand: AggregateMetricCardQuery, reporting: str
+) -> Aggregate:
+    """An operand's total, where no facts count as 0 only if they can.
+
+    An events key that never fired is a real zero for a count or sum. A key
+    reported by period, or `last`/`avg`/`min`/`max`, has no value over no
+    reports, so a ratio over it is unknown, not 0%.
+    """
+    if (
+        total.value is None
+        and reporting == "events"
+        and operand.operation in _ZERO_WHEN_EMPTY
+    ):
+        return Aggregate(value=0, count=total.count)
+    return total
+
+
+def _ratio(
+    numerator: float | int | None, denominator: float | int | None
+) -> float | None:
+    if numerator is None or denominator is None or float(denominator) == 0:
+        return None
+    return float(numerator) / float(denominator)
+
+
+async def _operand_series(
+    session: AsyncSession,
+    factory: FactoryRow,
+    operand: AggregateMetricCardQuery,
+    conditions: list[ColumnElement[bool]],
+    *,
+    bucket_starts: list[datetime],
+    until: datetime,
+    group_by: TimeSeriesGroupBy,
+) -> list[TimeSeriesMetricPoint]:
+    """One point per bucket for a single key query."""
+    definition = OutcomeKeyDefinition.model_validate(factory.outcome_keys[operand.key])
+    reports = await aggregate_points(
+        session,
+        conditions,
+        operand.operation,
+        group_by,
+        definition.reporting,
+        operand.stream_name,
+    )
+    if definition.reporting == "periods":
+        # OutcomeKeyDefinition requires a grain on a key reported by period.
+        assert definition.grain is not None
+        points = fill_periods_points(
+            bucket_starts,
+            reports,
+            await reported_periods(session, conditions, group_by, operand.stream_name),
+            now=until,
+            group_by=group_by,
+            grain=definition.grain,
+        )
+    else:
+        points = fill_events_points(
+            bucket_starts,
+            reports,
+            now=until,
+            group_by=group_by,
+            operation=operand.operation,
+        )
+    return [TimeSeriesMetricPoint(**asdict(point)) for point in points]
+
+
+_STATE_ORDER: tuple[BucketState, ...] = ("missing", "partial", "complete")
+
+
+def _ratio_points(
+    numerator: list[TimeSeriesMetricPoint], denominator: list[TimeSeriesMetricPoint]
+) -> list[TimeSeriesMetricPoint]:
+    return [
+        TimeSeriesMetricPoint(
+            time=den.time,
+            value=_ratio(num.value, den.value),
+            count=den.count,
+            state=_STATE_ORDER[
+                min(_STATE_ORDER.index(num.state), _STATE_ORDER.index(den.state))
+            ],
+            reported=den.reported,
+            expected=den.expected,
+        )
+        for num, den in zip(numerator, denominator, strict=True)
+    ]
+
+
+def _aggregate_operands(
+    card: ScalarMetricCardDeclaration,
+) -> tuple[AggregateMetricCardQuery, ...]:
+    if isinstance(card.query, RatioMetricCardQuery):
+        return card.query.numerator, card.query.denominator
+    return (card.query,)
+
+
+async def _earliest_card_fact(
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    card: ScalarMetricCardDeclaration,
+    until: datetime,
+) -> datetime | None:
+    found = [
+        await earliest_fact_time(
+            session,
+            _fact_conditions(user, factory.id, key=query.key, since=None, until=until),
+            OutcomeKeyDefinition.model_validate(
+                factory.outcome_keys[query.key]
+            ).reporting,
+            query.stream_name,
+        )
+        for query in _aggregate_operands(card)
+    ]
+    return min((at for at in found if at is not None), default=None)
+
+
 async def _read_time_series_card(
     *,
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
     card: ScalarMetricCardDeclaration,
-    supported: OutcomeKeyDefinition,
     window: MetricWindow,
     group_by: TimeSeriesGroupBy,
 ) -> TimeSeriesMetricResult:
-    query = card.query
-    if isinstance(query, RatioMetricCardQuery):
-        raise AssertionError("ratio metric cards do not support time-series reads yet")
-
-    def conditions(since: datetime | None) -> list[ColumnElement[bool]]:
-        return _fact_conditions(
-            user, factory.id, key=query.key, since=since, until=window.until
-        )
-
-    stream_name = query.stream_name
     since = window.since
     if since is None:
         # `all` has no lower bound to generate buckets from; anchor on the
         # first fact instead of walking buckets back to year zero.
-        since = await earliest_fact_time(
-            session, conditions(None), supported.reporting, stream_name
-        )
+        since = await _earliest_card_fact(session, user, factory, card, window.until)
     if since is not None:
         since = cap_bucket_since(since, window.until, group_by)
     bucket_starts = (
@@ -608,39 +753,44 @@ async def _read_time_series_card(
     # Read whole buckets: a rolling window starts mid-bucket, and a periods
     # key's facts count at their period's start, before that cut.
     covered = window.model_copy(update={"since": bucket_starts[0]})
-    bucket_conditions = conditions(covered.since)
-    reports = await aggregate_points(
-        session,
-        bucket_conditions,
-        query.operation,
-        group_by,
-        supported.reporting,
-        stream_name,
-    )
-    if supported.reporting == "periods":
-        # OutcomeKeyDefinition requires a grain on a key reported by period.
-        assert supported.grain is not None
-        points = fill_periods_points(
-            bucket_starts,
-            reports,
-            await reported_periods(session, bucket_conditions, group_by, stream_name),
-            now=window.until,
-            group_by=group_by,
-            grain=supported.grain,
+    if isinstance(card.query, RatioMetricCardQuery):
+        operand_conditions = _ratio_conditions(
+            user, factory, card.query, since=bucket_starts[0], until=window.until
         )
     else:
-        points = fill_events_points(
-            bucket_starts,
-            reports,
-            now=window.until,
-            group_by=group_by,
-            operation=query.operation,
+        operand_conditions = (
+            _fact_conditions(
+                user,
+                factory.id,
+                key=card.query.key,
+                since=bucket_starts[0],
+                until=window.until,
+            ),
         )
-    return TimeSeriesMetricResult(
-        group_by=group_by,
-        window=covered,
-        points=[TimeSeriesMetricPoint(**asdict(point)) for point in points],
-    )
+    series = [
+        await _operand_series(
+            session,
+            factory,
+            query,
+            conditions,
+            bucket_starts=bucket_starts,
+            until=window.until,
+            group_by=group_by,
+        )
+        for query, conditions in zip(
+            _aggregate_operands(card), operand_conditions, strict=True
+        )
+    ]
+    if isinstance(card.query, RatioMetricCardQuery):
+        numerator, denominator = series
+        total = await _ratio_window_value(session, user, factory, card.query, covered)
+        return TimeSeriesMetricResult(
+            group_by=group_by,
+            window=covered,
+            points=_ratio_points(numerator, denominator),
+            window_value=total.value,
+        )
+    return TimeSeriesMetricResult(group_by=group_by, window=covered, points=series[0])
 
 
 def _card_definitions(
@@ -755,6 +905,41 @@ def _stream_conditions(
     return [*conditions, AutomationOutcomeValue.stream_name == stream_name]
 
 
+async def _ratio_window_value(
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    query: RatioMetricCardQuery,
+    window: MetricWindow,
+) -> Aggregate:
+    """The ratio of the two operands' totals over the whole window.
+
+    A chart's per-bucket ratios cannot be summed or averaged back into this
+    number, so a headline over a chart needs it from the service.
+    """
+    totals: list[Aggregate] = []
+    for operand, conditions in zip(
+        (query.numerator, query.denominator),
+        _ratio_conditions(user, factory, query, since=window.since, until=window.until),
+        strict=True,
+    ):
+        reporting = OutcomeKeyDefinition.model_validate(
+            factory.outcome_keys[operand.key]
+        ).reporting
+        total = await aggregate_total(
+            session,
+            conditions,
+            operand.operation,
+            reporting,
+            operand.stream_name,
+        )
+        totals.append(_operand_total(total, operand, reporting))
+    numerator, denominator = totals
+    return Aggregate(
+        value=_ratio(numerator.value, denominator.value), count=denominator.count
+    )
+
+
 async def _latest_outcome_value(
     session: AsyncSession,
     conditions: list[ColumnElement[bool]],
@@ -784,12 +969,38 @@ async def _read_scalar_metric_card(
     view: MetricCardDefaultView,
 ) -> FactoryPageCardRead:
     if isinstance(card.query, RatioMetricCardQuery):
-        return _card_read_error(
+        if message := ratio_alignment_error(*_card_definitions(factory, card)):
+            return _card_read_error(
+                placement_id=placement_id,
+                card_id=card.id,
+                as_of=as_of,
+                code="operation_not_supported",
+                message=message,
+            )
+        if view.group_by is None or view.group_by == "none":
+            aggregate = await _ratio_window_value(
+                session, user, factory, card.query, window
+            )
+            return FactoryPageCardRead(
+                placement_id=placement_id,
+                card_id=card.id,
+                as_of=as_of,
+                result=ScalarMetricResult(
+                    value=aggregate.value, count=aggregate.count, window=window
+                ),
+            )
+        return FactoryPageCardRead(
             placement_id=placement_id,
             card_id=card.id,
             as_of=as_of,
-            code="operation_not_supported",
-            message="Ratio metric reads are not implemented by this service release",
+            result=await _read_time_series_card(
+                session=session,
+                user=user,
+                factory=factory,
+                card=card,
+                window=window,
+                group_by=view.group_by,
+            ),
         )
     supported = OutcomeKeyDefinition.model_validate(
         factory.outcome_keys[card.query.key]
@@ -837,7 +1048,6 @@ async def _read_scalar_metric_card(
             user=user,
             factory=factory,
             card=card,
-            supported=supported,
             window=window,
             group_by=group_by,
         ),

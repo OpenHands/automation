@@ -99,6 +99,18 @@ def effective_facts(
     )
 
 
+def in_reported_periods(
+    conditions: Sequence[ColumnElement[bool]], stream_name: str | None = None
+) -> ColumnElement[bool]:
+    """Keep only facts whose period a key reported by period has a report for.
+
+    ``conditions`` and ``stream_name`` pick the reports of that other key, the
+    way :func:`effective_facts` does.
+    """
+    reported = effective_facts(conditions, "periods", stream_name)
+    return AutomationOutcomeValue.effective_at.in_(select(reported.c.at))
+
+
 def _bucket(at: ColumnElement, group_by: str, dialect: str) -> ColumnElement:
     """The UTC hour, day, Monday-start week or month of ``at`` as an ISO label.
 

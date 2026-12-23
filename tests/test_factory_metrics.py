@@ -417,6 +417,101 @@ def _add_time_series_card(
     factory.spec_metadata = metadata
 
 
+def _add_ratio_card(
+    factory,
+    *,
+    card_id: str = "fix-ratio",
+    key: str = "pr_needed_fix_round",
+    numerator: str = "count_true",
+    group_by: str | None = None,
+    stream_name: str = "code-review",
+) -> None:
+    factory.outcome_keys = {**factory.outcome_keys, key: {"type": "boolean"}}
+    _add_ratio_card_with_query(
+        factory,
+        card_id=card_id,
+        query={
+            "operation": "ratio",
+            "numerator": {
+                "key": key,
+                "stream_name": stream_name,
+                "operation": numerator,
+            },
+            "denominator": {
+                "key": key,
+                "stream_name": stream_name,
+                "operation": "count",
+            },
+        },
+        group_by=group_by,
+    )
+
+
+def _add_ratio_card_with_query(
+    factory, *, card_id: str, query: dict, group_by: str | None = None
+) -> None:
+    metadata = dict(factory.spec_metadata or {})
+    metrics = dict(metadata["metrics"])
+    card = {
+        "id": card_id,
+        "type": "metric",
+        "title": card_id,
+        "query": query,
+        "display": {"format": "percent"},
+    }
+    if group_by is not None:
+        card["default_view"] = {"group_by": group_by}
+    metrics["cards"] = [*metrics["cards"], card]
+    metadata["metrics"] = metrics
+    factory.spec_metadata = metadata
+
+
+def _boolean_fact(
+    factory,
+    automation,
+    *,
+    key: str,
+    at: datetime,
+    value: bool,
+    stream_name: str = "code-review",
+):
+    return AutomationOutcomeValue(
+        org_id=factory.org_id,
+        factory_id=factory.id,
+        automation_id=automation.id,
+        source="agent",
+        key=key,
+        stream_name=stream_name,
+        value_type="boolean",
+        boolean_value=value,
+        created_at=at,
+        effective_at=at,
+    )
+
+
+def _numeric_fact(
+    factory,
+    automation,
+    *,
+    key: str,
+    at: datetime,
+    value: float,
+    stream_name: str = "code-review",
+):
+    return AutomationOutcomeValue(
+        org_id=factory.org_id,
+        factory_id=factory.id,
+        automation_id=automation.id,
+        source="agent",
+        key=key,
+        stream_name=stream_name,
+        value_type="number",
+        numeric_value=value,
+        created_at=at,
+        effective_at=at,
+    )
+
+
 async def read_card_with_window(client, factory, card_id: str, window: str = "7d"):
     response = await client.post(
         reads_url(factory),
@@ -425,6 +520,293 @@ async def read_card_with_window(client, factory, card_id: str, window: str = "7d
     assert response.status_code == 200, response.text
     [entry] = response.json()["cards"]
     return entry
+
+
+async def test_factory_page_reads_ratio_scalar_card(
+    async_client, async_session, metric_world
+):
+    factory, _automation, _run, token = metric_world
+    _add_ratio_card(factory)
+    await async_session.commit()
+
+    for index, value in enumerate([True, False, True], start=1):
+        await submit(
+            async_client,
+            async_session,
+            token,
+            f"fix-{index}",
+            value=value,
+            key="pr_needed_fix_round",
+        )
+
+    entry = await read_card(async_client, factory, "fix-ratio")
+
+    assert entry["result"]["type"] == "scalar"
+    assert entry["result"]["value"] == pytest.approx(2 / 3)
+    assert entry["result"]["count"] == 3
+
+
+async def test_factory_page_reads_ratio_zero_denominator_as_null(
+    async_client, async_session, metric_world
+):
+    factory, _automation, _run, _token = metric_world
+    _add_ratio_card(factory)
+    await async_session.commit()
+
+    entry = await read_card(async_client, factory, "fix-ratio")
+
+    assert entry["result"]["value"] is None
+    assert entry["result"]["count"] == 0
+
+
+async def test_factory_page_reads_count_false_ratio_scalar_card(
+    async_client, async_session, metric_world
+):
+    factory, _automation, _run, token = metric_world
+    _add_ratio_card(factory, card_id="no-fix-ratio", numerator="count_false")
+    await async_session.commit()
+
+    for index, value in enumerate([True, False, True], start=1):
+        await submit(
+            async_client,
+            async_session,
+            token,
+            f"fix-{index}",
+            value=value,
+            key="pr_needed_fix_round",
+        )
+
+    entry = await read_card(async_client, factory, "no-fix-ratio")
+
+    assert entry["result"]["value"] == pytest.approx(1 / 3)
+    assert entry["result"]["count"] == 3
+
+
+async def test_factory_page_reads_numeric_cross_key_ratio_scalar_card(
+    async_client, async_session, metric_world
+):
+    factory, automation, _run, _token = metric_world
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "llm_cache_hits": {"type": "number", "kind": "flow"},
+        "llm_cache_lookups": {"type": "number", "kind": "flow"},
+    }
+    _add_ratio_card_with_query(
+        factory,
+        card_id="llm-cache-hit-rate",
+        query={
+            "operation": "ratio",
+            "numerator": {
+                "key": "llm_cache_hits",
+                "stream_name": "code-review",
+                "operation": "sum",
+            },
+            "denominator": {
+                "key": "llm_cache_lookups",
+                "stream_name": "code-review",
+                "operation": "sum",
+            },
+        },
+    )
+    now = factory_metrics.utcnow()
+    async_session.add_all(
+        [
+            _numeric_fact(factory, automation, key="llm_cache_hits", at=now, value=5),
+            _numeric_fact(
+                factory, automation, key="llm_cache_lookups", at=now, value=20
+            ),
+        ]
+    )
+    await async_session.commit()
+
+    entry = await read_card(async_client, factory, "llm-cache-hit-rate")
+
+    assert entry["result"]["type"] == "scalar"
+    assert entry["result"]["value"] == pytest.approx(0.25)
+    assert entry["result"]["count"] == 1
+
+
+async def test_factory_page_reads_numeric_cross_key_ratio_time_series_card(
+    async_client, async_session, metric_world
+):
+    factory, automation, _run, _token = metric_world
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "llm_cache_hits": {"type": "number", "kind": "flow"},
+        "llm_cache_lookups": {"type": "number", "kind": "flow"},
+    }
+    _add_ratio_card_with_query(
+        factory,
+        card_id="llm-cache-hit-rate",
+        query={
+            "operation": "ratio",
+            "numerator": {
+                "key": "llm_cache_hits",
+                "stream_name": "code-review",
+                "operation": "sum",
+            },
+            "denominator": {
+                "key": "llm_cache_lookups",
+                "stream_name": "code-review",
+                "operation": "sum",
+            },
+        },
+        group_by="day",
+    )
+    now = factory_metrics.utcnow()
+    two_days_ago = (now - timedelta(days=2)).replace(
+        hour=12, minute=0, second=0, microsecond=0
+    )
+    yesterday = (now - timedelta(days=1)).replace(
+        hour=12, minute=0, second=0, microsecond=0
+    )
+    async_session.add_all(
+        [
+            _numeric_fact(
+                factory,
+                automation,
+                key="llm_cache_hits",
+                at=two_days_ago,
+                value=4,
+            ),
+            _numeric_fact(
+                factory,
+                automation,
+                key="llm_cache_lookups",
+                at=two_days_ago,
+                value=16,
+            ),
+            _numeric_fact(
+                factory, automation, key="llm_cache_hits", at=yesterday, value=2
+            ),
+        ]
+    )
+    await async_session.commit()
+
+    entry = await read_card_with_window(async_client, factory, "llm-cache-hit-rate")
+
+    result = entry["result"]
+    assert result["type"] == "time_series"
+    by_date = {point["time"][:10]: point for point in result["points"]}
+    assert by_date[two_days_ago.date().isoformat()]["value"] == pytest.approx(0.25)
+    assert by_date[two_days_ago.date().isoformat()]["count"] == 1
+    assert by_date[yesterday.date().isoformat()]["value"] is None
+    assert by_date[yesterday.date().isoformat()]["count"] == 0
+
+
+async def test_factory_page_reads_ratio_respects_stream_filter(
+    async_client, async_session, mock_authenticated_user, metric_world
+):
+    factory, _automation, _run, token = metric_world
+    _add_ratio_card(factory)
+    other_automation = await make_automation(
+        async_session,
+        mock_authenticated_user,
+        factory=factory,
+        outcome_stream_name="security-review",
+    )
+    other_run = AutomationRun(
+        automation_id=other_automation.id, status=AutomationRunStatus.RUNNING
+    )
+    async_session.add(other_run)
+    await async_session.commit()
+    other_token = create_kv_token(
+        "outcome-test-secret-at-least-32-bytes",
+        other_automation.id,
+        other_run.id,
+    )
+
+    await submit(
+        async_client,
+        async_session,
+        token,
+        "code-review",
+        value=True,
+        key="pr_needed_fix_round",
+    )
+    for index, value in enumerate([False, False], start=1):
+        await submit(
+            async_client,
+            async_session,
+            other_token,
+            f"security-{index}",
+            value=value,
+            key="pr_needed_fix_round",
+        )
+
+    entry = await read_card(async_client, factory, "fix-ratio")
+
+    assert entry["result"]["value"] == 1
+    assert entry["result"]["count"] == 1
+
+
+async def test_factory_page_reads_ratio_time_series_card(
+    async_client, async_session, metric_world
+):
+    factory, automation, _run, _token = metric_world
+    _add_ratio_card(factory, group_by="day")
+    now = factory_metrics.utcnow()
+    two_days_ago = (now - timedelta(days=2)).replace(
+        hour=12, minute=0, second=0, microsecond=0
+    )
+    yesterday = (now - timedelta(days=1)).replace(
+        hour=12, minute=0, second=0, microsecond=0
+    )
+    async_session.add_all(
+        [
+            _boolean_fact(
+                factory,
+                automation,
+                key="pr_needed_fix_round",
+                at=two_days_ago,
+                value=True,
+            ),
+            _boolean_fact(
+                factory,
+                automation,
+                key="pr_needed_fix_round",
+                at=two_days_ago + timedelta(minutes=1),
+                value=False,
+            ),
+            _boolean_fact(
+                factory,
+                automation,
+                key="pr_needed_fix_round",
+                at=two_days_ago + timedelta(minutes=2),
+                value=True,
+            ),
+            _boolean_fact(
+                factory,
+                automation,
+                key="pr_needed_fix_round",
+                at=yesterday,
+                value=False,
+            ),
+            _boolean_fact(
+                factory,
+                automation,
+                key="pr_needed_fix_round",
+                at=yesterday + timedelta(minutes=1),
+                value=False,
+            ),
+        ]
+    )
+    await async_session.commit()
+
+    entry = await read_card_with_window(async_client, factory, "fix-ratio")
+
+    result = entry["result"]
+    assert result["type"] == "time_series"
+    assert result["group_by"] == "day"
+    by_date = {point["time"][:10]: point for point in result["points"]}
+    assert by_date[two_days_ago.date().isoformat()]["value"] == pytest.approx(2 / 3)
+    assert by_date[two_days_ago.date().isoformat()]["count"] == 3
+    assert by_date[yesterday.date().isoformat()]["value"] == 0
+    assert by_date[yesterday.date().isoformat()]["count"] == 2
+    today = now.date().isoformat()
+    assert by_date[today]["value"] is None
+    assert by_date[today]["count"] == 0
+    assert by_date[today]["state"] == "partial"
 
 
 async def test_time_series_card_zero_fills_events_key_buckets(
@@ -2170,3 +2552,236 @@ async def test_ratio_card_reports_an_unregistered_denominator(
 
     assert read["ratio"]["error"]["code"] == "outcome_key_not_found"
     assert "missing_key" in read["ratio"]["error"]["message"]
+
+
+def _add_numeric_ratio(
+    factory, *, numerator: dict, denominator: dict, group_by: str | None = None
+) -> None:
+    _add_ratio_card_with_query(
+        factory,
+        card_id="ratio",
+        query={
+            "operation": "ratio",
+            "numerator": {**numerator, "stream_name": "code-review"},
+            "denominator": {**denominator, "stream_name": "code-review"},
+        },
+        group_by=group_by,
+    )
+
+
+LEVEL_KEYS = {
+    "open_conflicts": {"type": "number", "kind": "level"},
+    "open_prs": {"type": "number", "kind": "level"},
+}
+
+
+@pytest.mark.parametrize("group_by", [None, "day"], ids=["scalar", "chart"])
+async def test_ratio_with_no_numerator_report_is_unknown_not_zero(
+    async_client, async_session, metric_world, group_by
+):
+    """`last / last` with nothing reported for the numerator has no value."""
+    factory, automation, _run, _token = metric_world
+    factory.outcome_keys = {**factory.outcome_keys, **LEVEL_KEYS}
+    _add_numeric_ratio(
+        factory,
+        numerator={"key": "open_conflicts", "operation": "last"},
+        denominator={"key": "open_prs", "operation": "last"},
+        group_by=group_by,
+    )
+    now = factory_metrics.utcnow()
+    async_session.add(
+        _numeric_fact(
+            factory,
+            automation,
+            key="open_prs",
+            at=now - timedelta(minutes=5),
+            value=10,
+        )
+    )
+    await async_session.commit()
+
+    entry = await read_card_with_window(async_client, factory, "ratio", window="24h")
+
+    result = entry["result"]
+    if group_by is None:
+        assert result["value"] is None
+    else:
+        assert result["points"]
+        assert all(point["value"] is None for point in result["points"])
+        assert result["window_value"] is None
+
+
+async def test_ratio_with_a_reported_zero_numerator_is_zero(
+    async_client, async_session, metric_world
+):
+    factory, automation, _run, _token = metric_world
+    factory.outcome_keys = {**factory.outcome_keys, **LEVEL_KEYS}
+    _add_numeric_ratio(
+        factory,
+        numerator={"key": "open_conflicts", "operation": "last"},
+        denominator={"key": "open_prs", "operation": "last"},
+    )
+    at = factory_metrics.utcnow() - timedelta(minutes=5)
+    async_session.add_all(
+        [
+            _numeric_fact(factory, automation, key="open_conflicts", at=at, value=0),
+            _numeric_fact(factory, automation, key="open_prs", at=at, value=10),
+        ]
+    )
+    await async_session.commit()
+
+    entry = await read_card_with_window(async_client, factory, "ratio", window="24h")
+
+    assert entry["result"]["value"] == 0
+
+
+async def test_ratio_of_an_events_sum_with_no_numerator_events_is_zero(
+    async_client, async_session, metric_world
+):
+    """A sum over an events key that never fired is a real 0, not unknown."""
+    factory, automation, _run, _token = metric_world
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "llm_cache_hits": {"type": "number", "kind": "flow"},
+        "llm_cache_lookups": {"type": "number", "kind": "flow"},
+    }
+    _add_numeric_ratio(
+        factory,
+        numerator={"key": "llm_cache_hits", "operation": "sum"},
+        denominator={"key": "llm_cache_lookups", "operation": "sum"},
+    )
+    async_session.add(
+        _numeric_fact(
+            factory,
+            automation,
+            key="llm_cache_lookups",
+            at=factory_metrics.utcnow() - timedelta(minutes=5),
+            value=4,
+        )
+    )
+    await async_session.commit()
+
+    entry = await read_card_with_window(async_client, factory, "ratio", window="24h")
+
+    assert entry["result"]["value"] == 0
+
+
+async def test_ratio_time_series_returns_the_ratio_of_the_window_totals(
+    async_client, async_session, metric_world
+):
+    """Daily 60%, 40% and 50% are 50% over the window, not 150% or the mean."""
+    factory, automation, _run, _token = metric_world
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "llm_cache_hits": {"type": "number", "kind": "flow"},
+        "llm_cache_lookups": {"type": "number", "kind": "flow"},
+    }
+    _add_numeric_ratio(
+        factory,
+        numerator={"key": "llm_cache_hits", "operation": "sum"},
+        denominator={"key": "llm_cache_lookups", "operation": "sum"},
+        group_by="day",
+    )
+    now = factory_metrics.utcnow()
+    noon = now.replace(hour=12, minute=0, second=0, microsecond=0)
+    days = [(3, 6, 10), (2, 4, 10), (1, 50, 100)]
+    for days_ago, hits, lookups in days:
+        at = noon - timedelta(days=days_ago)
+        async_session.add_all(
+            [
+                _numeric_fact(
+                    factory, automation, key="llm_cache_hits", at=at, value=hits
+                ),
+                _numeric_fact(
+                    factory, automation, key="llm_cache_lookups", at=at, value=lookups
+                ),
+            ]
+        )
+    await async_session.commit()
+
+    entry = await read_card_with_window(async_client, factory, "ratio", window="7d")
+
+    result = entry["result"]
+    by_date = {point["time"][:10]: point["value"] for point in result["points"]}
+    assert by_date[(noon - timedelta(days=3)).date().isoformat()] == pytest.approx(0.6)
+    assert by_date[(noon - timedelta(days=2)).date().isoformat()] == pytest.approx(0.4)
+    assert by_date[(noon - timedelta(days=1)).date().isoformat()] == pytest.approx(0.5)
+    assert result["window_value"] == pytest.approx(60 / 120)
+
+
+async def test_plain_time_series_card_has_no_window_value(
+    async_client, async_session, metric_world
+):
+    factory, _automation, _run, _token = metric_world
+    _add_time_series_card(factory, card_id="over-time", key="merged_prs")
+    await async_session.commit()
+
+    entry = await read_card_with_window(async_client, factory, "over-time")
+
+    assert entry["result"].get("window_value") is None
+
+
+async def test_ratio_read_refuses_operands_reported_differently(
+    async_client, async_session, metric_world
+):
+    """A stored declaration that skipped preflight is refused by the read."""
+    factory, _automation, _run, _token = metric_world
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "daily_prs": DAILY,
+        "events_prs": {"type": "number", "kind": "flow"},
+    }
+    _add_numeric_ratio(
+        factory,
+        numerator={"key": "daily_prs", "operation": "sum"},
+        denominator={"key": "events_prs", "operation": "sum"},
+    )
+    await async_session.commit()
+
+    entry = await read_card_with_window(async_client, factory, "ratio", window="24h")
+
+    assert entry["result"] is None
+    assert entry["error"]["code"] == "operation_not_supported"
+    assert "different time" in entry["error"]["message"]
+
+
+@pytest.mark.parametrize("group_by", [None, "day"], ids=["scalar", "chart"])
+async def test_ratio_of_periods_counts_only_periods_both_operands_reported(
+    async_client, async_session, metric_world, group_by
+):
+    """A day with only the denominator reported must not pull the ratio down."""
+    factory, automation, _run, _token = metric_world
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "daily_hits": DAILY,
+        "daily_lookups": DAILY,
+    }
+    _add_numeric_ratio(
+        factory,
+        numerator={"key": "daily_hits", "operation": "sum"},
+        denominator={"key": "daily_lookups", "operation": "sum"},
+        group_by=group_by,
+    )
+    midnight = factory_metrics.utcnow().replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    for days_ago, hits, lookups in [(3, 3, 10), (2, 5, 10), (1, None, 10)]:
+        at = midnight - timedelta(days=days_ago)
+        for key, value in (("daily_hits", hits), ("daily_lookups", lookups)):
+            if value is not None:
+                async_session.add(
+                    _numeric_fact(factory, automation, key=key, at=at, value=value)
+                )
+    await async_session.commit()
+
+    entry = await read_card_with_window(async_client, factory, "ratio")
+
+    result = entry["result"]
+    if group_by is None:
+        assert result["value"] == pytest.approx(8 / 20)
+    else:
+        assert result["window_value"] == pytest.approx(8 / 20)
+        by_day = {point["time"][:10]: point for point in result["points"]}
+        unreported = (midnight - timedelta(days=1)).date().isoformat()
+        assert by_day[unreported]["value"] is None
+        assert by_day[unreported]["state"] == "missing"
