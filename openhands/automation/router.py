@@ -827,6 +827,7 @@ def _factory_spec_managed_automation(
         factory_spec_metadata=metadata,
         timeout=default_automation_timeout(None),
         keep_alive=keep_alive,
+        max_budget_per_run=member.max_budget_per_run,
     )
 
 
@@ -964,6 +965,7 @@ _CHANGE_LABELS = {
     "rendered_config": "rendered config",
     "outcome_stream_name": "outcome stream name",
     "runtime_requirements": "runtime requirements",
+    "max_budget_per_run": "per-run budget",
 }
 
 
@@ -982,7 +984,9 @@ def _factory_automation_change(
                 f"Automation {factory_automation_key} will be created in this factory."
             ),
             after=_change_source(target.plugin.model_dump()),
-            changed_fields=["source", "rendered_config", "trigger"],
+            after_max_budget_per_run=target.max_budget_per_run,
+            changed_fields=["source", "rendered_config", "trigger"]
+            + (["max_budget_per_run"] if target.max_budget_per_run is not None else []),
             warnings=_runtime_warnings(target, None),
         )
     metadata = automation.factory_spec_metadata or {}
@@ -997,6 +1001,7 @@ def _factory_automation_change(
                 "and will be removed from this factory."
             ),
             before=before,
+            before_max_budget_per_run=automation.max_budget_per_run,
             changed_fields=["removed"],
         )
     after = _change_source(target.plugin.model_dump())
@@ -1017,6 +1022,8 @@ def _factory_automation_change(
         changed.append("trigger")
     if automation.outcome_stream_name != target.manifest.outcome_stream_name:
         changed.append("outcome_stream_name")
+    if automation.max_budget_per_run != target.max_budget_per_run:
+        changed.append("max_budget_per_run")
     # Members installed before the runtime was recorded have nothing to compare.
     installed_runtime = metadata.get("runtime")
     warnings = (
@@ -1045,6 +1052,8 @@ def _factory_automation_change(
         message=message,
         before=before,
         after=after,
+        before_max_budget_per_run=automation.max_budget_per_run,
+        after_max_budget_per_run=target.max_budget_per_run,
         changed_fields=changed,
         warnings=warnings,
     )
@@ -1283,6 +1292,8 @@ async def update_factory_spec_instance(
             automation.description = target.manifest.description
             automation.trigger = trigger.model_dump()
             automation.keep_alive = keep_alive
+            if "max_budget_per_run" in change.changed_fields:
+                automation.max_budget_per_run = target.max_budget_per_run
             automation.factory_spec_metadata = metadata
         touched.append(automation)
         factory_automations.append(

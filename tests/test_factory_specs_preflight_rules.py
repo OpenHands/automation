@@ -1,6 +1,7 @@
 """Rules a factory spec preflight applies to what the factory author wrote."""
 
 import json
+import math
 import threading
 from pathlib import Path
 
@@ -87,6 +88,62 @@ async def _preflight_factory_automation(
 
 def _errors(response: FactorySpecPreflightResponse) -> list[tuple[str, str]]:
     return [(error.code, error.location) for error in response.errors]
+
+
+@pytest.mark.parametrize("cap", [None, 0.5, 2])
+async def test_factory_preflight_preserves_per_run_budget(tmp_path, cap):
+    response = await _preflight_factory_automation(
+        tmp_path, _factory_automation(max_budget_per_run=cap), _plugin()
+    )
+
+    assert response.valid, response.errors
+    assert response.automations[0].max_budget_per_run == cap
+
+
+@pytest.mark.parametrize("cap", [0, -1, math.inf, -math.inf, math.nan, "invalid"])
+async def test_factory_preflight_rejects_invalid_per_run_budget(tmp_path, cap):
+    response = await _preflight_factory_automation(
+        tmp_path, _factory_automation(max_budget_per_run=cap), _plugin()
+    )
+
+    assert not response.valid
+    assert _errors(response) == [
+        ("factory_automations_invalid", "factory.automations.m.max_budget_per_run")
+    ]
+    assert response.automations == []
+
+
+@pytest.mark.parametrize("trigger_source", ["trigger", "trigger_template", "suggested"])
+@pytest.mark.parametrize("cap", [None, 0.5])
+async def test_factory_budget_checks_the_resolved_trigger(
+    tmp_path, trigger_source, cap
+):
+    continued = {
+        "type": "event",
+        "source": "github",
+        "on": "pull_request.opened",
+        "destination": "continue_conversation",
+        "subject_key_expr": "number",
+    }
+    member = _factory_automation(trigger=None, max_budget_per_run=cap)
+    plugin = _plugin()
+    if trigger_source == "suggested":
+        plugin = _plugin(suggested_trigger_template=continued)
+    else:
+        member[trigger_source] = continued
+    response = await _preflight_factory_automation(tmp_path, member, plugin)
+
+    if cap is None:
+        assert response.valid, response.errors
+    else:
+        assert not response.valid
+        assert _errors(response) == [
+            (
+                "factory_automation_budget_invalid",
+                "factory.automations.m.max_budget_per_run",
+            )
+        ]
+        assert "continue_conversation" in response.errors[0].message
 
 
 class _Secrets:
