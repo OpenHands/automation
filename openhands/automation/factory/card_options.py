@@ -211,9 +211,13 @@ async def sweep_page_options(
     await session.flush()
 
 
+def _has_declaration(factory: FactoryRow, card_id: str) -> bool:
+    return card_id.startswith(PLATFORM_PREFIX) or card_id in _declared(factory)
+
+
 async def save_sent_options(
     session: AsyncSession,
-    factory_id: uuid.UUID,
+    factory: FactoryRow,
     sent: dict[str, tuple[str, dict[str, Any]]],
 ) -> None:
     """Save the option fields a layout save sent in ``view``.
@@ -223,8 +227,16 @@ async def save_sent_options(
     is set and one sent as ``None`` is cleared, as a ``PATCH`` does. One left out
     keeps its saved value, since older clients send only ``size``. Run after the
     layout is written and swept, so a placement id that now names another card
-    starts from nothing.
+    starts from nothing. A card the factory does not declare (and that is not a
+    platform card) saves nothing, as a ``PATCH`` for it is a 404: its options
+    would come back if the card were declared again.
     """
+    factory_id = factory.id
+    sent = {
+        placement_id: value
+        for placement_id, value in sent.items()
+        if _has_declaration(factory, value[0])
+    }
     if not sent:
         return
     rows = {
@@ -347,6 +359,7 @@ async def patch_card_options(
     """
     factory = await _get_org_factory(session, user.org_id, factory_id)
     await lock_page_writes(session, factory.id)
+    await session.refresh(factory)
     layout = await _layout(session, factory.id)
     if layout is None:
         card_id = (
@@ -354,10 +367,7 @@ async def patch_card_options(
         )
     else:
         card_id = layout.get(placement_id)
-    declared = _declared(factory)
-    if card_id is None or (
-        not card_id.startswith(PLATFORM_PREFIX) and card_id not in declared
-    ):
+    if card_id is None or not _has_declaration(factory, card_id):
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, "That placement is not on the page"
         )

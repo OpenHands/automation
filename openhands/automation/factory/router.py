@@ -474,8 +474,9 @@ async def put_factory_page(
     the default layout's placements, which are card ids.
     """
     factory = await get_org_factory(session, user.org_id, factory_id)
-    _check_placement_views(factory, data)
     await lock_page_writes(session, factory.id)
+    await session.refresh(factory)
+    _check_placement_views(factory, data)
     sent = [card.model_dump(mode="json") for card in data.cards or []]
     cards = None if data.cards is None else [layout_placement(p) for p in sent]
     if data.version == 0:
@@ -504,7 +505,7 @@ async def put_factory_page(
     await sweep_page_options(session, factory, cards)
     await save_sent_options(
         session,
-        factory.id,
+        factory,
         {
             card.key: (card.card_id, options)
             for card in data.cards or []

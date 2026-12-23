@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from openhands.automation.app import app
 from openhands.automation.auth import authenticate_request, create_http_client
+from openhands.automation.factory.card_options import lock_page_writes
 from openhands.automation.models import Factory, FactoryPageCardOptions
 
 
@@ -489,6 +490,35 @@ async def test_a_card_the_factory_does_not_declare_is_404(async_client, async_se
     assert refused.status_code == 404, refused.text
 
 
+async def test_a_layout_save_stores_no_options_for_a_card_the_factory_does_not_declare(
+    async_client, async_session
+):
+    page, options = _urls(await _factory(async_session))
+    cards = [
+        {"card_id": "gone-card", "placement_id": "g", "view": {"title": "Gone"}},
+        {"card_id": "merged-prs", "placement_id": "m", "view": {"title": "Merged"}},
+        {"card_id": "platform:runs", "placement_id": "r", "view": {"title": "Runs"}},
+    ]
+
+    await _put_layout(async_client, page, cards, 0)
+
+    assert await _rows(async_session) == {
+        "m": {"title": "Merged"},
+        "r": {"title": "Runs"},
+    }
+    assert [
+        c["placement_id"] for c in (await async_client.get(page)).json()["cards"]
+    ] == [
+        "g",
+        "m",
+        "r",
+    ]
+    assert await _listed(async_client, options) == {
+        "m": {"title": "Merged"},
+        "r": {"title": "Runs"},
+    }
+
+
 async def test_unknown_factory_is_404(async_client):
     options = f"{FACTORIES}/{uuid.uuid4()}/pages/default/card-options"
     assert (await async_client.get(options)).status_code == 404
@@ -809,3 +839,62 @@ async def test_an_options_write_racing_a_layout_save_never_leaves_a_stale_row(
         async with app.state.session_factory() as session:
             rows = await _rows(session)
         assert rows == {}, (round_number, saved.status_code, rows)
+
+
+async def test_an_options_write_waiting_on_the_lock_sees_a_card_removed_meanwhile(
+    race_client,
+):
+    """The write loads the factory, then waits for the lock a spec update holds.
+    When it gets the lock the card is gone, so it is a 404, as without the wait."""
+    factory = await _seed_factory(app.state.session_factory)
+    page, options = _urls(factory)
+    await _put_layout(race_client, page, TWO_PLACEMENTS, 0)
+
+    async with app.state.session_factory() as updater:
+        await lock_page_writes(updater, factory.id)
+        waiting = asyncio.create_task(
+            race_client.patch(f"{options}/total", json={"options": {"window": "7d"}})
+        )
+        await asyncio.sleep(0.5)
+        assert not waiting.done()
+        row = await updater.get(Factory, factory.id)
+        row.spec_metadata = {
+            **SPEC_METADATA,
+            "metrics": {"cards": [_card("reviewed-prs", "reviewed_prs")]},
+        }
+        await updater.commit()
+    refused = await waiting
+
+    assert refused.status_code == 404, refused.text
+    async with app.state.session_factory() as session:
+        assert await _rows(session) == {}
+
+
+async def test_a_layout_save_waiting_on_the_lock_sees_a_card_removed_meanwhile(
+    race_client,
+):
+    factory = await _seed_factory(app.state.session_factory)
+    page, options = _urls(factory)
+    await _put_layout(race_client, page, TWO_PLACEMENTS, 0)
+
+    async with app.state.session_factory() as updater:
+        await lock_page_writes(updater, factory.id)
+        cards = [
+            {**TWO_PLACEMENTS[0], "view": {"title": "T"}},
+            {"card_id": "reviewed-prs", "placement_id": "r", "view": {"window": "7d"}},
+        ]
+        waiting = asyncio.create_task(
+            race_client.put(page, json={"cards": cards, "version": 1})
+        )
+        await asyncio.sleep(0.5)
+        assert not waiting.done()
+        row = await updater.get(Factory, factory.id)
+        row.spec_metadata = {
+            **SPEC_METADATA,
+            "metrics": {"cards": [_card("reviewed-prs", "reviewed_prs")]},
+        }
+        await updater.commit()
+    saved = await waiting
+
+    assert saved.status_code == 200, saved.text
+    assert await _listed(race_client, options) == {"r": {"window": "7d"}}
