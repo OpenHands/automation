@@ -257,6 +257,18 @@ cap can be applied. Creation, PATCH, drafts, plugin specs, and git sync all use
 `max_budget_per_run_conflict` for that validation. In git sync, a missing
 `max_budget_per_run` key keeps the stored cap; explicit `null` clears it.
 
+Factory automation declarations also accept `max_budget_per_run`. Preflight
+checks the resolved trigger, including factory and plugin-suggested templates.
+Installs persist each member's cap. Update previews expose
+`before_max_budget_per_run` and `after_max_budget_per_run`, include cap changes
+in `changed_fields` and the fingerprint, and apply them to the stored member.
+Removing the field from a factory declaration or setting it to null clears the
+cap on update. An unchanged declaration preserves the member's current budget,
+including a Git Sync override. The effective budget is checked against the
+updated trigger. Removed members have their stored cap cleared, and existing
+run snapshots retain the value from launch. Newly created runs snapshot the
+member's current value through the existing run-creation path.
+
 Dispatch fails closed. If a run has a subject key, `_budget_mode_conflict` fails
 it before sandbox creation. Otherwise the dispatcher exports
 `AUTOMATION_MAX_BUDGET_PER_RUN` for runner-created conversations. For stock

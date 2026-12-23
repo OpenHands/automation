@@ -63,6 +63,10 @@ from openhands.automation.schemas import (
     OutcomeKeyDefinition,
     Trigger,
 )
+from openhands.automation.utils.conversation_budget import (
+    max_budget_per_run_conflict,
+    max_budget_per_run_field,
+)
 from openhands.sdk.plugin import CheckedPlugin
 from openhands.sdk.plugin.strict_fetch import fetch_plugin_strict
 from openhands.sdk.secret import SecretValue
@@ -141,6 +145,7 @@ class FactoryAutomationSpec(_StrictModel):
     config_template: dict[str, Any] = Field(default_factory=dict)
     trigger: Trigger | None = None
     trigger_template: dict[str, Any] | None = None
+    max_budget_per_run: float | None = max_budget_per_run_field()
 
     @model_validator(mode="after")
     def validate_trigger_source(self) -> FactoryAutomationSpec:
@@ -274,6 +279,7 @@ class FactoryAutomationPreview(_StrictModel):
     manifest: AutomationPluginManifest
     config: dict[str, Any]
     trigger: Trigger | None = None
+    max_budget_per_run: float | None = max_budget_per_run_field()
     runtime: FactoryAutomationRuntimeSummary
 
 
@@ -311,6 +317,8 @@ class FactorySpecChangeEntry(_StrictModel):
     message: str
     before: FactorySpecChangeSource | None = None
     after: FactorySpecChangeSource | None = None
+    before_max_budget_per_run: float | None = None
+    after_max_budget_per_run: float | None = None
     changed_fields: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
@@ -633,15 +641,23 @@ def _factory_manifest(metadata: dict[str, Any]) -> FactoryPluginManifest:
             payload | {key: metadata.get(key) for key in ("name", "description")}
         )
     except ValidationError as exc:
-        raise FactorySpecError(*_manifest_errors(exc, location)) from exc
+        raise FactorySpecError(*_manifest_errors(exc, location, payload)) from exc
 
 
 def _manifest_errors(
-    exc: ValidationError, location: str
+    exc: ValidationError, location: str, manifest: dict[str, Any]
 ) -> list[FactorySpecPreflightError]:
     errors = []
     for item in exc.errors():
         item_location = ".".join([location, *map(str, item["loc"])])
+        if (
+            len(item["loc"]) == 3
+            and item["loc"][0] == "automations"
+            and item["loc"][2] == "max_budget_per_run"
+        ):
+            member = manifest["automations"][item["loc"][1]]
+            member_id = member.get("id", item["loc"][1])
+            item_location = f"factory.automations.{member_id}.max_budget_per_run"
         if item_location.endswith("schema_version"):
             code = "factory_schema_version_invalid"
         elif ".automations" in item_location:
@@ -1196,6 +1212,17 @@ async def _preflight_factory_automation(
     )
     config = _factory_automation_config(member, manifest, inputs, location)
     trigger = _factory_automation_trigger(member, manifest, config, inputs, location)
+    if conflict := max_budget_per_run_conflict(
+        member.max_budget_per_run, trigger=trigger
+    ):
+        raise FactorySpecError(
+            FactorySpecPreflightError(
+                code="factory_automation_budget_invalid",
+                location=f"{location}.max_budget_per_run",
+                message=conflict,
+                hint="Remove the budget or use the dispatch_run destination.",
+            )
+        )
     _check_profile_defaults(manifest, location)
     return FactoryAutomationPreview(
         id=member.id,
@@ -1210,6 +1237,7 @@ async def _preflight_factory_automation(
         config=config,
         trigger=trigger,
         runtime=_runtime_summary(source, manifest, required_plugins),
+        **member.model_dump(include={"max_budget_per_run"}, exclude_unset=True),
     )
 
 

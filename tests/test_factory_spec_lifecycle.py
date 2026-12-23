@@ -19,6 +19,7 @@ from openhands.automation.models import (
     FactoryPageCardOptions,
 )
 from openhands.automation.schemas import CronTrigger
+from openhands.automation.utils.run import create_pending_run
 
 
 BASE = "/api/automation/v1"
@@ -94,6 +95,7 @@ def _factory_automation_preview(
     schedule: str = "0 9 * * *",
     secret: str | None = None,
     stream_name: str | None = None,
+    max_budget_per_run: float | None = None,
 ) -> dict[str, Any]:
     return {
         "id": factory_automation_key,
@@ -110,6 +112,11 @@ def _factory_automation_preview(
         "config": config or {"repository": "OpenHands/automation"},
         "trigger": _trigger(schedule),
         "runtime": _runtime(secret=secret),
+        **(
+            {"max_budget_per_run": max_budget_per_run}
+            if max_budget_per_run is not None
+            else {}
+        ),
     }
 
 
@@ -127,6 +134,11 @@ def _preflight_response(
             "plugin": {"repo_path": automation["plugin"]["repo_path"]},
             "config_template": automation["config"],
             "trigger": automation["trigger"],
+            **(
+                {"max_budget_per_run": automation["max_budget_per_run"]}
+                if "max_budget_per_run" in automation
+                else {}
+            ),
         }
         for automation in automations
     ]
@@ -959,6 +971,9 @@ async def test_removed_factory_automation_stays_attached_for_its_running_runs(
     async_client, async_session, monkeypatch
 ):
     factory, automations = await _seed_factory(async_session, {"keep": {}, "gone": {}})
+    automations["gone"].max_budget_per_run = 0.5
+    run = await create_pending_run(async_session, automations["gone"])
+    await async_session.commit()
     _install_fake_preflight(
         monkeypatch, _preflight_response([_factory_automation_preview("keep")])
     )
@@ -970,3 +985,242 @@ async def test_removed_factory_automation_stays_attached_for_its_running_runs(
     await async_session.refresh(automations["gone"])
     assert automations["gone"].deleted_at is not None
     assert automations["gone"].factory_id == factory.id
+    assert automations["gone"].max_budget_per_run is None
+    await async_session.refresh(run)
+    assert run.max_budget_per_run == 0.5
+
+
+@pytest.mark.parametrize("cap", [None, 0.5])
+async def test_factory_install_persists_and_snapshots_budget(
+    async_client, async_session, monkeypatch, cap
+):
+    _install_fake_preflight(
+        monkeypatch,
+        _preflight_response(
+            [_factory_automation_preview("review", max_budget_per_run=cap)]
+        ),
+    )
+    _install_fake_runtime(monkeypatch)
+    response = await async_client.post(
+        FACTORY_SPEC,
+        json={
+            "name": "Budgeted factory",
+            "identifier": "budgeted-factory",
+            "plugin": {
+                "source": "github:OpenHands/extensions",
+                "repo_path": "factories/pr-review",
+            },
+        },
+        headers=AUTH_HEADERS,
+    )
+
+    assert response.status_code == 201, response.text
+    [installed] = response.json()["automations"]
+    assert installed["max_budget_per_run"] == cap
+    row = await async_session.get(Automation, uuid.UUID(installed["id"]))
+    assert row is not None
+    await async_session.refresh(row)
+    assert row.max_budget_per_run == cap
+    listed = await async_client.get(BASE, headers=AUTH_HEADERS)
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["automations"][0]["max_budget_per_run"] == cap
+
+    run = await create_pending_run(async_session, row)
+    await async_session.commit()
+    row.max_budget_per_run = 2.5
+    await async_session.commit()
+    await async_session.refresh(run)
+    assert run.max_budget_per_run == cap
+
+
+@pytest.mark.parametrize(
+    ("before_cap", "after_cap"),
+    [(None, 0.5), (0.5, 1.5), (0.5, None), (0.5, 0.5), (None, None)],
+)
+async def test_factory_update_previews_and_persists_budget(
+    async_client, async_session, monkeypatch, before_cap, after_cap
+):
+    factory, members = await _seed_factory(async_session, {"review": {}})
+    row = members["review"]
+    row.max_budget_per_run = before_cap
+    if before_cap is not None:
+        row.factory_spec_metadata = {
+            **(row.factory_spec_metadata or {}),
+            "max_budget_per_run": before_cap,
+        }
+    await async_session.commit()
+    _install_fake_preflight(
+        monkeypatch,
+        _preflight_response(
+            [
+                _factory_automation_preview(
+                    "review", resolved_ref="sha-old", max_budget_per_run=after_cap
+                )
+            ]
+        ),
+    )
+    _install_fake_runtime(monkeypatch)
+    preview = await _preview(async_client, factory.id)
+
+    [change] = preview["changes"]
+    changed = before_cap != after_cap
+    assert change["type"] == ("updated" if changed else "unchanged")
+    assert change["changed_fields"] == (["max_budget_per_run"] if changed else [])
+    assert change["before_max_budget_per_run"] == before_cap
+    assert change["after_max_budget_per_run"] == after_cap
+    await async_session.refresh(row)
+    assert row.max_budget_per_run == before_cap
+    response = await _update(
+        async_client, factory.id, fingerprint=preview["fingerprint"]
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["automations"][0]["max_budget_per_run"] == after_cap
+    await async_session.refresh(row)
+    assert row.max_budget_per_run == after_cap
+    assert (await _preview(async_client, factory.id))["summary"]["unchanged"] == 1
+
+
+@pytest.mark.parametrize("change_side", ["stored", "proposed"])
+async def test_factory_budget_changes_invalidate_update_fingerprint(
+    async_client, async_session, monkeypatch, change_side
+):
+    factory, members = await _seed_factory(async_session, {"review": {}})
+    row = members["review"]
+    row.max_budget_per_run = 0.5
+    await async_session.commit()
+    target = _factory_automation_preview("review", max_budget_per_run=1.5)
+    _install_fake_preflight(monkeypatch, _preflight_response([target]))
+    _install_fake_runtime(monkeypatch)
+    preview = await _preview(async_client, factory.id)
+    if change_side == "stored":
+        row.max_budget_per_run = 0.75
+        await async_session.commit()
+    else:
+        target["max_budget_per_run"] = 2.5
+        _install_fake_preflight(monkeypatch, _preflight_response([target]))
+
+    response = await _update(
+        async_client, factory.id, fingerprint=preview["fingerprint"]
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["preview"]["fingerprint"] != preview["fingerprint"]
+    await async_session.refresh(row)
+    assert row.max_budget_per_run == (0.75 if change_side == "stored" else 0.5)
+
+
+@pytest.mark.parametrize("cap", [None, 1.5])
+async def test_factory_recreated_automation_receives_proposed_budget(
+    async_client, async_session, monkeypatch, cap
+):
+    factory, members = await _seed_factory(async_session, {"review": {}})
+    original = members["review"]
+    original.max_budget_per_run = 0.5
+    run = await create_pending_run(async_session, original)
+    await async_session.commit()
+    _install_fake_preflight(
+        monkeypatch,
+        _preflight_response(
+            [
+                _factory_automation_preview(
+                    "review", source="github:new/source", max_budget_per_run=cap
+                )
+            ]
+        ),
+    )
+    _install_fake_runtime(monkeypatch)
+
+    response = await _update(async_client, factory.id, confirm_destructive=True)
+
+    assert response.status_code == 200, response.text
+    [recreated] = response.json()["automations"]
+    assert recreated["id"] != str(original.id)
+    assert recreated["max_budget_per_run"] == cap
+    await async_session.refresh(original)
+    assert original.deleted_at is not None
+    assert original.max_budget_per_run is None
+    await async_session.refresh(run)
+    assert run.max_budget_per_run == 0.5
+
+
+@pytest.mark.parametrize("declared_cap", [None, 0.5])
+async def test_unchanged_factory_budget_preserves_a_member_override(
+    async_client, async_session, monkeypatch, declared_cap
+):
+    factory, members = await _seed_factory(async_session, {"review": {}})
+    row = members["review"]
+    row.max_budget_per_run = 0.75
+    if declared_cap is not None:
+        row.factory_spec_metadata = {
+            **(row.factory_spec_metadata or {}),
+            "max_budget_per_run": declared_cap,
+        }
+    await async_session.commit()
+    target = _factory_automation_preview(
+        "review", resolved_ref="sha-old", max_budget_per_run=declared_cap
+    )
+    _install_fake_preflight(monkeypatch, _preflight_response([target]))
+    _install_fake_runtime(monkeypatch)
+
+    preview = await _preview(async_client, factory.id)
+
+    [change] = preview["changes"]
+    assert change["type"] == "unchanged"
+    assert change["after_max_budget_per_run"] == 0.75
+    applied = await _update(
+        async_client, factory.id, fingerprint=preview["fingerprint"]
+    )
+    assert applied.status_code == 200, applied.text
+    await async_session.refresh(row)
+    assert row.max_budget_per_run == 0.75
+
+
+async def test_factory_explicit_null_clears_an_undeclared_member_override(
+    async_client, async_session, monkeypatch
+):
+    factory, members = await _seed_factory(async_session, {"review": {}})
+    row = members["review"]
+    row.max_budget_per_run = 0.75
+    await async_session.commit()
+    target = _factory_automation_preview("review", resolved_ref="sha-old")
+    target["max_budget_per_run"] = None
+    _install_fake_preflight(monkeypatch, _preflight_response([target]))
+    _install_fake_runtime(monkeypatch)
+
+    preview = await _preview(async_client, factory.id)
+
+    assert preview["changes"][0]["changed_fields"] == ["max_budget_per_run"]
+    applied = await _update(
+        async_client, factory.id, fingerprint=preview["fingerprint"]
+    )
+    assert applied.status_code == 200, applied.text
+    await async_session.refresh(row)
+    assert row.max_budget_per_run is None
+
+
+async def test_factory_update_checks_a_preserved_budget_against_the_new_trigger(
+    async_client, async_session, monkeypatch
+):
+    factory, members = await _seed_factory(async_session, {"review": {}})
+    members["review"].max_budget_per_run = 0.5
+    await async_session.commit()
+    target = _factory_automation_preview("review")
+    target["trigger"] = {
+        "type": "event",
+        "source": "github",
+        "on": "pull_request.opened",
+        "destination": "continue_conversation",
+        "subject_key_expr": "number",
+    }
+    _install_fake_preflight(monkeypatch, _preflight_response([target]))
+
+    preview = await _preview(async_client, factory.id)
+
+    assert preview["valid"] is False
+    [error] = preview["errors"]
+    assert error["location"] == "factory.automations.review.max_budget_per_run"
+    assert "continue_conversation" in error["message"]
+    applied = await _update(async_client, factory.id)
+    assert applied.status_code == 422, applied.text
+    await async_session.refresh(members["review"])
+    assert members["review"].max_budget_per_run == 0.5
