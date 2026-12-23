@@ -2091,3 +2091,82 @@ async def test_saving_a_view_that_is_not_checked_or_fits_is_accepted(
     )
 
     assert saved.status_code == 200, saved.text
+
+
+def add_ratio_card(
+    factory, *, numerator: str, denominator: str, card_id: str = "ratio", **view
+) -> None:
+    metadata = dict(factory.spec_metadata)
+    metrics = dict(metadata["metrics"])
+    metrics["cards"] = [
+        *metrics["cards"],
+        {
+            "id": card_id,
+            "type": "metric",
+            "title": card_id,
+            "query": {
+                "operation": "ratio",
+                "numerator": {"key": numerator, "operation": "sum"},
+                "denominator": {"key": denominator, "operation": "sum"},
+            },
+            "display": {"format": "percent"},
+            "default_view": view,
+        },
+    ]
+    factory.spec_metadata = {**metadata, "metrics": metrics}
+
+
+WEEKLY = {"type": "number", "reporting": "periods", "grain": "week"}
+
+
+@pytest.mark.parametrize(
+    ("numerator", "denominator"),
+    [
+        pytest.param("weekly_prs", "daily_prs", id="weekly-numerator"),
+        pytest.param("daily_prs", "weekly_prs", id="weekly-denominator"),
+    ],
+)
+async def test_ratio_view_must_fit_both_operands(
+    async_client, async_session, metric_world, numerator, denominator
+):
+    factory, _automation, _run, _token = metric_world
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "weekly_prs": WEEKLY,
+        "daily_prs": DAILY,
+    }
+    add_ratio_card(factory, numerator=numerator, denominator=denominator)
+    await async_session.commit()
+
+    read = await read_cards(
+        async_client,
+        factory,
+        "7d",
+        [{"card_id": "ratio", "view": {"group_by": "day"}}],
+    )
+    page = f"/api/automation/v1/factories/{factory.id}/pages/default"
+    refused = await async_client.put(
+        page,
+        json={
+            "cards": [{"card_id": "ratio", "view": {"group_by": "day"}}],
+            "version": 0,
+        },
+    )
+
+    assert read["ratio"]["error"]["code"] == "view_not_supported"
+    assert "weekly_prs" in read["ratio"]["error"]["message"]
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["detail"][0]["type"] == "view_not_supported"
+
+
+async def test_ratio_card_reports_an_unregistered_denominator(
+    async_client, async_session, metric_world
+):
+    factory, _automation, _run, _token = metric_world
+    add_ratio_card(factory, numerator="merged_prs", denominator="missing_key")
+    await async_session.commit()
+
+    read = await read_cards(async_client, factory, "7d", [{"card_id": "ratio"}])
+
+    assert read["ratio"]["error"]["code"] == "outcome_key_not_found"
+    assert "missing_key" in read["ratio"]["error"]["message"]

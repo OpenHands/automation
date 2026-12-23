@@ -1726,7 +1726,7 @@ class FactorySpecAutomationMetadata(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
-class FactorySpecMetricCardQueryMetadata(BaseModel):
+class FactorySpecAggregateMetricCardQueryMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     key: str
@@ -1734,6 +1734,31 @@ class FactorySpecMetricCardQueryMetadata(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
     operation: OutcomeAggregation
+
+
+class FactorySpecRatioMetricOperandMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str
+    stream_name: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    operation: OutcomeAggregation
+
+
+class FactorySpecRatioMetricCardQueryMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operation: Literal["ratio"]
+    numerator: FactorySpecRatioMetricOperandMetadata
+    denominator: FactorySpecRatioMetricOperandMetadata
+
+
+FactorySpecMetricCardQueryMetadata = Annotated[
+    FactorySpecAggregateMetricCardQueryMetadata
+    | FactorySpecRatioMetricCardQueryMetadata,
+    Field(discriminator="operation"),
+]
 
 
 class FactorySpecTableMetricCardQueryMetadata(BaseModel):

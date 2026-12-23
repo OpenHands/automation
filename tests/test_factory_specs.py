@@ -1113,6 +1113,136 @@ async def test_install_factory_spec_registers_metric_outcome_keys_and_cards(
 
 
 @pytest.mark.asyncio
+async def test_install_factory_spec_registers_ratio_metric_cards(
+    async_client, async_session, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        "openhands.automation.router._allow_local_plugin_sources", lambda: True
+    )
+    repo = tmp_path / "ratio-metrics-install"
+    repo.mkdir()
+    _write_automation_plugin(
+        repo,
+        "reviewer",
+        runtime=_install_runtime(),
+        config_schema={"type": "object", "additionalProperties": False},
+        outcomes={
+            "stream_name": "code-review",
+            "keys": {
+                "pr_needed_fix_round": {"type": "boolean"},
+                "testing_worker_retried": {"type": "boolean"},
+                "merge_retried": {"type": "boolean"},
+                "llm_cache_hits": {"type": "number", "kind": "flow"},
+                "llm_cache_lookups": {"type": "number", "kind": "flow"},
+            },
+        },
+    )
+
+    def same_key_boolean_ratio(key: str) -> dict:
+        return {
+            "operation": "ratio",
+            "numerator": {
+                "key": key,
+                "stream_name": "code-review",
+                "operation": "count_true",
+            },
+            "denominator": {
+                "key": key,
+                "stream_name": "code-review",
+                "operation": "count",
+            },
+        }
+
+    cards = [
+        {
+            "id": "rework-rate",
+            "type": "metric",
+            "title": "Rework rate",
+            "query": same_key_boolean_ratio("pr_needed_fix_round"),
+            "display": {"format": "percent", "precision": 1},
+        },
+        {
+            "id": "testing-worker-retry-rate",
+            "type": "metric",
+            "title": "Testing worker retry rate",
+            "query": same_key_boolean_ratio("testing_worker_retried"),
+            "display": {"format": "percent", "precision": 1},
+        },
+        {
+            "id": "merge-retry-rate",
+            "type": "metric",
+            "title": "Merge retry rate",
+            "query": same_key_boolean_ratio("merge_retried"),
+            "display": {"format": "percent", "precision": 1},
+        },
+        {
+            "id": "llm-cache-hit-rate",
+            "type": "metric",
+            "title": "LLM cache hit rate",
+            "query": {
+                "operation": "ratio",
+                "numerator": {
+                    "key": "llm_cache_hits",
+                    "stream_name": "code-review",
+                    "operation": "sum",
+                },
+                "denominator": {
+                    "key": "llm_cache_lookups",
+                    "stream_name": "code-review",
+                    "operation": "sum",
+                },
+            },
+            "display": {"format": "percent", "precision": 1},
+        },
+    ]
+    factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "inputs_schema": {"type": "object"},
+            "automations": [
+                {
+                    "id": "reviewer",
+                    "plugin": {"repo_path": "reviewer"},
+                    "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+                }
+            ],
+            "metrics": {"cards": cards},
+        },
+    )
+
+    response = await async_client.post(
+        FACTORY_SPEC,
+        json={
+            "name": "Ratio metrics factory",
+            "identifier": "ratio-metrics-factory",
+            "plugin": {
+                "source": str(repo),
+                "repo_path": factory.relative_to(repo).as_posix(),
+            },
+        },
+        headers=AUTH_HEADERS,
+    )
+
+    assert response.status_code == 201, response.text
+    payload = response.json()
+    assert payload["factory"]["metric_cards"] == cards
+    fetched = await async_client.get(
+        f"{BASE}/factories/{payload['factory']['id']}", headers=AUTH_HEADERS
+    )
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.json()["metric_cards"] == cards
+    stored = await async_session.get(Factory, uuid.UUID(payload["factory"]["id"]))
+    assert stored.outcome_keys == {
+        "pr_needed_fix_round": {"type": "boolean", "contract": 1},
+        "testing_worker_retried": {"type": "boolean", "contract": 1},
+        "merge_retried": {"type": "boolean", "contract": 1},
+        "llm_cache_hits": {"type": "number", "contract": 1},
+        "llm_cache_lookups": {"type": "number", "contract": 1},
+    }
+
+
+@pytest.mark.asyncio
 async def test_preflight_factory_spec_rejects_metric_unknown_stream(tmp_path):
     repo = tmp_path / "metrics-preflight"
     repo.mkdir()
@@ -1170,6 +1300,264 @@ async def test_preflight_factory_spec_rejects_metric_unknown_stream(tmp_path):
 
     assert response.valid is False
     assert [error.code for error in response.errors] == ["metric_card_stream_unknown"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("card", "expected_code"),
+    [
+        pytest.param(
+            {
+                "id": "bad-stream",
+                "type": "metric",
+                "title": "Bad stream",
+                "query": {
+                    "operation": "ratio",
+                    "numerator": {
+                        "key": "pr_needed_fix_round",
+                        "stream_name": "security-review",
+                        "operation": "count_true",
+                    },
+                    "denominator": {
+                        "key": "pr_needed_fix_round",
+                        "stream_name": "code-review",
+                        "operation": "count",
+                    },
+                },
+                "display": {"format": "percent"},
+            },
+            "metric_card_numerator_stream_unknown",
+            id="unknown-numerator-stream",
+        ),
+        pytest.param(
+            {
+                "id": "missing-denominator",
+                "type": "metric",
+                "title": "Missing denominator",
+                "query": {
+                    "operation": "ratio",
+                    "numerator": {
+                        "key": "pr_needed_fix_round",
+                        "stream_name": "code-review",
+                        "operation": "count_true",
+                    },
+                    "denominator": {
+                        "key": "missing_key",
+                        "stream_name": "code-review",
+                        "operation": "count",
+                    },
+                },
+                "display": {"format": "percent"},
+            },
+            "metric_card_denominator_key_unknown",
+            id="unknown-denominator-key",
+        ),
+        pytest.param(
+            {
+                "id": "bad-display",
+                "type": "metric",
+                "title": "Bad display",
+                "query": {
+                    "operation": "ratio",
+                    "numerator": {
+                        "key": "pr_needed_fix_round",
+                        "stream_name": "code-review",
+                        "operation": "count_true",
+                    },
+                    "denominator": {
+                        "key": "pr_needed_fix_round",
+                        "stream_name": "code-review",
+                        "operation": "count",
+                    },
+                },
+                "display": {"format": "number"},
+            },
+            "metric_card_display_unsupported",
+            id="non-percent-display",
+        ),
+        pytest.param(
+            {
+                "id": "bad-numerator",
+                "type": "metric",
+                "title": "Bad numerator",
+                "query": {
+                    "operation": "ratio",
+                    "numerator": {
+                        "key": "pr_needed_fix_round",
+                        "stream_name": "code-review",
+                        "operation": "sum",
+                    },
+                    "denominator": {
+                        "key": "pr_needed_fix_round",
+                        "stream_name": "code-review",
+                        "operation": "count",
+                    },
+                },
+                "display": {"format": "percent"},
+            },
+            "metric_card_ratio_operation_unsupported",
+            id="invalid-numerator-operation",
+        ),
+        pytest.param(
+            {
+                "id": "bad-denominator",
+                "type": "metric",
+                "title": "Bad denominator",
+                "query": {
+                    "operation": "ratio",
+                    "numerator": {
+                        "key": "pr_needed_fix_round",
+                        "stream_name": "code-review",
+                        "operation": "count_true",
+                    },
+                    "denominator": {
+                        "key": "merged_prs",
+                        "stream_name": "code-review",
+                        "operation": "count_true",
+                    },
+                },
+                "display": {"format": "percent"},
+            },
+            "metric_card_ratio_operation_unsupported",
+            id="invalid-denominator-operation",
+        ),
+        pytest.param(
+            {
+                "id": "bad-denominator-shape",
+                "type": "metric",
+                "title": "Bad denominator shape",
+                "query": {
+                    "operation": "ratio",
+                    "numerator": {
+                        "key": "pr_needed_fix_round",
+                        "stream_name": "code-review",
+                        "operation": "count_true",
+                    },
+                    "denominator": "count",
+                },
+                "display": {"format": "percent"},
+            },
+            "factory_manifest_invalid",
+            id="invalid-denominator-shape",
+        ),
+        pytest.param(
+            {
+                "id": "aggregate-ratio-fields",
+                "type": "metric",
+                "title": "Aggregate ratio fields",
+                "query": {
+                    "key": "pr_needed_fix_round",
+                    "stream_name": "code-review",
+                    "operation": "count",
+                    "numerator": {
+                        "key": "pr_needed_fix_round",
+                        "operation": "count_true",
+                    },
+                    "denominator": {
+                        "key": "pr_needed_fix_round",
+                        "operation": "count",
+                    },
+                },
+            },
+            "factory_manifest_invalid",
+            id="ratio-fields-on-aggregate-query",
+        ),
+        pytest.param(
+            {
+                "id": "daily-over-events",
+                "type": "metric",
+                "title": "daily-over-events",
+                "query": {
+                    "operation": "ratio",
+                    "numerator": {"key": "daily_prs", "operation": "sum"},
+                    "denominator": {"key": "merged_prs", "operation": "sum"},
+                },
+                "display": {"format": "percent"},
+            },
+            "metric_card_ratio_reporting_mismatch",
+            id="daily-over-events",
+        ),
+        pytest.param(
+            {
+                "id": "events-over-daily",
+                "type": "metric",
+                "title": "events-over-daily",
+                "query": {
+                    "operation": "ratio",
+                    "numerator": {"key": "merged_prs", "operation": "sum"},
+                    "denominator": {"key": "daily_prs", "operation": "sum"},
+                },
+                "display": {"format": "percent"},
+            },
+            "metric_card_ratio_reporting_mismatch",
+            id="events-over-daily",
+        ),
+        pytest.param(
+            {
+                "id": "daily-over-weekly",
+                "type": "metric",
+                "title": "daily-over-weekly",
+                "query": {
+                    "operation": "ratio",
+                    "numerator": {"key": "daily_prs", "operation": "sum"},
+                    "denominator": {"key": "weekly_prs", "operation": "sum"},
+                },
+                "display": {"format": "percent"},
+            },
+            "metric_card_ratio_reporting_mismatch",
+            id="daily-over-weekly",
+        ),
+    ],
+)
+async def test_preflight_factory_spec_rejects_invalid_ratio_metric_cards(
+    tmp_path, card, expected_code
+):
+    repo = tmp_path / "ratio-metrics-preflight"
+    repo.mkdir()
+    _write_automation_plugin(
+        repo,
+        "reviewer",
+        runtime=_install_runtime(),
+        config_schema={"type": "object", "additionalProperties": False},
+        outcomes={
+            "stream_name": "code-review",
+            "keys": {
+                "merged_prs": {"type": "number", "kind": "flow"},
+                "pr_needed_fix_round": {"type": "boolean"},
+                "daily_prs": {"type": "number", "reporting": "periods", "grain": "day"},
+                "weekly_prs": {
+                    "type": "number",
+                    "reporting": "periods",
+                    "grain": "week",
+                },
+            },
+        },
+    )
+    factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "inputs_schema": {"type": "object"},
+            "automations": [
+                {
+                    "id": "reviewer",
+                    "plugin": {"repo_path": "reviewer"},
+                    "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+                }
+            ],
+            "metrics": {"cards": [card]},
+        },
+    )
+
+    response = await preflight_factory_spec(
+        _preflight_request(
+            {"source": str(repo), "repo_path": factory.relative_to(repo).as_posix()}
+        ),
+        allow_local_sources=True,
+    )
+
+    assert response.valid is False
+    assert response.errors[0].code == expected_code
 
 
 TABLE_COLUMNS = [
@@ -2273,3 +2661,14 @@ async def test_concurrent_factory_spec_installs_create_one_factory(
             await connection.run_sync(Base.metadata.drop_all)
         await engine.dispose()
         set_sqlite_mode(previous_sqlite_mode)
+
+
+def test_ratio_operands_reported_the_same_way_are_aligned():
+    from openhands.automation.factory.metrics import ratio_alignment_error
+    from openhands.automation.schemas import OutcomeKeyDefinition
+
+    daily = OutcomeKeyDefinition(type="number", reporting="periods", grain="day")
+    events = OutcomeKeyDefinition(type="number")
+
+    assert ratio_alignment_error(("a", daily), ("b", daily)) is None
+    assert ratio_alignment_error(("a", events), ("b", events)) is None

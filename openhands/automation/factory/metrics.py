@@ -96,7 +96,9 @@ def _is_none(value: object) -> bool:
     return value is None
 
 
-class MetricCardQuery(BaseModel):
+class AggregateMetricCardQuery(BaseModel):
+    """One aggregation of one outcome key: a plain metric, or a ratio operand."""
+
     model_config = ConfigDict(extra="forbid")
 
     key: str = Field(..., min_length=1, max_length=100)
@@ -114,6 +116,25 @@ class MetricCardQuery(BaseModel):
     @classmethod
     def validate_stream_name(cls, value: str | None) -> str | None:
         return validate_outcome_stream_name(value) if value is not None else None
+
+
+class RatioMetricCardQuery(BaseModel):
+    """`numerator / denominator`, each read as its own aggregation.
+
+    It has no `key` or `stream_name` of its own: two keys are involved, so code
+    that needs "the key" must go through `metric_card_queries`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    operation: Literal["ratio"]
+    numerator: AggregateMetricCardQuery
+    denominator: AggregateMetricCardQuery
+
+
+MetricCardQuery = Annotated[
+    AggregateMetricCardQuery | RatioMetricCardQuery, Field(discriminator="operation")
+]
 
 
 class TableMetricCardQuery(BaseModel):
@@ -204,6 +225,9 @@ class MetricCardDefaultView(BaseModel):
             return message
         if self.headline == "rate" and definition.kind == "level":
             return f"A rate headline does not apply to outcome key {key!r}, a level"
+        return self.grain_error(key, definition)
+
+    def grain_error(self, key: str, definition: OutcomeKeyDefinition) -> str | None:
         if (
             self.group_by not in (None, "none")
             and definition.grain is not None
@@ -453,8 +477,43 @@ def _stored_metrics(factory: FactoryRow) -> FactoryMetricsDefinition:
     return FactoryMetricsDefinition.model_validate(raw)
 
 
+def ratio_alignment_error(
+    numerator: tuple[str, OutcomeKeyDefinition],
+    denominator: tuple[str, OutcomeKeyDefinition],
+) -> str | None:
+    """Why the two operands of a ratio cover different time, if they do.
+
+    A key reported by period counts at the start of its period, an events key
+    at the time of each event, so over the same rolling window they cover
+    different hours. A ratio only means something when both sides are reported
+    the same way.
+    """
+    (num_key, num), (den_key, den) = numerator, denominator
+    if num.reporting != den.reporting:
+        return (
+            f"outcome key {num_key!r} is reported by {num.reporting} but "
+            f"{den_key!r} by {den.reporting}, so a ratio of them would cover "
+            "different time"
+        )
+    if num.grain != den.grain:
+        return (
+            f"outcome key {num_key!r} has grain {num.grain} but {den_key!r} has "
+            f"grain {den.grain}, so a ratio of them would cover different time"
+        )
+    return None
+
+
 def _card_by_id(metrics: FactoryMetricsDefinition) -> dict[str, MetricCardDeclaration]:
     return {card.id: card for card in metrics.cards}
+
+
+def metric_card_queries(
+    card: MetricCardDeclaration,
+) -> tuple[AggregateMetricCardQuery | TableMetricCardQuery, ...]:
+    """Every key query a card reads: both operands of a ratio, else the one query."""
+    if isinstance(card.query, RatioMetricCardQuery):
+        return card.query.numerator, card.query.denominator
+    return (card.query,)
 
 
 def _operation_error(
@@ -490,22 +549,23 @@ def _outcome_key_read_error(
     placement_id: str,
     as_of: UtcDatetime,
 ) -> FactoryPageCardRead | None:
-    if reason := unsupported_outcome_key_reason(factory, card.query.key):
-        return _card_read_error(
-            placement_id=placement_id,
-            card_id=card.id,
-            as_of=as_of,
-            code="unsupported_outcome_key",
-            message=f"Outcome key {card.query.key!r} is not supported: {reason}",
-        )
-    if card.query.key not in factory.outcome_key_types:
-        return _card_read_error(
-            placement_id=placement_id,
-            card_id=card.id,
-            as_of=as_of,
-            code="outcome_key_not_found",
-            message=f"Outcome key {card.query.key!r} is not registered",
-        )
+    for query in metric_card_queries(card):
+        if reason := unsupported_outcome_key_reason(factory, query.key):
+            return _card_read_error(
+                placement_id=placement_id,
+                card_id=card.id,
+                as_of=as_of,
+                code="unsupported_outcome_key",
+                message=f"Outcome key {query.key!r} is not supported: {reason}",
+            )
+        if query.key not in factory.outcome_key_types:
+            return _card_read_error(
+                placement_id=placement_id,
+                card_id=card.id,
+                as_of=as_of,
+                code="outcome_key_not_found",
+                message=f"Outcome key {query.key!r} is not registered",
+            )
     return None
 
 
@@ -519,12 +579,16 @@ async def _read_time_series_card(
     window: MetricWindow,
     group_by: TimeSeriesGroupBy,
 ) -> TimeSeriesMetricResult:
+    query = card.query
+    if isinstance(query, RatioMetricCardQuery):
+        raise AssertionError("ratio metric cards do not support time-series reads yet")
+
     def conditions(since: datetime | None) -> list[ColumnElement[bool]]:
         return _fact_conditions(
-            user, factory.id, key=card.query.key, since=since, until=window.until
+            user, factory.id, key=query.key, since=since, until=window.until
         )
 
-    stream_name = card.query.stream_name
+    stream_name = query.stream_name
     since = window.since
     if since is None:
         # `all` has no lower bound to generate buckets from; anchor on the
@@ -548,7 +612,7 @@ async def _read_time_series_card(
     reports = await aggregate_points(
         session,
         bucket_conditions,
-        card.query.operation,
+        query.operation,
         group_by,
         supported.reporting,
         stream_name,
@@ -570,7 +634,7 @@ async def _read_time_series_card(
             reports,
             now=window.until,
             group_by=group_by,
-            operation=card.query.operation,
+            operation=query.operation,
         )
     return TimeSeriesMetricResult(
         group_by=group_by,
@@ -579,9 +643,40 @@ async def _read_time_series_card(
     )
 
 
+def _card_definitions(
+    factory: FactoryRow, card: MetricCardDeclaration
+) -> list[tuple[str, OutcomeKeyDefinition]]:
+    return [
+        (
+            query.key,
+            OutcomeKeyDefinition.model_validate(factory.outcome_keys[query.key]),
+        )
+        for query in metric_card_queries(card)
+    ]
+
+
+def _view_error(
+    card: MetricCardDeclaration,
+    definitions: list[tuple[str, OutcomeKeyDefinition]],
+    view: MetricCardDefaultView,
+) -> str | None:
+    """Why `view` does not fit the card's keys.
+
+    A ratio ignores `rate_of` and the rate headline, but both of its operands
+    are bucketed by `group_by`, so each must be able to take it.
+    """
+    if isinstance(card.query, RatioMetricCardQuery):
+        for key, definition in definitions:
+            if message := view.grain_error(key, definition):
+                return message
+        return None
+    [(key, definition)] = definitions
+    return view.unsupported_reason(key, definition)
+
+
 def _effective_view(
     card: MetricCardDeclaration,
-    definition: OutcomeKeyDefinition,
+    definitions: list[tuple[str, OutcomeKeyDefinition]],
     saved: MetricCardDefaultView | None,
     preview: MetricCardDefaultView | None,
 ) -> MetricCardDefaultView | CardReadError:
@@ -594,12 +689,11 @@ def _effective_view(
     for this card only.
     """
     declared = card.default_view or MetricCardDefaultView()
-    key = card.query.key
     view = declared.with_layer(saved).with_layer(preview)
-    if view.unsupported_reason(key, definition) is None:
+    if _view_error(card, definitions, view) is None:
         return view
     view = declared.with_layer(preview)
-    if message := view.unsupported_reason(key, definition):
+    if message := _view_error(card, definitions, view):
         return CardReadError(code="view_not_supported", message=message)
     return view
 
@@ -607,23 +701,21 @@ def _effective_view(
 def saved_view_error(
     factory: FactoryRow, card_id: str, view: MetricCardDefaultView
 ) -> str | None:
-    """Why a view saved on the page does not fit its card's key, if it does not.
+    """Why a view saved on the page does not fit its card's keys, if it does not.
 
     Only the fields the view sets are checked: a card that is not declared, or
-    whose key is not readable, is left to the read, which reports it.
+    whose keys are not readable, is left to the read, which reports it.
     """
     card = None
     with suppress(ValueError):
         card = _card_by_id(_stored_metrics(factory)).get(card_id)
-    key = card.query.key if card is not None else None
-    if (
-        key is None
-        or unsupported_outcome_key_reason(factory, key)
-        or key not in factory.outcome_key_types
+    if card is None or any(
+        unsupported_outcome_key_reason(factory, query.key)
+        or query.key not in factory.outcome_key_types
+        for query in metric_card_queries(card)
     ):
         return None
-    definition = OutcomeKeyDefinition.model_validate(factory.outcome_keys[key])
-    return view.unsupported_reason(key, definition)
+    return _view_error(card, _card_definitions(factory, card), view)
 
 
 async def _saved_placement_views(
@@ -691,6 +783,14 @@ async def _read_scalar_metric_card(
     as_of: UtcDatetime,
     view: MetricCardDefaultView,
 ) -> FactoryPageCardRead:
+    if isinstance(card.query, RatioMetricCardQuery):
+        return _card_read_error(
+            placement_id=placement_id,
+            card_id=card.id,
+            as_of=as_of,
+            code="operation_not_supported",
+            message="Ratio metric reads are not implemented by this service release",
+        )
     supported = OutcomeKeyDefinition.model_validate(
         factory.outcome_keys[card.query.key]
     )
@@ -878,10 +978,7 @@ async def _read_metric_card(
     as_of = utcnow()
     if error := _outcome_key_read_error(factory, card, placement_id, as_of):
         return error
-    supported = OutcomeKeyDefinition.model_validate(
-        factory.outcome_keys[card.query.key]
-    )
-    view = _effective_view(card, supported, saved, preview)
+    view = _effective_view(card, _card_definitions(factory, card), saved, preview)
     if isinstance(view, CardReadError):
         return FactoryPageCardRead(
             placement_id=placement_id, card_id=card.id, as_of=as_of, error=view
