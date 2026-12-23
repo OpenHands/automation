@@ -473,6 +473,32 @@ def _stored_metrics(factory: FactoryRow) -> FactoryMetricsDefinition:
     return FactoryMetricsDefinition.model_validate(raw)
 
 
+def ratio_alignment_error(
+    numerator: tuple[str, OutcomeKeyDefinition],
+    denominator: tuple[str, OutcomeKeyDefinition],
+) -> str | None:
+    """Why the two operands of a ratio cover different time, if they do.
+
+    A key reported by period counts at the start of its period, an events key
+    at the time of each event, so over the same rolling window they cover
+    different hours. A ratio only means something when both sides are reported
+    the same way.
+    """
+    (num_key, num), (den_key, den) = numerator, denominator
+    if num.reporting != den.reporting:
+        return (
+            f"outcome key {num_key!r} is reported by {num.reporting} but "
+            f"{den_key!r} by {den.reporting}, so a ratio of them would cover "
+            "different time"
+        )
+    if num.grain != den.grain:
+        return (
+            f"outcome key {num_key!r} has grain {num.grain} but {den_key!r} has "
+            f"grain {den.grain}, so a ratio of them would cover different time"
+        )
+    return None
+
+
 def _card_by_id(metrics: FactoryMetricsDefinition) -> dict[str, MetricCardDeclaration]:
     return {card.id: card for card in metrics.cards}
 

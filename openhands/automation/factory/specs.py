@@ -37,6 +37,7 @@ from openhands.automation.factory.metrics import (
     TableMetricCardDeclaration,
     TableMetricCardQuery,
     outcome_declarations_for_manifest,
+    ratio_alignment_error,
 )
 from openhands.automation.outcome_values import OutcomeAggregation, check_aggregation
 from openhands.automation.plugin_specs import (
@@ -1055,10 +1056,10 @@ def _factory_metrics_reference_errors(
         query: AggregateMetricCardQuery,
         location: str,
         role: str = "",
-    ) -> None:
+    ) -> dict[str, Any] | None:
         definition = referenced_definition(card_id, query, location, role)
         if definition is None:
-            return
+            return None
         if message := _metric_operation_error(query.key, definition, query.operation):
             errors.append(
                 FactorySpecPreflightError(
@@ -1071,6 +1072,7 @@ def _factory_metrics_reference_errors(
                     ),
                 )
             )
+        return definition
 
     for index, card in enumerate(metrics.cards):
         errors += _metric_card_view_errors(card, index)
@@ -1079,9 +1081,32 @@ def _factory_metrics_reference_errors(
             if not isinstance(card.query, RatioMetricCardQuery):
                 validate_aggregate(card.id, card.query, location)
                 continue
+            operands = {}
             for role in ("numerator", "denominator"):
-                validate_aggregate(
-                    card.id, getattr(card.query, role), f"{location}.{role}", role
+                operand = getattr(card.query, role)
+                definition = validate_aggregate(
+                    card.id, operand, f"{location}.{role}", role
+                )
+                if definition is not None:
+                    operands[role] = (
+                        operand.key,
+                        OutcomeKeyDefinition.model_validate(definition),
+                    )
+            if len(operands) == 2 and (
+                message := ratio_alignment_error(
+                    operands["numerator"], operands["denominator"]
+                )
+            ):
+                errors.append(
+                    FactorySpecPreflightError(
+                        code="metric_card_ratio_reporting_mismatch",
+                        location=f"{location}.denominator.key",
+                        message=f"Metric card `{card.id}` is invalid: {message}.",
+                        hint=(
+                            "Use two keys reported the same way (both for each "
+                            "event, or both by period of the same grain)."
+                        ),
+                    )
                 )
             if card.display is not None and card.display.format not in (
                 None,

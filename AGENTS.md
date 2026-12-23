@@ -424,7 +424,11 @@ A scalar metric card query is either one aggregation (`key`, `stream_name`,
 `stream_name` of its own; code that needs a card's keys goes through
 `metric_card_queries`, so both operands are checked. Release the schema and
 preflight change together with the read support: with only the first, a ratio
-card installs and every read answers `operation_not_supported`.
+card installs and every read answers `operation_not_supported`. Both operands
+must be reported the same way (both for each event, or both by period of the
+same grain; `ratio_alignment_error`): a periods key counts at the start of its
+period and an events key at each event, so over one rolling window they cover
+different hours.
 
 Rolling back is unsafe once a ratio card is installed. The stored
 `spec_metadata` of that factory no longer validates against the previous

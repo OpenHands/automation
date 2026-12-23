@@ -1462,6 +1462,51 @@ async def test_preflight_factory_spec_rejects_metric_unknown_stream(tmp_path):
             "factory_manifest_invalid",
             id="ratio-fields-on-aggregate-query",
         ),
+        pytest.param(
+            {
+                "id": "daily-over-events",
+                "type": "metric",
+                "title": "daily-over-events",
+                "query": {
+                    "operation": "ratio",
+                    "numerator": {"key": "daily_prs", "operation": "sum"},
+                    "denominator": {"key": "merged_prs", "operation": "sum"},
+                },
+                "display": {"format": "percent"},
+            },
+            "metric_card_ratio_reporting_mismatch",
+            id="daily-over-events",
+        ),
+        pytest.param(
+            {
+                "id": "events-over-daily",
+                "type": "metric",
+                "title": "events-over-daily",
+                "query": {
+                    "operation": "ratio",
+                    "numerator": {"key": "merged_prs", "operation": "sum"},
+                    "denominator": {"key": "daily_prs", "operation": "sum"},
+                },
+                "display": {"format": "percent"},
+            },
+            "metric_card_ratio_reporting_mismatch",
+            id="events-over-daily",
+        ),
+        pytest.param(
+            {
+                "id": "daily-over-weekly",
+                "type": "metric",
+                "title": "daily-over-weekly",
+                "query": {
+                    "operation": "ratio",
+                    "numerator": {"key": "daily_prs", "operation": "sum"},
+                    "denominator": {"key": "weekly_prs", "operation": "sum"},
+                },
+                "display": {"format": "percent"},
+            },
+            "metric_card_ratio_reporting_mismatch",
+            id="daily-over-weekly",
+        ),
     ],
 )
 async def test_preflight_factory_spec_rejects_invalid_ratio_metric_cards(
@@ -1479,6 +1524,12 @@ async def test_preflight_factory_spec_rejects_invalid_ratio_metric_cards(
             "keys": {
                 "merged_prs": {"type": "number", "kind": "flow"},
                 "pr_needed_fix_round": {"type": "boolean"},
+                "daily_prs": {"type": "number", "reporting": "periods", "grain": "day"},
+                "weekly_prs": {
+                    "type": "number",
+                    "reporting": "periods",
+                    "grain": "week",
+                },
             },
         },
     )
@@ -2610,3 +2661,14 @@ async def test_concurrent_factory_spec_installs_create_one_factory(
             await connection.run_sync(Base.metadata.drop_all)
         await engine.dispose()
         set_sqlite_mode(previous_sqlite_mode)
+
+
+def test_ratio_operands_reported_the_same_way_are_aligned():
+    from openhands.automation.factory.metrics import ratio_alignment_error
+    from openhands.automation.schemas import OutcomeKeyDefinition
+
+    daily = OutcomeKeyDefinition(type="number", reporting="periods", grain="day")
+    events = OutcomeKeyDefinition(type="number")
+
+    assert ratio_alignment_error(("a", daily), ("b", daily)) is None
+    assert ratio_alignment_error(("a", events), ("b", events)) is None
