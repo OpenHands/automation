@@ -1888,9 +1888,12 @@ class Factory(BaseModel):
 FactoryResponse = Factory
 
 
-# A card the factory declares ("merged-prs") or a platform card ("platform:runs").
-# A declared id has no colon, so the two cannot clash.
-PLACED_CARD_ID_PATTERN: Final[str] = r"^(?:platform:)?[a-z0-9]+(?:-[a-z0-9]+)*$"
+# A card the factory declares ("merged-prs"), a platform card ("platform:runs"),
+# or a Canvas sample card ("sample:merged-prs-per-day"). A declared id has no
+# colon, so they cannot clash.
+PLACED_CARD_ID_PATTERN: Final[str] = (
+    r"^(?:(?:platform|sample):)?[a-z0-9]+(?:-[a-z0-9]+)*$"
+)
 MAX_PAGE_CARDS: Final[int] = 100
 MAX_PAGE_CARD_TITLE_LENGTH: Final[int] = 80
 # The version column is a 32-bit integer, and a save stores the sent version plus one.
@@ -1935,7 +1938,7 @@ class FactoryPagePlacement(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    # 64 for a declared id, 9 more for the platform prefix.
+    # 64 for a declared id, 9 more for the longest prefix (`platform:`).
     card_id: str = Field(..., max_length=73, pattern=PLACED_CARD_ID_PATTERN)
     placement_id: str | None = Field(
         default=None,
