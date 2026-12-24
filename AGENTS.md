@@ -435,7 +435,10 @@ with a `group_by` returns its per-bucket points plus `window_value`, the ratio
 of the two totals over the covered window: a client must show that as the
 headline, because summing or averaging the points is wrong. An operand with no
 report is unknown, not 0 (a ratio over it is `null`); only a count or sum of an
-events key reads 0 when nothing happened.
+events key reads 0 when nothing happened. A ratio result says which kind of
+`null` it is in `state` (scalar) or `window_state` (series): `missing` is
+unknown, `complete` with a `null` value is a zero denominator. A plain card
+carries neither field, nor `window_value`.
 
 Rolling back is unsafe once a ratio card is installed. The stored
 `spec_metadata` of that factory no longer validates against the previous
