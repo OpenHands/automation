@@ -26,6 +26,7 @@ from openhands.automation.models import (
 )
 from openhands.automation.schemas import (
     FactoryMetricCardDefaultView,
+    FactoryMetricCardDisplay,
     FactoryMetrics,
 )
 from openhands.automation.utils.kv import create_kv_token
@@ -2961,3 +2962,303 @@ def test_duplicate_card_ids_are_refused():
         FactoryMetrics.model_validate(
             {"cards": [{"id": "a", **card}, {"id": "a", **card}]}
         )
+
+
+async def _merged_prs_on_three_days(session, factory, automation):
+    """5 merged PRs two days ago, 3 yesterday, 2 so far today."""
+    now = factory_metrics.utcnow()
+    for days_ago, value in ((2, 5), (1, 3), (0, 2)):
+        at = (now - timedelta(days=days_ago)).replace(
+            hour=0, minute=1, second=0, microsecond=0
+        )
+        session.add(
+            AutomationOutcomeValue(
+                org_id=factory.org_id,
+                factory_id=factory.id,
+                automation_id=automation.id,
+                source="agent",
+                key="merged_prs",
+                stream_name="code-review",
+                value_type="number",
+                numeric_value=value,
+                created_at=at,
+                effective_at=at,
+            )
+        )
+    await session.commit()
+    return now
+
+
+def _newest_complete(points: list[dict]) -> dict:
+    """What a `last_full_bucket` headline is: the canvas takes it from `points`."""
+    return [point for point in points if point["state"] == "complete"][-1]
+
+
+@pytest.mark.parametrize("chart", ["sparkline", "bars"])
+async def test_last_full_bucket_headline_reads_the_newest_complete_bucket(
+    async_client, async_session, metric_world, chart
+):
+    factory, automation, _run, _token = metric_world
+    declare_default_view(
+        factory,
+        "merged-prs",
+        headline="last_full_bucket",
+        group_by="day",
+        chart=chart,
+    )
+    now = await _merged_prs_on_three_days(async_session, factory, automation)
+
+    entry = await read_card_with_window(async_client, factory, "merged-prs")
+
+    result = entry["result"]
+    assert result["type"] == "time_series"
+    points = result["points"]
+    assert points[-1]["time"][:10] == now.date().isoformat()
+    assert points[-1]["state"] == "partial"
+    assert points[-1]["value"] == 2
+    headline = _newest_complete(points)
+    assert headline["time"][:10] == (now - timedelta(days=1)).date().isoformat()
+    assert headline["value"] == 3
+
+
+async def test_last_full_bucket_headline_of_a_ratio_is_that_buckets_ratio(
+    async_client, async_session, metric_world
+):
+    factory, automation, _run, _token = metric_world
+    _add_ratio_card(factory, group_by="day")
+    declare_default_view(factory, "fix-ratio", headline="last_full_bucket")
+    now = factory_metrics.utcnow()
+    yesterday = (now - timedelta(days=1)).replace(
+        hour=12, minute=0, second=0, microsecond=0
+    )
+    two_days_ago = yesterday - timedelta(days=1)
+    async_session.add_all(
+        _boolean_fact(factory, automation, key="pr_needed_fix_round", at=at, value=v)
+        for at, v in (
+            (two_days_ago, True),
+            (two_days_ago + timedelta(minutes=1), True),
+            (yesterday, True),
+            (yesterday + timedelta(minutes=1), False),
+            (now, False),
+        )
+    )
+    await async_session.commit()
+
+    entry = await read_card_with_window(async_client, factory, "fix-ratio")
+
+    points = entry["result"]["points"]
+    assert points[-1]["state"] == "partial"
+    headline = _newest_complete(points)
+    assert headline["time"][:10] == yesterday.date().isoformat()
+    # 1 of 2 yesterday, not the 3 of 5 over the window.
+    assert headline["value"] == pytest.approx(0.5)
+    assert entry["result"]["window_value"] == pytest.approx(3 / 5)
+
+
+@pytest.mark.parametrize(
+    "view",
+    [
+        pytest.param({"headline": "last_full_bucket"}, id="headline"),
+        pytest.param({"headline": "last_full_bucket", "group_by": "none"}, id="none"),
+        pytest.param({"chart": "bars"}, id="bars"),
+        pytest.param({"chart": "sparkline", "group_by": "none"}, id="sparkline"),
+    ],
+)
+async def test_a_preview_that_needs_buckets_without_group_by_is_an_error(
+    async_client, windowed_world, view
+):
+    read = await read_cards(
+        async_client,
+        windowed_world,
+        "7d",
+        [{"card_id": "merged-prs", "view": view}, {"card_id": "reviewed-prs"}],
+    )
+
+    assert read["merged-prs"]["error"]["code"] == "view_not_supported"
+    assert "group_by" in read["merged-prs"]["error"]["message"]
+    assert read["reviewed-prs"].get("error") is None
+
+
+@pytest.mark.parametrize(
+    ("declared", "view", "refused"),
+    [
+        pytest.param({}, {"headline": "last_full_bucket"}, True, id="headline"),
+        pytest.param({}, {"chart": "bars"}, True, id="bars"),
+        pytest.param(
+            {"group_by": "day"},
+            {"headline": "last_full_bucket", "chart": "bars"},
+            False,
+            id="the-declared-group-by-gives-buckets",
+        ),
+        pytest.param(
+            {"group_by": "day"},
+            {"group_by": "none", "chart": "bars"},
+            True,
+            id="saved-group-by-none-takes-them-away",
+        ),
+        pytest.param({}, {"chart": "none", "group_by": "week"}, False, id="none"),
+    ],
+)
+async def test_saving_a_chart_or_headline_that_needs_buckets_is_refused(
+    async_client, async_session, windowed_world, declared, view, refused
+):
+    factory = windowed_world
+    declare_default_view(factory, "merged-prs", **declared)
+    await async_session.commit()
+    page = f"/api/automation/v1/factories/{factory.id}/pages/default"
+
+    response = await async_client.put(
+        page,
+        json={"cards": [{"card_id": "merged-prs", "view": view}], "version": 0},
+    )
+
+    assert response.status_code == (422 if refused else 200), response.text
+    if refused:
+        assert response.json()["detail"][0]["type"] == "view_not_supported"
+
+
+async def test_a_page_stores_and_returns_the_new_chart_and_headline_values(
+    async_client, async_session, windowed_world
+):
+    factory = windowed_world
+    declare_default_view(factory, "merged-prs", group_by="day")
+    await async_session.commit()
+    page = f"/api/automation/v1/factories/{factory.id}/pages/default"
+    view = {"size": "tall", "chart": "bars", "headline": "last_full_bucket"}
+
+    saved = await async_client.put(
+        page, json={"cards": [{"card_id": "merged-prs", "view": view}], "version": 0}
+    )
+
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["cards"][0]["view"] == view
+    assert (await async_client.get(page)).json()["cards"][0]["view"] == view
+
+
+@pytest.mark.parametrize(
+    "view", [{"chart": "area"}, {"headline": "latest"}, {"size": "medium"}]
+)
+async def test_a_page_refuses_a_chart_headline_or_size_it_does_not_know(
+    async_client, windowed_world, view
+):
+    page = f"/api/automation/v1/factories/{windowed_world.id}/pages/default"
+
+    response = await async_client.put(
+        page,
+        json={"cards": [{"card_id": "merged-prs", "view": view}], "version": 0},
+    )
+
+    assert response.status_code == 422, response.text
+
+
+async def test_a_page_refuses_a_size_the_card_does_not_declare(
+    async_client, async_session, windowed_world
+):
+    factory = windowed_world
+    metadata = dict(factory.spec_metadata)
+    metadata["metrics"] = {
+        "cards": [
+            {**card, "sizes": ["small", "tall"]} if card["id"] == "merged-prs" else card
+            for card in metadata["metrics"]["cards"]
+        ]
+    }
+    factory.spec_metadata = metadata
+    await async_session.commit()
+    page = f"/api/automation/v1/factories/{factory.id}/pages/default"
+
+    refused = await async_client.put(
+        page,
+        json={
+            "cards": [{"card_id": "merged-prs", "view": {"size": "large"}}],
+            "version": 0,
+        },
+    )
+    allowed = await async_client.put(
+        page,
+        json={
+            "cards": [{"card_id": "merged-prs", "view": {"size": "tall"}}],
+            "version": 0,
+        },
+    )
+
+    assert refused.status_code == 422, refused.text
+    assert refused.json()["detail"][0]["type"] == "view_not_supported"
+    assert allowed.status_code == 200, allowed.text
+
+
+CARD = {
+    "id": "merged-prs",
+    "type": "metric",
+    "title": "Merged PRs",
+    "query": {"key": "merged_prs", "operation": "sum"},
+}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({"sizes": ["small", "tall", "large", "full"]}, id="sizes"),
+        pytest.param({"link": {"url": "/factories/x"}}, id="link-path"),
+        pytest.param({"link": {"url": "https://example.com/x"}}, id="link-https"),
+        pytest.param(
+            {"display": {"footnote": "median", "count_unit": "ticks"}}, id="display"
+        ),
+        pytest.param(
+            {
+                "default_view": {
+                    "chart": "bars",
+                    "headline": "last_full_bucket",
+                    "group_by": "day",
+                }
+            },
+            id="bars-and-last-full-bucket",
+        ),
+    ],
+)
+def test_a_declaration_keeps_the_card_fields_it_accepts(extra):
+    declared = FactoryMetrics.model_validate({"cards": [{**CARD, **extra}]})
+
+    assert declared.model_dump(mode="json")["cards"][0] == {**CARD, **extra}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({"sizes": []}, id="no-sizes"),
+        pytest.param({"sizes": ["small", "small"]}, id="repeated-size"),
+        pytest.param({"sizes": ["medium"]}, id="unknown-size"),
+        pytest.param(
+            {"sizes": ["small"], "default_view": {"size": "large"}},
+            id="default-size-outside-sizes",
+        ),
+        pytest.param({"link": {"url": "javascript:alert(1)"}}, id="unsafe-link"),
+        pytest.param({"link": {"url": "//evil.example"}}, id="protocol-relative-link"),
+        pytest.param({"link": {"url": "/x", "target": "_blank"}}, id="link-extra"),
+        pytest.param({"link": "/x"}, id="link-string"),
+        pytest.param({"display": {"footnote": ""}}, id="empty-footnote"),
+        pytest.param({"display": {"count_units": "ticks"}}, id="unknown-display"),
+        pytest.param({"default_view": {"chart": "area"}}, id="unknown-chart"),
+        pytest.param({"default_view": {"headline": "latest"}}, id="unknown-headline"),
+    ],
+)
+def test_a_declaration_refuses_a_card_field_it_does_not_take(extra):
+    with pytest.raises(ValidationError):
+        FactoryMetrics.model_validate({"cards": [{**CARD, **extra}]})
+
+
+def test_a_card_display_takes_a_footnote_and_a_count_unit():
+    display = FactoryMetricCardDisplay(footnote="median", count_unit="ticks")
+
+    assert display.model_dump() == {"footnote": "median", "count_unit": "ticks"}
+    with pytest.raises(ValidationError):
+        FactoryMetricCardDisplay(count_unit="")
+
+
+def test_a_card_view_takes_every_chart_and_headline_the_canvas_draws():
+    for chart in ("none", "sparkline", "bars"):
+        assert FactoryMetricCardDefaultView(chart=chart).chart == chart
+    for headline in ("window_total", "rate", "last", "last_full_bucket"):
+        assert FactoryMetricCardDefaultView(headline=headline).headline == headline
+    for field, value in (("chart", "area"), ("headline", "latest")):
+        with pytest.raises(ValidationError):
+            FactoryMetricCardDefaultView.model_validate({field: value})
