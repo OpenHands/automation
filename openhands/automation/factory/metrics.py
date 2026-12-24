@@ -114,7 +114,11 @@ class MetricCardDefaultView(FactoryMetricCardDefaultView):
         """Return this view with a sparse override layer applied."""
         if layer is None:
             return self
-        return self.model_copy(update=layer.model_dump(exclude_none=True))
+        update = layer.model_dump(exclude_none=True)
+        if update.get("headline", "rate") != "rate":
+            # per and rate_of belong to the rate headline that this layer left.
+            update = {"per": None, "rate_of": None, **update}
+        return self.model_copy(update=update)
 
     def unsupported_reason(
         self, key: str, definition: OutcomeKeyDefinition

@@ -3601,3 +3601,32 @@ async def test_a_rate_headline_on_a_ratio_card_is_refused(
         assert read[card_id]["error"]["code"] == "view_not_supported"
         assert "ratio" in read[card_id]["error"]["message"]
     assert saved.status_code == 422, saved.text
+
+
+async def test_a_layer_that_leaves_the_rate_headline_drops_its_per(
+    async_client, async_session, metric_world, frozen_now
+):
+    factory, _automation = await _rate_world(async_session, metric_world)
+    _add_rate_card(
+        factory, card_id="rate", key="merged_prs", headline="rate", per="day"
+    )
+    await async_session.commit()
+
+    read = await read_cards(
+        async_client,
+        factory,
+        "7d",
+        [{"card_id": "rate", "view": {"headline": "window_total"}}],
+    )
+
+    assert read["rate"].get("error") is None
+    assert read["rate"]["result"].get("rate") is None
+    page = f"/api/automation/v1/factories/{factory.id}/pages/default"
+    saved = await async_client.put(
+        page,
+        json={
+            "cards": [{"card_id": "rate", "view": {"headline": "last"}}],
+            "version": 0,
+        },
+    )
+    assert saved.status_code == 200, saved.text
