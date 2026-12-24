@@ -6,7 +6,7 @@ import re
 import uuid
 import warnings
 from enum import StrEnum
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, get_args
 
 from pydantic import (
     BaseModel,
@@ -15,6 +15,7 @@ from pydantic import (
     Field,
     StringConstraints,
     Tag,
+    TypeAdapter,
     ValidationError,
     ValidationInfo,
     field_validator,
@@ -1873,13 +1874,105 @@ class FactorySpecMetadata(BaseModel):
     )
 
 
-def _read_spec_metadata(factory: "FactoryRow") -> FactorySpecMetadata | None:
-    """The factory's stored spec metadata, without metrics this release cannot read.
+class FactoryUnreadableMetricCard(BaseModel):
+    """A stored card this release cannot read.
 
-    A stored card that breaks a card model limit fails to load. Rows come from
-    validated manifests, so this only happens to a hand-edited row or after a
-    limit is tightened. Dropping the metrics keeps the factory readable and
-    listable; the factory's metric reads still report the bad card.
+    It keeps the card's place: its id, type and title, so a client draws the
+    card where it was placed, and its reads answer `metrics_declaration_invalid`
+    with `error`. The card's other declared fields are left out.
+    """
+
+    id: str
+    type: Literal["metric", "table"]
+    title: str
+    error: str = Field(..., description="Why the stored card does not load.")
+
+
+StoredMetricCard = FactorySpecMetricCardMetadata | FactoryUnreadableMetricCard
+
+_METRIC_CARD_ADAPTER: TypeAdapter[
+    FactorySpecScalarMetricCardMetadata | FactorySpecTableMetricCardMetadata
+] = TypeAdapter(FactorySpecMetricCardMetadata)
+# Union tags pydantic puts in an error's location: the card type and the query
+# operation. They name no field, so a message leaves them out.
+_CARD_UNION_TAGS: Final[frozenset[str]] = frozenset(
+    {"metric", "table", "ratio", *get_args(OutcomeAggregation)}
+)
+
+
+def _card_error(exc: ValidationError) -> str:
+    parts = []
+    for error in exc.errors():
+        location = ".".join(
+            str(part) for part in error["loc"] if part not in _CARD_UNION_TAGS
+        )
+        parts.append(f"{location}: {error['msg']}" if location else error["msg"])
+    return "; ".join(parts)
+
+
+def _unreadable_card(
+    raw: object, exc: ValidationError
+) -> FactoryUnreadableMetricCard | None:
+    card_id = raw.get("id") if isinstance(raw, dict) else None
+    if not isinstance(raw, dict) or not isinstance(card_id, str) or not card_id:
+        # Without an id no placement can name the card.
+        return None
+    title = raw.get("title")
+    card_type = raw.get("type")
+    return FactoryUnreadableMetricCard(
+        id=card_id,
+        type=card_type if card_type in ("metric", "table") else "metric",
+        title=title.strip() if isinstance(title, str) and title.strip() else card_id,
+        error=_card_error(exc),
+    )
+
+
+def stored_metric_cards(spec_metadata: dict[str, Any] | None) -> list[StoredMetricCard]:
+    """The cards a factory declared, as stored, one by one.
+
+    Rows come from validated manifests, so every card loads unless the row was
+    edited by hand or a limit was tightened after it was written. A card that
+    does not load comes back as a `FactoryUnreadableMetricCard` in its place,
+    so the other cards still read, the factory still lists, and a client keeps
+    the card's placement. A repeated id keeps its first card.
+    """
+    if not spec_metadata:
+        return []
+    raw = spec_metadata.get("metrics")
+    if raw is None:
+        manifest = spec_metadata.get("manifest")
+        raw = manifest.get("metrics") if isinstance(manifest, dict) else None
+    if raw is None:
+        return []
+    try:
+        return list(FactorySpecMetricsMetadata.model_validate(raw).cards)
+    except ValidationError:
+        pass
+    raw_cards = raw.get("cards") if isinstance(raw, dict) else None
+    if not isinstance(raw_cards, list):
+        return []
+    cards: list[StoredMetricCard] = []
+    seen: set[str] = set()
+    for raw_card in raw_cards:
+        try:
+            card: StoredMetricCard | None = _METRIC_CARD_ADAPTER.validate_python(
+                raw_card
+            )
+        except ValidationError as exc:
+            card = _unreadable_card(raw_card, exc)
+        if card is None or card.id in seen:
+            continue
+        seen.add(card.id)
+        cards.append(card)
+    return cards
+
+
+def _read_spec_metadata(factory: "FactoryRow") -> FactorySpecMetadata | None:
+    """The factory's stored spec metadata, without metrics that do not load.
+
+    The metrics are left out only when one of their cards does not load;
+    `Factory.metric_cards` then carries each card, readable or not. Anything
+    else that is wrong in the row is still an error.
     """
     raw = factory.spec_metadata
     if raw is None:
@@ -1890,15 +1983,7 @@ def _read_spec_metadata(factory: "FactoryRow") -> FactorySpecMetadata | None:
         if "metrics" not in raw:
             raise
         without_metrics = {key: value for key, value in raw.items() if key != "metrics"}
-        # Anything else that is wrong is still an error.
-        metadata = FactorySpecMetadata.model_validate(without_metrics)
-        logger.warning(
-            "Factory %s has stored metric cards this release cannot read; "
-            "returning it without them",
-            factory.id,
-            exc_info=True,
-        )
-        return metadata
+        return FactorySpecMetadata.model_validate(without_metrics)
 
 
 class Factory(BaseModel):
@@ -1916,10 +2001,12 @@ class Factory(BaseModel):
             "Submits and aggregate reads on them are refused."
         ),
     )
-    metric_cards: list[FactorySpecMetricCardMetadata] = Field(
+    metric_cards: list[StoredMetricCard] = Field(
         default_factory=list,
         description=(
-            "Installed factory metric card descriptors ordered by manifest order."
+            "Installed factory metric card descriptors ordered by manifest order. "
+            "A stored card this release cannot read is listed in its place with "
+            "only its id, type, title and error."
         ),
     )
     automation_count: int = Field(
@@ -1934,11 +2021,22 @@ class Factory(BaseModel):
 
         outcome_keys = OutcomeKeys.read(factory.outcome_keys)
         spec_metadata = _read_spec_metadata(factory)
-        metric_cards = (
-            spec_metadata.metrics.cards
-            if spec_metadata and spec_metadata.metrics
-            else []
-        )
+        metric_cards: list[StoredMetricCard] = []
+        if spec_metadata and spec_metadata.metrics:
+            metric_cards = list(spec_metadata.metrics.cards)
+        elif spec_metadata and "metrics" in (factory.spec_metadata or {}):
+            # The stored metrics did not load: list each card, readable or not.
+            metric_cards = stored_metric_cards(factory.spec_metadata)
+            logger.warning(
+                "Factory %s has stored metric cards this release cannot read: %s",
+                factory.id,
+                "; ".join(
+                    f"{card.id} ({card.error})"
+                    for card in metric_cards
+                    if isinstance(card, FactoryUnreadableMetricCard)
+                )
+                or "the metrics block does not load",
+            )
         return cls(
             id=factory.id,
             name=factory.name,

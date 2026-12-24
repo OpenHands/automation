@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from openhands.automation import schemas
 from openhands.automation.config import clear_config_cache
 from openhands.automation.db import set_sqlite_mode, using_sqlite
-from openhands.automation.factory import metrics as factory_metrics
+from openhands.automation.factory import card_options, metrics as factory_metrics
 from openhands.automation.models import (
     Automation,
     AutomationOutcomeValue,
@@ -287,14 +287,15 @@ async def test_factory_detail_exposes_ordered_metric_card_descriptors(
     ]
 
 
-async def test_factory_with_unreadable_stored_cards_stays_readable(
+async def test_a_stored_card_that_does_not_load_keeps_its_place(
     async_client, async_session, metric_world
 ):
-    """A stored card that breaks a model limit drops only the factory's cards.
+    """A stored card that breaks a model limit fails alone, in its place.
 
     Rows come from validated manifests, so this is a hand-edited row or a limit
-    tightened after the row was written. The factory still loads and lists, and
-    the page read reports the bad declaration per card.
+    tightened after the row was written. The factory still loads and lists,
+    the other cards still read, and the bad card stays in `metric_cards` so a
+    client keeps its placement and shows its error.
     """
     factory, _automation, _run, _token = metric_world
     metadata = dict(factory.spec_metadata)
@@ -308,18 +309,75 @@ async def test_factory_with_unreadable_stored_cards_stays_readable(
     listed = await async_client.get("/api/automation/v1/factories")
     reads = await async_client.post(
         reads_url(factory),
-        json={"window": "7d", "cards": [{"card_id": "merged-prs"}]},
+        json={
+            "window": "7d",
+            "cards": [{"card_id": "merged-prs"}, {"card_id": "reviewed-prs"}],
+        },
     )
 
     assert detail.status_code == 200, detail.text
-    assert detail.json()["metric_cards"] == []
+    broken, readable = detail.json()["metric_cards"]
+    assert broken == {
+        "id": "merged-prs",
+        "type": "metric",
+        "title": "Merged PRs",
+        "error": "display.unit: String should have at most 40 characters",
+    }
+    assert readable["id"] == "reviewed-prs"
+    assert readable["query"]["key"] == "reviewed_prs"
     assert detail.json()["spec_managed"] is True
-    assert "metrics" not in detail.json()["spec_metadata"]
     assert listed.status_code == 200, listed.text
-    assert [item["id"] for item in listed.json()["factories"]] == [str(factory.id)]
+    [listed_factory] = listed.json()["factories"]
+    assert [card["id"] for card in listed_factory["metric_cards"]] == [
+        "merged-prs",
+        "reviewed-prs",
+    ]
     assert reads.status_code == 200, reads.text
-    [entry] = reads.json()["cards"]
-    assert entry["error"]["code"] == "metrics_declaration_invalid"
+    merged, reviewed = reads.json()["cards"]
+    assert merged["error"]["code"] == "metrics_declaration_invalid"
+    assert "display.unit" in merged["error"]["message"]
+    assert reviewed["error"] is None
+    assert card_options.default_layout(factory, {}) == [
+        {"card_id": "merged-prs", "view": {}},
+        {"card_id": "reviewed-prs", "view": {}},
+    ]
+    assert card_options._declared(factory) == {"merged-prs", "reviewed-prs"}
+
+
+def test_stored_metric_cards_describe_a_card_that_does_not_load():
+    table = {
+        "id": "by-repo",
+        "type": "table",
+        "title": "By repo",
+        "query": {"key": "Bad Key"},
+    }
+    blank_title = {
+        "id": "merged-prs",
+        "type": "metric",
+        "title": "   ",
+        "query": {"key": "merged_prs", "operation": "sum"},
+    }
+    repeated = {**blank_title, "title": "Merged again"}
+    no_id = {"type": "metric", "title": "No id"}
+
+    cards = schemas.stored_metric_cards(
+        {"metrics": {"cards": [table, blank_title, repeated, no_id]}}
+    )
+
+    assert [card.model_dump() for card in cards] == [
+        {
+            "id": "by-repo",
+            "type": "table",
+            "title": "By repo",
+            "error": "query.key: Value error, Invalid outcome key: 'Bad Key'",
+        },
+        {
+            "id": "merged-prs",
+            "type": "metric",
+            "title": "merged-prs",
+            "error": "title: Value error, title must not be blank",
+        },
+    ]
 
 
 async def test_factory_page_reads_respects_expensive_reads_flag(

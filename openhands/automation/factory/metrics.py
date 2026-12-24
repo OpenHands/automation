@@ -71,14 +71,15 @@ from openhands.automation.schemas import (
     PLACED_CARD_ID_PATTERN,
     FactoryMetricCardDefaultView,
     FactorySpecAggregateMetricCardQueryMetadata,
-    FactorySpecMetadata,
     FactorySpecMetricCardMetadata,
-    FactorySpecMetricsMetadata,
     FactorySpecRatioMetricCardQueryMetadata,
     FactorySpecScalarMetricCardMetadata,
     FactorySpecTableMetricCardMetadata,
     FactorySpecTableMetricCardQueryMetadata,
+    FactoryUnreadableMetricCard,
     OutcomeKeyDefinition,
+    StoredMetricCard,
+    stored_metric_cards,
 )
 from openhands.automation.utils import utcnow
 from openhands.automation.utils.time import UtcDatetime
@@ -332,22 +333,8 @@ def _resolve_window(label: str, until: UtcDatetime | None = None) -> MetricWindo
     return MetricWindow(label=label, since=since, until=until)
 
 
-def _factory_spec_metadata(factory: FactoryRow) -> FactorySpecMetadata | None:
-    if factory.spec_metadata is None:
-        return None
-    return FactorySpecMetadata.model_validate(factory.spec_metadata)
-
-
-def _stored_metrics(factory: FactoryRow) -> FactorySpecMetricsMetadata:
-    metadata = _factory_spec_metadata(factory)
-    if metadata is None:
-        return FactorySpecMetricsMetadata()
-    if metadata.metrics is not None:
-        return metadata.metrics
-    raw = metadata.manifest.get("metrics")
-    if raw is None:
-        return FactorySpecMetricsMetadata()
-    return FactorySpecMetricsMetadata.model_validate(raw)
+def _stored_cards(factory: FactoryRow) -> list[StoredMetricCard]:
+    return stored_metric_cards(factory.spec_metadata)
 
 
 def ratio_alignment_error(
@@ -377,9 +364,14 @@ def ratio_alignment_error(
 
 
 def _card_by_id(
-    metrics: FactorySpecMetricsMetadata,
+    cards: list[StoredMetricCard],
 ) -> dict[str, FactorySpecMetricCardMetadata]:
-    return {card.id: card for card in metrics.cards}
+    """The stored cards that load, by id."""
+    return {
+        card.id: card
+        for card in cards
+        if not isinstance(card, FactoryUnreadableMetricCard)
+    }
 
 
 def metric_card_queries(
@@ -707,9 +699,7 @@ def saved_view_error(
     Only the fields the view sets are checked: a card that is not declared, or
     whose keys are not readable, is left to the read, which reports it.
     """
-    card = None
-    with suppress(ValueError):
-        card = _card_by_id(_stored_metrics(factory)).get(card_id)
+    card = _card_by_id(_stored_cards(factory)).get(card_id)
     if card is None or any(
         unsupported_outcome_key_reason(factory, query.key)
         or query.key not in factory.outcome_key_types
@@ -1087,27 +1077,33 @@ async def read_factory_page_cards(
     body: FactoryPageReadsRequest,
 ) -> FactoryPageReadsResponse:
     factory = await _get_org_factory(session, user.org_id, factory_id)
-    try:
-        cards = _card_by_id(_stored_metrics(factory))
-    except ValueError as exc:
-        as_of = utcnow()
-        return FactoryPageReadsResponse(
-            cards=[
-                FactoryPageCardRead(
-                    placement_id=item.key,
-                    card_id=item.card_id,
-                    as_of=as_of,
-                    error=CardReadError(
-                        code="metrics_declaration_invalid", message=str(exc)
-                    ),
-                )
-                for item in body.cards
-            ]
-        )
+    stored = _stored_cards(factory)
+    cards = _card_by_id(stored)
+    unreadable = {
+        card.id: card
+        for card in stored
+        if isinstance(card, FactoryUnreadableMetricCard)
+    }
     window = _resolve_window(body.window)
     saved = await _saved_placement_views(session, factory.id)
     entries: list[FactoryPageCardRead] = []
     for item in body.cards:
+        if broken := unreadable.get(item.card_id):
+            entries.append(
+                FactoryPageCardRead(
+                    placement_id=item.key,
+                    card_id=item.card_id,
+                    as_of=utcnow(),
+                    error=CardReadError(
+                        code="metrics_declaration_invalid",
+                        message=(
+                            f"Metric card {item.card_id!r} does not load: "
+                            f"{broken.error}"
+                        ),
+                    ),
+                )
+            )
+            continue
         card = cards.get(item.card_id)
         if card is None:
             entries.append(
