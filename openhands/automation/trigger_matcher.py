@@ -60,20 +60,30 @@ def matches_trigger(
         return False
 
     # 3. Filter expression must evaluate to true (if specified)
-    if trigger.filter:
-        try:
-            if not evaluate_filter(trigger.filter, payload):
-                logger.debug(
-                    "Filter did not match: %s for event %s",
-                    trigger.filter,
-                    event_key,
-                )
-                return False
-        except FilterEvaluationError as e:
-            logger.warning("Filter evaluation failed: %s", e)
-            return False
+    if not matches_filter(trigger, payload):
+        logger.debug(
+            "Filter did not match: %s for event %s",
+            trigger.filter,
+            event_key,
+        )
+        return False
 
     return True
+
+
+def matches_filter(trigger: EventTrigger, payload: dict[str, Any]) -> bool:
+    """Check a payload against the trigger's filter only, not its source or key.
+
+    A trigger without a filter matches every payload. A filter that fails to
+    evaluate matches none.
+    """
+    if not trigger.filter:
+        return True
+    try:
+        return evaluate_filter(trigger.filter, payload)
+    except FilterEvaluationError as e:
+        logger.warning("Filter evaluation failed: %s", e)
+        return False
 
 
 def _matches_event_key(event_key: str, on: str | list[str]) -> bool:

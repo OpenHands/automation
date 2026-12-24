@@ -68,7 +68,10 @@ from openhands.automation.event_schemas.catalog import (
     event_detection_rules,
     supported_event_types,
 )
-from openhands.automation.event_schemas.custom import validate_header_event_key
+from openhands.automation.event_schemas.custom import (
+    CustomWebhookEvent,
+    validate_header_event_key,
+)
 from openhands.automation.filter_eval import (
     FilterEvaluationError,
     evaluate_expression,
@@ -359,21 +362,27 @@ async def receive_event(
                 )
             webhook_payload = payload["payload"]
             event: WebhookEvent = parse_event(source, webhook_payload)
-        else:
-            # Custom webhooks: read event_key from the configured header, or
-            # extract it from the payload using the JMESPath expression
-            webhook_payload = payload
-            event_key = None
-            if config.event_key_header:
-                event_key = validate_header_event_key(
-                    get_header(request.headers, config.event_key_header),
-                    config.event_key_header,
+        elif config.event_key_header:
+            # Custom webhooks whose provider names the event in a header
+            event_key = validate_header_event_key(
+                get_header(request.headers, config.event_key_header),
+                config.event_key_header,
+            )
+            if not isinstance(payload, dict):
+                raise HTTPException(
+                    status_code=400, detail="Webhook payload must be a JSON object"
                 )
+            webhook_payload = payload
+            event = CustomWebhookEvent(
+                _event_key=event_key,
+                payload=webhook_payload,
+                source_override=source,
+            )
+        else:
+            # Custom webhooks: extract event_key using JMESPath expression
+            webhook_payload = payload
             event = parse_event(
-                source,
-                webhook_payload,
-                event_key_expr=config.event_key_expr,
-                event_key=event_key,
+                source, webhook_payload, event_key_expr=config.event_key_expr
             )
     except HTTPException:
         raise  # Re-raise HTTPExceptions as-is
