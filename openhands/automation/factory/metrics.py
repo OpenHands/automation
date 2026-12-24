@@ -69,16 +69,16 @@ from openhands.automation.outcome_values import (
 from openhands.automation.schemas import (
     CARD_ID_PATTERN,
     PLACED_CARD_ID_PATTERN,
+    AggregateMetricCardQuery,
     FactoryMetricCardDefaultView,
-    FactorySpecAggregateMetricCardQueryMetadata,
-    FactorySpecMetricCardMetadata,
-    FactorySpecRatioMetricCardQueryMetadata,
-    FactorySpecScalarMetricCardMetadata,
-    FactorySpecTableMetricCardMetadata,
-    FactorySpecTableMetricCardQueryMetadata,
     FactoryUnreadableMetricCard,
+    MetricCard,
     OutcomeKeyDefinition,
+    RatioMetricCardQuery,
+    ScalarMetricCard,
     StoredMetricCard,
+    TableMetricCard,
+    TableMetricCardQuery,
     stored_metric_cards,
 )
 from openhands.automation.utils import utcnow
@@ -195,7 +195,7 @@ def _fact_conditions(
 def _ratio_conditions(
     user: AuthenticatedUser,
     factory: FactoryRow,
-    query: FactorySpecRatioMetricCardQueryMetadata,
+    query: RatioMetricCardQuery,
     *,
     since: UtcDatetime | None,
     until: UtcDatetime | None,
@@ -365,7 +365,7 @@ def ratio_alignment_error(
 
 def _card_by_id(
     cards: list[StoredMetricCard],
-) -> dict[str, FactorySpecMetricCardMetadata]:
+) -> dict[str, MetricCard]:
     """The stored cards that load, by id."""
     return {
         card.id: card
@@ -375,14 +375,13 @@ def _card_by_id(
 
 
 def metric_card_queries(
-    card: FactorySpecMetricCardMetadata,
+    card: MetricCard,
 ) -> tuple[
-    FactorySpecAggregateMetricCardQueryMetadata
-    | FactorySpecTableMetricCardQueryMetadata,
+    AggregateMetricCardQuery | TableMetricCardQuery,
     ...,
 ]:
     """Every key query a card reads: both operands of a ratio, else the one query."""
-    if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
+    if isinstance(card.query, RatioMetricCardQuery):
         return card.query.numerator, card.query.denominator
     return (card.query,)
 
@@ -416,7 +415,7 @@ def _card_read_error(
 
 def _outcome_key_read_error(
     factory: FactoryRow,
-    card: FactorySpecMetricCardMetadata,
+    card: MetricCard,
     placement_id: str,
     as_of: UtcDatetime,
 ) -> FactoryPageCardRead | None:
@@ -448,7 +447,7 @@ _ZERO_WHEN_EMPTY: frozenset[str] = frozenset(
 
 def _operand_total(
     total: Aggregate,
-    operand: FactorySpecAggregateMetricCardQueryMetadata,
+    operand: AggregateMetricCardQuery,
     reporting: str,
 ) -> Aggregate:
     """An operand's total, where no facts count as 0 only if they can.
@@ -477,7 +476,7 @@ def _ratio(
 async def _operand_series(
     session: AsyncSession,
     factory: FactoryRow,
-    operand: FactorySpecAggregateMetricCardQueryMetadata,
+    operand: AggregateMetricCardQuery,
     conditions: list[ColumnElement[bool]],
     *,
     bucket_starts: list[datetime],
@@ -538,9 +537,9 @@ def _ratio_points(
 
 
 def _aggregate_operands(
-    card: FactorySpecScalarMetricCardMetadata,
-) -> tuple[FactorySpecAggregateMetricCardQueryMetadata, ...]:
-    if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
+    card: ScalarMetricCard,
+) -> tuple[AggregateMetricCardQuery, ...]:
+    if isinstance(card.query, RatioMetricCardQuery):
         return card.query.numerator, card.query.denominator
     return (card.query,)
 
@@ -549,7 +548,7 @@ async def _earliest_card_fact(
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    card: FactorySpecScalarMetricCardMetadata,
+    card: ScalarMetricCard,
     until: datetime,
 ) -> datetime | None:
     found = [
@@ -571,7 +570,7 @@ async def _read_time_series_card(
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    card: FactorySpecScalarMetricCardMetadata,
+    card: ScalarMetricCard,
     window: MetricWindow,
     group_by: TimeSeriesGroupBy,
 ) -> TimeSeriesMetricResult:
@@ -592,7 +591,7 @@ async def _read_time_series_card(
     # Read whole buckets: a rolling window starts mid-bucket, and a periods
     # key's facts count at their period's start, before that cut.
     covered = window.model_copy(update={"since": bucket_starts[0]})
-    if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
+    if isinstance(card.query, RatioMetricCardQuery):
         operand_conditions = _ratio_conditions(
             user, factory, card.query, since=bucket_starts[0], until=window.until
         )
@@ -620,7 +619,7 @@ async def _read_time_series_card(
             _aggregate_operands(card), operand_conditions, strict=True
         )
     ]
-    if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
+    if isinstance(card.query, RatioMetricCardQuery):
         numerator, denominator = series
         total = await _ratio_window_value(session, user, factory, card.query, covered)
         return TimeSeriesMetricResult(
@@ -633,7 +632,7 @@ async def _read_time_series_card(
 
 
 def _card_definitions(
-    factory: FactoryRow, card: FactorySpecMetricCardMetadata
+    factory: FactoryRow, card: MetricCard
 ) -> list[tuple[str, OutcomeKeyDefinition]]:
     return [
         (
@@ -645,7 +644,7 @@ def _card_definitions(
 
 
 def _view_error(
-    card: FactorySpecMetricCardMetadata,
+    card: MetricCard,
     definitions: list[tuple[str, OutcomeKeyDefinition]],
     view: MetricCardDefaultView,
 ) -> str | None:
@@ -654,7 +653,7 @@ def _view_error(
     A ratio ignores `rate_of` and the rate headline, but both of its operands
     are bucketed by `group_by`, so each must be able to take it.
     """
-    if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
+    if isinstance(card.query, RatioMetricCardQuery):
         for key, definition in definitions:
             if message := view.grain_error(key, definition):
                 return message
@@ -664,7 +663,7 @@ def _view_error(
 
 
 def _effective_view(
-    card: FactorySpecMetricCardMetadata,
+    card: MetricCard,
     definitions: list[tuple[str, OutcomeKeyDefinition]],
     saved: MetricCardDefaultView | None,
     preview: MetricCardDefaultView | None,
@@ -750,7 +749,7 @@ async def _ratio_window_value(
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    query: FactorySpecRatioMetricCardQueryMetadata,
+    query: RatioMetricCardQuery,
     window: MetricWindow,
 ) -> Aggregate:
     """The ratio of the two operands' totals over the whole window.
@@ -803,13 +802,13 @@ async def _read_scalar_metric_card(
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    card: FactorySpecScalarMetricCardMetadata,
+    card: ScalarMetricCard,
     placement_id: str,
     window: MetricWindow,
     as_of: UtcDatetime,
     view: MetricCardDefaultView,
 ) -> FactoryPageCardRead:
-    if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
+    if isinstance(card.query, RatioMetricCardQuery):
         if message := ratio_alignment_error(*_card_definitions(factory, card)):
             return _card_read_error(
                 placement_id=placement_id,
@@ -900,7 +899,7 @@ async def _read_table_headline(
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    card: FactorySpecTableMetricCardMetadata,
+    card: TableMetricCard,
     snapshot: AutomationOutcomeValue | None,
 ) -> float | int | None:
     if card.query.headline_key is None or snapshot is None:
@@ -941,7 +940,7 @@ async def _read_table_metric_card(
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    card: FactorySpecTableMetricCardMetadata,
+    card: TableMetricCard,
     placement_id: str,
     window: MetricWindow,
     as_of: UtcDatetime,
@@ -1019,7 +1018,7 @@ async def _read_metric_card(
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    card: FactorySpecMetricCardMetadata,
+    card: MetricCard,
     placement_id: str,
     page_window: str,
     until: UtcDatetime,
