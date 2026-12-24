@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import ColumnElement, exists, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -65,20 +65,26 @@ from openhands.automation.outcome_values import (
     OutcomeShape,
     OutcomeValueType,
     check_aggregation,
-    validate_outcome_key,
-    validate_outcome_stream_name,
 )
 from openhands.automation.schemas import (
+    CARD_ID_PATTERN,
     PLACED_CARD_ID_PATTERN,
-    FactorySpecMetadata,
+    FactoryMetricCardDefaultView,
+    FactorySpecAggregateMetricCardQueryMetadata,
+    FactorySpecMetricCardMetadata,
+    FactorySpecRatioMetricCardQueryMetadata,
+    FactorySpecScalarMetricCardMetadata,
+    FactorySpecTableMetricCardMetadata,
+    FactorySpecTableMetricCardQueryMetadata,
+    FactoryUnreadableMetricCard,
     OutcomeKeyDefinition,
+    StoredMetricCard,
+    stored_metric_cards,
 )
 from openhands.automation.utils import utcnow
 from openhands.automation.utils.time import UtcDatetime
 from openhands.automation.utils.visibility import visible_to
 
-
-CARD_ID_PATTERN = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
 
 router = APIRouter(prefix="/v1/factories", tags=["Factory metrics"])
 
@@ -94,117 +100,9 @@ class AutomationOutcomeKeyDeclaration(OutcomeKeyDefinition):
     columns: list[TableColumn] | None = None
 
 
-def _is_none(value: object) -> bool:
-    return value is None
-
-
-class AggregateMetricCardQuery(BaseModel):
-    """One aggregation of one outcome key: a plain metric, or a ratio operand."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    key: str = Field(..., min_length=1, max_length=100)
-    stream_name: str | None = Field(
-        default=None, min_length=1, max_length=50, exclude_if=_is_none
-    )
-    operation: OutcomeAggregation
-
-    @field_validator("key")
-    @classmethod
-    def validate_key(cls, value: str) -> str:
-        return validate_outcome_key(value)
-
-    @field_validator("stream_name")
-    @classmethod
-    def validate_stream_name(cls, value: str | None) -> str | None:
-        return validate_outcome_stream_name(value) if value is not None else None
-
-
-class RatioMetricCardQuery(BaseModel):
-    """`numerator / denominator`, each read as its own aggregation.
-
-    It has no `key` or `stream_name` of its own: two keys are involved, so code
-    that needs "the key" must go through `metric_card_queries`.
-    """
-
-    model_config = ConfigDict(extra="forbid")
-
-    operation: Literal["ratio"]
-    numerator: AggregateMetricCardQuery
-    denominator: AggregateMetricCardQuery
-
-
-MetricCardQuery = Annotated[
-    AggregateMetricCardQuery | RatioMetricCardQuery, Field(discriminator="operation")
-]
-
-
-class TableMetricCardQuery(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    key: str = Field(..., min_length=1, max_length=100)
-    stream_name: str | None = Field(
-        default=None, min_length=1, max_length=50, exclude_if=_is_none
-    )
-    headline_key: str | None = Field(
-        default=None, min_length=1, max_length=100, exclude_if=_is_none
-    )
-
-    @field_validator("key", "headline_key")
-    @classmethod
-    def validate_key(cls, value: str | None) -> str | None:
-        return validate_outcome_key(value) if value is not None else None
-
-    @field_validator("stream_name")
-    @classmethod
-    def validate_stream_name(cls, value: str | None) -> str | None:
-        return validate_outcome_stream_name(value) if value is not None else None
-
-
-class MetricCardDisplay(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    format: Literal["number", "currency", "percent", "duration"] | None = Field(
-        default=None, exclude_if=_is_none
-    )
-    unit: str | None = Field(
-        default=None, min_length=1, max_length=40, exclude_if=_is_none
-    )
-    precision: int | None = Field(default=None, ge=0, le=6, exclude_if=_is_none)
-    currency: str | None = Field(
-        default=None, min_length=3, max_length=3, exclude_if=_is_none
-    )
-
-
-class MetricCardDefaultView(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    size: Literal["small", "tall", "large", "full"] | None = Field(
-        default=None, exclude_if=_is_none
-    )
-    chart: Literal["none", "sparkline"] | None = Field(
-        default=None, exclude_if=_is_none
-    )
-    window: Literal["24h", "7d", "30d", "all"] | None = Field(
-        default=None, exclude_if=_is_none
-    )
-    group_by: Literal["none", "hour", "day", "week"] | None = Field(
-        default=None, exclude_if=_is_none
-    )
-    headline: Literal["window_total", "rate", "last"] | None = Field(
-        default=None, exclude_if=_is_none
-    )
-    per: Literal["hour", "day", "week"] | None = Field(
-        default=None, exclude_if=_is_none
-    )
-    rate_of: OutcomeAggregation | None = Field(default=None, exclude_if=_is_none)
-    compare: Literal["previous_window"] | None = Field(
-        default=None, exclude_if=_is_none
-    )
-    max_rows: int | None = Field(
-        default=None, ge=1, le=MAX_TABLE_ROWS, exclude_if=_is_none
-    )
-
+# Declared in schemas.py, where the installed metadata and a page placement use
+# it too. This subclass adds how a view is read and checked.
+class MetricCardDefaultView(FactoryMetricCardDefaultView):
     @classmethod
     def from_placement_view(cls, view: dict[str, Any]) -> MetricCardDefaultView:
         """Return only the placement fields that affect metric reads."""
@@ -240,62 +138,6 @@ class MetricCardDefaultView(BaseModel):
                 f"periods of outcome key {key!r}"
             )
         return None
-
-
-class BaseMetricCardDeclaration(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    id: str = Field(..., min_length=1, max_length=64, pattern=CARD_ID_PATTERN)
-    title: str = Field(..., min_length=1, max_length=120)
-    description: str | None = Field(default=None, max_length=500, exclude_if=_is_none)
-    display: MetricCardDisplay | None = Field(default=None, exclude_if=_is_none)
-    default_view: MetricCardDefaultView | None = Field(
-        default=None, exclude_if=_is_none
-    )
-
-    @field_validator("title")
-    @classmethod
-    def strip_title(cls, value: str) -> str:
-        stripped = value.strip()
-        if not stripped:
-            raise ValueError("title must not be blank")
-        return stripped
-
-
-class ScalarMetricCardDeclaration(BaseMetricCardDeclaration):
-    type: Literal["metric"]
-    query: MetricCardQuery
-
-
-class TableMetricCardDeclaration(BaseMetricCardDeclaration):
-    type: Literal["table"]
-    query: TableMetricCardQuery
-
-
-MetricCardDeclaration = Annotated[
-    ScalarMetricCardDeclaration | TableMetricCardDeclaration,
-    Field(discriminator="type"),
-]
-
-
-class FactoryMetricsDefinition(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    cards: list[MetricCardDeclaration] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def check_card_ids(self) -> FactoryMetricsDefinition:
-        seen: set[str] = set()
-        duplicates: list[str] = []
-        for card in self.cards:
-            if card.id in seen:
-                duplicates.append(card.id)
-            seen.add(card.id)
-        if duplicates:
-            raise ValueError(
-                "Duplicate metric card id(s): " + ", ".join(sorted(set(duplicates)))
-            )
-        return self
 
 
 def outcome_declaration_dump(
@@ -353,7 +195,7 @@ def _fact_conditions(
 def _ratio_conditions(
     user: AuthenticatedUser,
     factory: FactoryRow,
-    query: RatioMetricCardQuery,
+    query: FactorySpecRatioMetricCardQueryMetadata,
     *,
     since: UtcDatetime | None,
     until: UtcDatetime | None,
@@ -491,24 +333,8 @@ def _resolve_window(label: str, until: UtcDatetime | None = None) -> MetricWindo
     return MetricWindow(label=label, since=since, until=until)
 
 
-def _factory_spec_metadata(factory: FactoryRow) -> FactorySpecMetadata | None:
-    if factory.spec_metadata is None:
-        return None
-    return FactorySpecMetadata.model_validate(factory.spec_metadata)
-
-
-def _stored_metrics(factory: FactoryRow) -> FactoryMetricsDefinition:
-    metadata = _factory_spec_metadata(factory)
-    if metadata is None:
-        return FactoryMetricsDefinition()
-    if metadata.metrics is not None:
-        return FactoryMetricsDefinition.model_validate(
-            metadata.metrics.model_dump(mode="json")
-        )
-    raw = metadata.manifest.get("metrics")
-    if raw is None:
-        return FactoryMetricsDefinition()
-    return FactoryMetricsDefinition.model_validate(raw)
+def _stored_cards(factory: FactoryRow) -> list[StoredMetricCard]:
+    return stored_metric_cards(factory.spec_metadata)
 
 
 def ratio_alignment_error(
@@ -537,15 +363,26 @@ def ratio_alignment_error(
     return None
 
 
-def _card_by_id(metrics: FactoryMetricsDefinition) -> dict[str, MetricCardDeclaration]:
-    return {card.id: card for card in metrics.cards}
+def _card_by_id(
+    cards: list[StoredMetricCard],
+) -> dict[str, FactorySpecMetricCardMetadata]:
+    """The stored cards that load, by id."""
+    return {
+        card.id: card
+        for card in cards
+        if not isinstance(card, FactoryUnreadableMetricCard)
+    }
 
 
 def metric_card_queries(
-    card: MetricCardDeclaration,
-) -> tuple[AggregateMetricCardQuery | TableMetricCardQuery, ...]:
+    card: FactorySpecMetricCardMetadata,
+) -> tuple[
+    FactorySpecAggregateMetricCardQueryMetadata
+    | FactorySpecTableMetricCardQueryMetadata,
+    ...,
+]:
     """Every key query a card reads: both operands of a ratio, else the one query."""
-    if isinstance(card.query, RatioMetricCardQuery):
+    if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
         return card.query.numerator, card.query.denominator
     return (card.query,)
 
@@ -579,7 +416,7 @@ def _card_read_error(
 
 def _outcome_key_read_error(
     factory: FactoryRow,
-    card: MetricCardDeclaration,
+    card: FactorySpecMetricCardMetadata,
     placement_id: str,
     as_of: UtcDatetime,
 ) -> FactoryPageCardRead | None:
@@ -610,7 +447,9 @@ _ZERO_WHEN_EMPTY: frozenset[str] = frozenset(
 
 
 def _operand_total(
-    total: Aggregate, operand: AggregateMetricCardQuery, reporting: str
+    total: Aggregate,
+    operand: FactorySpecAggregateMetricCardQueryMetadata,
+    reporting: str,
 ) -> Aggregate:
     """An operand's total, where no facts count as 0 only if they can.
 
@@ -638,7 +477,7 @@ def _ratio(
 async def _operand_series(
     session: AsyncSession,
     factory: FactoryRow,
-    operand: AggregateMetricCardQuery,
+    operand: FactorySpecAggregateMetricCardQueryMetadata,
     conditions: list[ColumnElement[bool]],
     *,
     bucket_starts: list[datetime],
@@ -699,9 +538,9 @@ def _ratio_points(
 
 
 def _aggregate_operands(
-    card: ScalarMetricCardDeclaration,
-) -> tuple[AggregateMetricCardQuery, ...]:
-    if isinstance(card.query, RatioMetricCardQuery):
+    card: FactorySpecScalarMetricCardMetadata,
+) -> tuple[FactorySpecAggregateMetricCardQueryMetadata, ...]:
+    if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
         return card.query.numerator, card.query.denominator
     return (card.query,)
 
@@ -710,7 +549,7 @@ async def _earliest_card_fact(
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    card: ScalarMetricCardDeclaration,
+    card: FactorySpecScalarMetricCardMetadata,
     until: datetime,
 ) -> datetime | None:
     found = [
@@ -732,7 +571,7 @@ async def _read_time_series_card(
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    card: ScalarMetricCardDeclaration,
+    card: FactorySpecScalarMetricCardMetadata,
     window: MetricWindow,
     group_by: TimeSeriesGroupBy,
 ) -> TimeSeriesMetricResult:
@@ -753,7 +592,7 @@ async def _read_time_series_card(
     # Read whole buckets: a rolling window starts mid-bucket, and a periods
     # key's facts count at their period's start, before that cut.
     covered = window.model_copy(update={"since": bucket_starts[0]})
-    if isinstance(card.query, RatioMetricCardQuery):
+    if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
         operand_conditions = _ratio_conditions(
             user, factory, card.query, since=bucket_starts[0], until=window.until
         )
@@ -781,7 +620,7 @@ async def _read_time_series_card(
             _aggregate_operands(card), operand_conditions, strict=True
         )
     ]
-    if isinstance(card.query, RatioMetricCardQuery):
+    if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
         numerator, denominator = series
         total = await _ratio_window_value(session, user, factory, card.query, covered)
         return TimeSeriesMetricResult(
@@ -794,7 +633,7 @@ async def _read_time_series_card(
 
 
 def _card_definitions(
-    factory: FactoryRow, card: MetricCardDeclaration
+    factory: FactoryRow, card: FactorySpecMetricCardMetadata
 ) -> list[tuple[str, OutcomeKeyDefinition]]:
     return [
         (
@@ -806,7 +645,7 @@ def _card_definitions(
 
 
 def _view_error(
-    card: MetricCardDeclaration,
+    card: FactorySpecMetricCardMetadata,
     definitions: list[tuple[str, OutcomeKeyDefinition]],
     view: MetricCardDefaultView,
 ) -> str | None:
@@ -815,7 +654,7 @@ def _view_error(
     A ratio ignores `rate_of` and the rate headline, but both of its operands
     are bucketed by `group_by`, so each must be able to take it.
     """
-    if isinstance(card.query, RatioMetricCardQuery):
+    if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
         for key, definition in definitions:
             if message := view.grain_error(key, definition):
                 return message
@@ -825,7 +664,7 @@ def _view_error(
 
 
 def _effective_view(
-    card: MetricCardDeclaration,
+    card: FactorySpecMetricCardMetadata,
     definitions: list[tuple[str, OutcomeKeyDefinition]],
     saved: MetricCardDefaultView | None,
     preview: MetricCardDefaultView | None,
@@ -838,7 +677,11 @@ def _effective_view(
     declaration and the preview; if that does not fit either, it is an error
     for this card only.
     """
-    declared = card.default_view or MetricCardDefaultView()
+    declared = (
+        MetricCardDefaultView.model_validate(card.default_view.model_dump())
+        if card.default_view
+        else MetricCardDefaultView()
+    )
     view = declared.with_layer(saved).with_layer(preview)
     if _view_error(card, definitions, view) is None:
         return view
@@ -856,9 +699,7 @@ def saved_view_error(
     Only the fields the view sets are checked: a card that is not declared, or
     whose keys are not readable, is left to the read, which reports it.
     """
-    card = None
-    with suppress(ValueError):
-        card = _card_by_id(_stored_metrics(factory)).get(card_id)
+    card = _card_by_id(_stored_cards(factory)).get(card_id)
     if card is None or any(
         unsupported_outcome_key_reason(factory, query.key)
         or query.key not in factory.outcome_key_types
@@ -909,7 +750,7 @@ async def _ratio_window_value(
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    query: RatioMetricCardQuery,
+    query: FactorySpecRatioMetricCardQueryMetadata,
     window: MetricWindow,
 ) -> Aggregate:
     """The ratio of the two operands' totals over the whole window.
@@ -962,13 +803,13 @@ async def _read_scalar_metric_card(
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    card: ScalarMetricCardDeclaration,
+    card: FactorySpecScalarMetricCardMetadata,
     placement_id: str,
     window: MetricWindow,
     as_of: UtcDatetime,
     view: MetricCardDefaultView,
 ) -> FactoryPageCardRead:
-    if isinstance(card.query, RatioMetricCardQuery):
+    if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
         if message := ratio_alignment_error(*_card_definitions(factory, card)):
             return _card_read_error(
                 placement_id=placement_id,
@@ -1059,7 +900,7 @@ async def _read_table_headline(
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    card: TableMetricCardDeclaration,
+    card: FactorySpecTableMetricCardMetadata,
     snapshot: AutomationOutcomeValue | None,
 ) -> float | int | None:
     if card.query.headline_key is None or snapshot is None:
@@ -1100,7 +941,7 @@ async def _read_table_metric_card(
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    card: TableMetricCardDeclaration,
+    card: FactorySpecTableMetricCardMetadata,
     placement_id: str,
     window: MetricWindow,
     as_of: UtcDatetime,
@@ -1178,7 +1019,7 @@ async def _read_metric_card(
     session: AsyncSession,
     user: AuthenticatedUser,
     factory: FactoryRow,
-    card: MetricCardDeclaration,
+    card: FactorySpecMetricCardMetadata,
     placement_id: str,
     page_window: str,
     until: UtcDatetime,
@@ -1236,27 +1077,33 @@ async def read_factory_page_cards(
     body: FactoryPageReadsRequest,
 ) -> FactoryPageReadsResponse:
     factory = await _get_org_factory(session, user.org_id, factory_id)
-    try:
-        cards = _card_by_id(_stored_metrics(factory))
-    except ValueError as exc:
-        as_of = utcnow()
-        return FactoryPageReadsResponse(
-            cards=[
-                FactoryPageCardRead(
-                    placement_id=item.key,
-                    card_id=item.card_id,
-                    as_of=as_of,
-                    error=CardReadError(
-                        code="metrics_declaration_invalid", message=str(exc)
-                    ),
-                )
-                for item in body.cards
-            ]
-        )
+    stored = _stored_cards(factory)
+    cards = _card_by_id(stored)
+    unreadable = {
+        card.id: card
+        for card in stored
+        if isinstance(card, FactoryUnreadableMetricCard)
+    }
     window = _resolve_window(body.window)
     saved = await _saved_placement_views(session, factory.id)
     entries: list[FactoryPageCardRead] = []
     for item in body.cards:
+        if broken := unreadable.get(item.card_id):
+            entries.append(
+                FactoryPageCardRead(
+                    placement_id=item.key,
+                    card_id=item.card_id,
+                    as_of=utcnow(),
+                    error=CardReadError(
+                        code="metrics_declaration_invalid",
+                        message=(
+                            f"Metric card {item.card_id!r} does not load: "
+                            f"{broken.error}"
+                        ),
+                    ),
+                )
+            )
+            continue
         card = cards.get(item.card_id)
         if card is None:
             entries.append(

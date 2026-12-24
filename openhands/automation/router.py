@@ -670,12 +670,7 @@ def _factory_metrics_metadata(
     preflight: FactorySpecPreflightResponse,
 ) -> FactorySpecMetricsMetadata | None:
     assert preflight.factory is not None
-    metrics = preflight.factory.manifest.metrics
-    if metrics is None:
-        return None
-    return FactorySpecMetricsMetadata.model_validate(
-        metrics.model_dump(mode="json", exclude_none=True)
-    )
+    return preflight.factory.manifest.metrics
 
 
 async def _apply_factory_spec_outcome_keys(

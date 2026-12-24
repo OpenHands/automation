@@ -1,11 +1,12 @@
 """Pydantic request/response schemas for the API."""
 
 import json
+import logging
 import re
 import uuid
 import warnings
 from enum import StrEnum
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, get_args
 
 from pydantic import (
     BaseModel,
@@ -14,6 +15,8 @@ from pydantic import (
     Field,
     StringConstraints,
     Tag,
+    TypeAdapter,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -48,6 +51,7 @@ from openhands.automation.outcome_values import (
     OutcomeShape,
     OutcomeValueType,
     validate_outcome_key,
+    validate_outcome_stream_name,
 )
 from openhands.automation.providers import (
     DEFAULT_VERIFIER,
@@ -81,6 +85,8 @@ from openhands.workspace import RepoSource
 if TYPE_CHECKING:
     from openhands.automation.models import Factory as FactoryRow
 
+
+logger = logging.getLogger("automation.schemas")
 
 # Allowed URI schemes for tarball_path (includes internal upload scheme)
 _TARBALL_SCHEME_RE = re.compile(r"^(s3|gs|https?|oh-internal)://")
@@ -1660,46 +1666,55 @@ class FactoryUpdate(BaseModel):
         return stripped
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+CARD_ID_PATTERN: Final[str] = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
+
+
 class FactoryMetricCardDisplay(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     format: Literal["number", "currency", "percent", "duration"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
-    unit: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    precision: int | None = Field(default=None, exclude_if=lambda value: value is None)
-    currency: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    unit: str | None = Field(
+        default=None, min_length=1, max_length=40, exclude_if=_is_none
+    )
+    precision: int | None = Field(default=None, ge=0, le=6, exclude_if=_is_none)
+    currency: str | None = Field(
+        default=None, min_length=3, max_length=3, exclude_if=_is_none
+    )
 
 
 class FactoryMetricCardDefaultView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     size: Literal["small", "tall", "large", "full"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
     chart: Literal["none", "sparkline"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
     window: Literal["24h", "7d", "30d", "all"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
     group_by: Literal["none", "hour", "day", "week"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
     headline: Literal["window_total", "rate", "last"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
     per: Literal["hour", "day", "week"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
-    rate_of: OutcomeAggregation | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
+    rate_of: OutcomeAggregation | None = Field(default=None, exclude_if=_is_none)
     compare: Literal["previous_window"] | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
     max_rows: int | None = Field(
-        default=None, ge=1, le=MAX_TABLE_ROWS, exclude_if=lambda value: value is None
+        default=None, ge=1, le=MAX_TABLE_ROWS, exclude_if=_is_none
     )
 
 
@@ -1727,31 +1742,35 @@ class FactorySpecAutomationMetadata(BaseModel):
 
 
 class FactorySpecAggregateMetricCardQueryMetadata(BaseModel):
+    """One aggregation of one outcome key: a plain metric, or a ratio operand."""
+
     model_config = ConfigDict(extra="forbid")
 
-    key: str
+    key: str = Field(..., min_length=1, max_length=100)
     stream_name: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, min_length=1, max_length=50, exclude_if=_is_none
     )
     operation: OutcomeAggregation
 
+    @field_validator("key")
+    @classmethod
+    def validate_key(cls, value: str) -> str:
+        return validate_outcome_key(value)
 
-class FactorySpecRatioMetricOperandMetadata(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    key: str
-    stream_name: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    operation: OutcomeAggregation
+    @field_validator("stream_name")
+    @classmethod
+    def validate_stream_name(cls, value: str | None) -> str | None:
+        return validate_outcome_stream_name(value) if value is not None else None
 
 
 class FactorySpecRatioMetricCardQueryMetadata(BaseModel):
+    """`numerator / denominator`, each read as its own aggregation."""
+
     model_config = ConfigDict(extra="forbid")
 
     operation: Literal["ratio"]
-    numerator: FactorySpecRatioMetricOperandMetadata
-    denominator: FactorySpecRatioMetricOperandMetadata
+    numerator: FactorySpecAggregateMetricCardQueryMetadata
+    denominator: FactorySpecAggregateMetricCardQueryMetadata
 
 
 FactorySpecMetricCardQueryMetadata = Annotated[
@@ -1764,31 +1783,43 @@ FactorySpecMetricCardQueryMetadata = Annotated[
 class FactorySpecTableMetricCardQueryMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    key: str
+    key: str = Field(..., min_length=1, max_length=100)
     stream_name: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, min_length=1, max_length=50, exclude_if=_is_none
     )
     headline_key: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, min_length=1, max_length=100, exclude_if=_is_none
     )
+
+    @field_validator("key", "headline_key")
+    @classmethod
+    def validate_key(cls, value: str | None) -> str | None:
+        return validate_outcome_key(value) if value is not None else None
+
+    @field_validator("stream_name")
+    @classmethod
+    def validate_stream_name(cls, value: str | None) -> str | None:
+        return validate_outcome_stream_name(value) if value is not None else None
 
 
 class FactorySpecBaseMetricCardMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    id: str = Field(
-        ..., min_length=1, max_length=64, pattern=r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
-    )
+    id: str = Field(..., min_length=1, max_length=64, pattern=CARD_ID_PATTERN)
     title: str = Field(..., min_length=1, max_length=120)
-    description: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    display: FactoryMetricCardDisplay | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
+    description: str | None = Field(default=None, max_length=500, exclude_if=_is_none)
+    display: FactoryMetricCardDisplay | None = Field(default=None, exclude_if=_is_none)
     default_view: FactoryMetricCardDefaultView | None = Field(
-        default=None, exclude_if=lambda value: value is None
+        default=None, exclude_if=_is_none
     )
+
+    @field_validator("title")
+    @classmethod
+    def strip_title(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("title must not be blank")
+        return stripped
 
 
 class FactorySpecScalarMetricCardMetadata(FactorySpecBaseMetricCardMetadata):
@@ -1808,9 +1839,25 @@ FactorySpecMetricCardMetadata = Annotated[
 
 
 class FactorySpecMetricsMetadata(BaseModel):
+    """The cards a factory declares, as written in its manifest and as stored."""
+
     model_config = ConfigDict(extra="forbid")
 
     cards: list[FactorySpecMetricCardMetadata] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_card_ids(self) -> Self:
+        seen: set[str] = set()
+        duplicates: list[str] = []
+        for card in self.cards:
+            if card.id in seen:
+                duplicates.append(card.id)
+            seen.add(card.id)
+        if duplicates:
+            raise ValueError(
+                "Duplicate metric card id(s): " + ", ".join(sorted(set(duplicates)))
+            )
+        return self
 
 
 class FactorySpecMetadata(BaseModel):
@@ -1825,6 +1872,118 @@ class FactorySpecMetadata(BaseModel):
     metrics: FactorySpecMetricsMetadata | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+
+class FactoryUnreadableMetricCard(BaseModel):
+    """A stored card this release cannot read.
+
+    It keeps the card's place: its id, type and title, so a client draws the
+    card where it was placed, and its reads answer `metrics_declaration_invalid`
+    with `error`. The card's other declared fields are left out.
+    """
+
+    id: str
+    type: Literal["metric", "table"]
+    title: str
+    error: str = Field(..., description="Why the stored card does not load.")
+
+
+StoredMetricCard = FactorySpecMetricCardMetadata | FactoryUnreadableMetricCard
+
+_METRIC_CARD_ADAPTER: TypeAdapter[
+    FactorySpecScalarMetricCardMetadata | FactorySpecTableMetricCardMetadata
+] = TypeAdapter(FactorySpecMetricCardMetadata)
+# Union tags pydantic puts in an error's location: the card type and the query
+# operation. They name no field, so a message leaves them out.
+_CARD_UNION_TAGS: Final[frozenset[str]] = frozenset(
+    {"metric", "table", "ratio", *get_args(OutcomeAggregation)}
+)
+
+
+def _card_error(exc: ValidationError) -> str:
+    parts = []
+    for error in exc.errors():
+        location = ".".join(
+            str(part) for part in error["loc"] if part not in _CARD_UNION_TAGS
+        )
+        parts.append(f"{location}: {error['msg']}" if location else error["msg"])
+    return "; ".join(parts)
+
+
+def _unreadable_card(
+    raw: object, exc: ValidationError
+) -> FactoryUnreadableMetricCard | None:
+    card_id = raw.get("id") if isinstance(raw, dict) else None
+    if not isinstance(raw, dict) or not isinstance(card_id, str) or not card_id:
+        # Without an id no placement can name the card.
+        return None
+    title = raw.get("title")
+    card_type = raw.get("type")
+    return FactoryUnreadableMetricCard(
+        id=card_id,
+        type=card_type if card_type in ("metric", "table") else "metric",
+        title=title.strip() if isinstance(title, str) and title.strip() else card_id,
+        error=_card_error(exc),
+    )
+
+
+def stored_metric_cards(spec_metadata: dict[str, Any] | None) -> list[StoredMetricCard]:
+    """The cards a factory declared, as stored, one by one.
+
+    Rows come from validated manifests, so every card loads unless the row was
+    edited by hand or a limit was tightened after it was written. A card that
+    does not load comes back as a `FactoryUnreadableMetricCard` in its place,
+    so the other cards still read, the factory still lists, and a client keeps
+    the card's placement. A repeated id keeps its first card.
+    """
+    if not spec_metadata:
+        return []
+    raw = spec_metadata.get("metrics")
+    if raw is None:
+        manifest = spec_metadata.get("manifest")
+        raw = manifest.get("metrics") if isinstance(manifest, dict) else None
+    if raw is None:
+        return []
+    try:
+        return list(FactorySpecMetricsMetadata.model_validate(raw).cards)
+    except ValidationError:
+        pass
+    raw_cards = raw.get("cards") if isinstance(raw, dict) else None
+    if not isinstance(raw_cards, list):
+        return []
+    cards: list[StoredMetricCard] = []
+    seen: set[str] = set()
+    for raw_card in raw_cards:
+        try:
+            card: StoredMetricCard | None = _METRIC_CARD_ADAPTER.validate_python(
+                raw_card
+            )
+        except ValidationError as exc:
+            card = _unreadable_card(raw_card, exc)
+        if card is None or card.id in seen:
+            continue
+        seen.add(card.id)
+        cards.append(card)
+    return cards
+
+
+def _read_spec_metadata(factory: "FactoryRow") -> FactorySpecMetadata | None:
+    """The factory's stored spec metadata, without metrics that do not load.
+
+    The metrics are left out only when one of their cards does not load;
+    `Factory.metric_cards` then carries each card, readable or not. Anything
+    else that is wrong in the row is still an error.
+    """
+    raw = factory.spec_metadata
+    if raw is None:
+        return None
+    try:
+        return FactorySpecMetadata.model_validate(raw)
+    except ValidationError:
+        if "metrics" not in raw:
+            raise
+        without_metrics = {key: value for key, value in raw.items() if key != "metrics"}
+        return FactorySpecMetadata.model_validate(without_metrics)
 
 
 class Factory(BaseModel):
@@ -1842,10 +2001,12 @@ class Factory(BaseModel):
             "Submits and aggregate reads on them are refused."
         ),
     )
-    metric_cards: list[FactorySpecMetricCardMetadata] = Field(
+    metric_cards: list[StoredMetricCard] = Field(
         default_factory=list,
         description=(
-            "Installed factory metric card descriptors ordered by manifest order."
+            "Installed factory metric card descriptors ordered by manifest order. "
+            "A stored card this release cannot read is listed in its place with "
+            "only its id, type, title and error."
         ),
     )
     automation_count: int = Field(
@@ -1859,16 +2020,23 @@ class Factory(BaseModel):
         from openhands.automation.outcome_key_registry import OutcomeKeys
 
         outcome_keys = OutcomeKeys.read(factory.outcome_keys)
-        spec_metadata = (
-            FactorySpecMetadata.model_validate(factory.spec_metadata)
-            if factory.spec_metadata is not None
-            else None
-        )
-        metric_cards = (
-            spec_metadata.metrics.cards
-            if spec_metadata and spec_metadata.metrics
-            else []
-        )
+        spec_metadata = _read_spec_metadata(factory)
+        metric_cards: list[StoredMetricCard] = []
+        if spec_metadata and spec_metadata.metrics:
+            metric_cards = list(spec_metadata.metrics.cards)
+        elif spec_metadata and "metrics" in (factory.spec_metadata or {}):
+            # The stored metrics did not load: list each card, readable or not.
+            metric_cards = stored_metric_cards(factory.spec_metadata)
+            logger.warning(
+                "Factory %s has stored metric cards this release cannot read: %s",
+                factory.id,
+                "; ".join(
+                    f"{card.id} ({card.error})"
+                    for card in metric_cards
+                    if isinstance(card, FactoryUnreadableMetricCard)
+                )
+                or "the metrics block does not load",
+            )
         return cls(
             id=factory.id,
             name=factory.name,
