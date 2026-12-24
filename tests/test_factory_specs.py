@@ -1064,8 +1064,20 @@ async def test_install_factory_spec_registers_metric_outcome_keys_and_cards(
                             "stream_name": "code-review",
                             "operation": "sum",
                         },
-                        "display": {"format": "number", "unit": "PRs"},
-                        "default_view": {"headline": "window_total"},
+                        "display": {
+                            "format": "number",
+                            "unit": "PRs",
+                            "footnote": "merged to main",
+                            "count_unit": "PRs",
+                        },
+                        "sizes": ["small", "tall", "large"],
+                        "link": {"url": "/factories/merged"},
+                        "default_view": {
+                            "headline": "last_full_bucket",
+                            "chart": "bars",
+                            "group_by": "day",
+                            "size": "tall",
+                        },
                     }
                 ]
             },
@@ -1099,8 +1111,20 @@ async def test_install_factory_spec_registers_metric_outcome_keys_and_cards(
             "stream_name": "code-review",
             "operation": "sum",
         },
-        "display": {"format": "number", "unit": "PRs"},
-        "default_view": {"headline": "window_total"},
+        "display": {
+            "format": "number",
+            "unit": "PRs",
+            "footnote": "merged to main",
+            "count_unit": "PRs",
+        },
+        "sizes": ["small", "tall", "large"],
+        "link": {"url": "/factories/merged"},
+        "default_view": {
+            "headline": "last_full_bucket",
+            "chart": "bars",
+            "group_by": "day",
+            "size": "tall",
+        },
     }
     assert payload["factory"]["metric_cards"] == [expected_card]
     fetched = await async_client.get(
@@ -1109,6 +1133,7 @@ async def test_install_factory_spec_registers_metric_outcome_keys_and_cards(
     assert fetched.status_code == 200, fetched.text
     assert fetched.json()["metric_cards"] == [expected_card]
     stored = await async_session.get(Factory, uuid.UUID(payload["factory"]["id"]))
+    assert stored.spec_metadata["metrics"]["cards"] == [expected_card]
     assert stored.outcome_keys == {"merged_prs": {"type": "number", "contract": 1}}
 
 
@@ -1784,6 +1809,119 @@ async def test_install_factory_spec_registers_table_metric_cards(
             },
             "metric_card_view_unsupported",
             id="metric-with-max-rows",
+        ),
+        pytest.param(
+            {
+                "id": "no-buckets-headline",
+                "type": "metric",
+                "title": "No buckets headline",
+                "query": {
+                    "key": "conversation_count",
+                    "stream_name": "telemetry",
+                    "operation": "sum",
+                },
+                "default_view": {"headline": "last_full_bucket"},
+            },
+            "metric_card_view_unsupported",
+            id="last-full-bucket-without-group-by",
+        ),
+        pytest.param(
+            {
+                "id": "no-buckets-bars",
+                "type": "metric",
+                "title": "No buckets bars",
+                "query": {
+                    "key": "conversation_count",
+                    "stream_name": "telemetry",
+                    "operation": "sum",
+                },
+                "default_view": {"chart": "bars", "group_by": "none"},
+            },
+            "metric_card_view_unsupported",
+            id="bars-without-group-by",
+        ),
+        pytest.param(
+            {
+                "id": "table-footnote",
+                "type": "table",
+                "title": "Table footnote",
+                "query": {"key": "active_conversations", "stream_name": "telemetry"},
+                "display": {"footnote": "median"},
+            },
+            "metric_card_display_unsupported",
+            id="table-with-footnote",
+        ),
+        pytest.param(
+            {
+                "id": "table-link",
+                "type": "table",
+                "title": "Table link",
+                "query": {"key": "active_conversations", "stream_name": "telemetry"},
+                "link": {"url": "/conversations"},
+            },
+            "factory_manifest_invalid",
+            id="table-with-link",
+        ),
+        pytest.param(
+            {
+                "id": "bad-size",
+                "type": "metric",
+                "title": "Bad size",
+                "query": {
+                    "key": "conversation_count",
+                    "stream_name": "telemetry",
+                    "operation": "sum",
+                },
+                "sizes": ["small", "medium"],
+            },
+            "factory_manifest_invalid",
+            id="unknown-size",
+        ),
+        pytest.param(
+            {
+                "id": "default-size-outside-sizes",
+                "type": "metric",
+                "title": "Default size outside sizes",
+                "query": {
+                    "key": "conversation_count",
+                    "stream_name": "telemetry",
+                    "operation": "sum",
+                },
+                "sizes": ["small", "tall"],
+                "default_view": {"size": "large"},
+            },
+            "factory_manifest_invalid",
+            id="default-size-not-in-sizes",
+        ),
+        pytest.param(
+            {
+                "id": "javascript-link",
+                "type": "metric",
+                "title": "Javascript link",
+                "query": {
+                    "key": "conversation_count",
+                    "stream_name": "telemetry",
+                    "operation": "sum",
+                },
+                "link": {"url": "javascript:alert(1)"},
+            },
+            "factory_manifest_invalid",
+            id="unsafe-link",
+        ),
+        pytest.param(
+            {
+                "id": "link-with-extra",
+                "type": "metric",
+                "title": "Link with extra",
+                "query": {
+                    "key": "conversation_count",
+                    "stream_name": "telemetry",
+                    "operation": "sum",
+                },
+                "link": {"url": "/x", "target": "_blank"},
+            },
+            "factory_manifest_invalid",
+            id="link-extra-field",
         ),
     ],
 )

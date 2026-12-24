@@ -65,6 +65,10 @@ from openhands.automation.outcome_values import (
 )
 from openhands.automation.schemas import (
     PLACED_CARD_ID_PATTERN,
+    FactoryCardChart,
+    FactoryCardHeadline,
+    FactoryCardSize,
+    FactoryMetricCardLink,
     FactorySpecMetadata,
     OutcomeKeyDefinition,
 )
@@ -169,26 +173,26 @@ class MetricCardDisplay(BaseModel):
     currency: str | None = Field(
         default=None, min_length=3, max_length=3, exclude_if=_is_none
     )
+    footnote: str | None = Field(
+        default=None, min_length=1, max_length=120, exclude_if=_is_none
+    )
+    count_unit: str | None = Field(
+        default=None, min_length=1, max_length=40, exclude_if=_is_none
+    )
 
 
 class MetricCardDefaultView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    size: Literal["small", "tall", "large", "full"] | None = Field(
-        default=None, exclude_if=_is_none
-    )
-    chart: Literal["none", "sparkline"] | None = Field(
-        default=None, exclude_if=_is_none
-    )
+    size: FactoryCardSize | None = Field(default=None, exclude_if=_is_none)
+    chart: FactoryCardChart | None = Field(default=None, exclude_if=_is_none)
     window: Literal["24h", "7d", "30d", "all"] | None = Field(
         default=None, exclude_if=_is_none
     )
     group_by: Literal["none", "hour", "day", "week"] | None = Field(
         default=None, exclude_if=_is_none
     )
-    headline: Literal["window_total", "rate", "last"] | None = Field(
-        default=None, exclude_if=_is_none
-    )
+    headline: FactoryCardHeadline | None = Field(default=None, exclude_if=_is_none)
     per: Literal["hour", "day", "week"] | None = Field(
         default=None, exclude_if=_is_none
     )
@@ -223,6 +227,22 @@ class MetricCardDefaultView(BaseModel):
         if self.headline == "rate" and definition.kind == "level":
             return f"A rate headline does not apply to outcome key {key!r}, a level"
         return self.grain_error(key, definition)
+
+    def bucket_error(self) -> str | None:
+        """Why a chart or last-full-bucket headline has no buckets, if it has none.
+
+        Both are drawn from the points of a time series, which only `group_by`
+        asks for. Only meaningful on a whole view (a declaration's, or one
+        layered over it): a saved option alone does not say which `group_by`
+        it will meet.
+        """
+        if self.group_by not in (None, "none"):
+            return None
+        if self.chart not in (None, "none"):
+            return f"A {self.chart} chart needs group_by to have buckets to draw"
+        if self.headline == "last_full_bucket":
+            return "A last_full_bucket headline needs group_by to have buckets to read"
+        return None
 
     def grain_error(self, key: str, definition: OutcomeKeyDefinition) -> str | None:
         if (
@@ -260,6 +280,23 @@ class BaseMetricCardDeclaration(BaseModel):
 class ScalarMetricCardDeclaration(BaseMetricCardDeclaration):
     type: Literal["metric"]
     query: MetricCardQuery
+    link: FactoryMetricCardLink | None = Field(default=None, exclude_if=_is_none)
+    sizes: list[FactoryCardSize] | None = Field(
+        default=None, min_length=1, max_length=4, exclude_if=_is_none
+    )
+
+    @model_validator(mode="after")
+    def check_sizes(self) -> ScalarMetricCardDeclaration:
+        if self.sizes is None:
+            return self
+        if len(set(self.sizes)) != len(self.sizes):
+            raise ValueError("sizes must not repeat a size")
+        size = self.default_view.size if self.default_view else None
+        if size is not None and size not in self.sizes:
+            raise ValueError(
+                f"default_view.size {size!r} is not one of the card's sizes"
+            )
+        return self
 
 
 class TableMetricCardDeclaration(BaseMetricCardDeclaration):
@@ -777,6 +814,18 @@ def _view_error(
     return view.unsupported_reason(key, definition)
 
 
+def _whole_view_error(
+    card: MetricCardDeclaration,
+    definitions: list[tuple[str, OutcomeKeyDefinition]],
+    view: MetricCardDefaultView,
+) -> str | None:
+    if message := _view_error(card, definitions, view):
+        return message
+    # A table is one snapshot: it has no buckets, and its preflight already
+    # refuses the settings that need them.
+    return None if card.type == "table" else view.bucket_error()
+
+
 def _effective_view(
     card: MetricCardDeclaration,
     definitions: list[tuple[str, OutcomeKeyDefinition]],
@@ -793,10 +842,10 @@ def _effective_view(
     """
     declared = card.default_view or MetricCardDefaultView()
     view = declared.with_layer(saved).with_layer(preview)
-    if _view_error(card, definitions, view) is None:
+    if _whole_view_error(card, definitions, view) is None:
         return view
     view = declared.with_layer(preview)
-    if message := _view_error(card, definitions, view):
+    if message := _whole_view_error(card, definitions, view):
         return CardReadError(code="view_not_supported", message=message)
     return view
 
@@ -818,7 +867,19 @@ def saved_view_error(
         for query in metric_card_queries(card)
     ):
         return None
-    return _view_error(card, _card_definitions(factory, card), view)
+    if message := _view_error(card, _card_definitions(factory, card), view):
+        return message
+    if card.type == "table":
+        return None
+    if card.sizes is not None and view.size is not None and view.size not in card.sizes:
+        return f"Card {card_id!r} takes only the sizes {', '.join(card.sizes)}"
+    if view.model_fields_set & {"chart", "headline", "group_by"}:
+        return (
+            (card.default_view or MetricCardDefaultView())
+            .with_layer(view)
+            .bucket_error()
+        )
+    return None
 
 
 async def _saved_placement_views(

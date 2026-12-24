@@ -37,6 +37,7 @@ from openhands.automation.outcome_parsers import (
 from openhands.automation.outcome_shapes import (
     MAX_TABLE_ROWS,
     TableColumn,
+    check_href,
     check_table_columns,
 )
 from openhands.automation.outcome_values import (
@@ -1660,6 +1661,25 @@ class FactoryUpdate(BaseModel):
         return stripped
 
 
+FactoryCardSize = Literal["small", "tall", "large", "full"]
+FactoryCardChart = Literal["none", "sparkline", "bars"]
+FactoryCardHeadline = Literal["window_total", "rate", "last", "last_full_bucket"]
+
+
+class FactoryMetricCardLink(BaseModel):
+    """Makes the whole card a link. An https URL or a path starting `/`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        check_href(value, "link.url")
+        return value
+
+
 class FactoryMetricCardDisplay(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1669,15 +1689,27 @@ class FactoryMetricCardDisplay(BaseModel):
     unit: str | None = Field(default=None, exclude_if=lambda value: value is None)
     precision: int | None = Field(default=None, exclude_if=lambda value: value is None)
     currency: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    footnote: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=120,
+        exclude_if=lambda value: value is None,
+    )
+    count_unit: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=40,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class FactoryMetricCardDefaultView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    size: Literal["small", "tall", "large", "full"] | None = Field(
+    size: FactoryCardSize | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    chart: Literal["none", "sparkline"] | None = Field(
+    chart: FactoryCardChart | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     window: Literal["24h", "7d", "30d", "all"] | None = Field(
@@ -1686,7 +1718,7 @@ class FactoryMetricCardDefaultView(BaseModel):
     group_by: Literal["none", "hour", "day", "week"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    headline: Literal["window_total", "rate", "last"] | None = Field(
+    headline: FactoryCardHeadline | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     per: Literal["hour", "day", "week"] | None = Field(
@@ -1794,6 +1826,15 @@ class FactorySpecBaseMetricCardMetadata(BaseModel):
 class FactorySpecScalarMetricCardMetadata(FactorySpecBaseMetricCardMetadata):
     type: Literal["metric"]
     query: FactorySpecMetricCardQueryMetadata
+    link: FactoryMetricCardLink | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    sizes: list[FactoryCardSize] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=4,
+        exclude_if=lambda value: value is None,
+    )
 
 
 class FactorySpecTableMetricCardMetadata(FactorySpecBaseMetricCardMetadata):
