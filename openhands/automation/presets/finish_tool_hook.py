@@ -1,4 +1,5 @@
 """Shared hook config for automation preset conversations."""
+
 import base64
 import os
 import shlex
@@ -33,6 +34,7 @@ def _python_hook_command(code: str) -> str:
             f"\"import base64;exec(base64.b64decode('{encoded}'))\""
         )
     return f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+
 
 def finish_tool_required_hook_config(script_dir: str) -> HookConfig:
     marker_path = _finish_tool_marker_path(script_dir)
