@@ -2810,3 +2810,114 @@ def test_ratio_operands_reported_the_same_way_are_aligned():
 
     assert ratio_alignment_error(("a", daily), ("b", daily)) is None
     assert ratio_alignment_error(("a", events), ("b", events)) is None
+
+
+RATE_QUERY = {"key": "merged_prs", "stream_name": "code", "operation": "sum"}
+RATE_LEVEL_QUERY = {"key": "queue_depth", "stream_name": "code", "operation": "last"}
+RATE_RATIO_QUERY = {
+    "operation": "ratio",
+    "numerator": {"key": "merged_prs", "stream_name": "code", "operation": "sum"},
+    "denominator": {"key": "opened_prs", "stream_name": "code", "operation": "sum"},
+}
+
+
+@pytest.mark.parametrize(
+    ("query", "view", "expected"),
+    [
+        pytest.param(RATE_QUERY, {"headline": "rate", "per": "day"}, None, id="rate"),
+        pytest.param(
+            RATE_QUERY,
+            {"headline": "rate", "per": "week", "rate_of": "count", "window": "7d"},
+            None,
+            id="rate-of-count",
+        ),
+        pytest.param(RATE_QUERY, {"headline": "rate"}, "needs per", id="no-per"),
+        pytest.param(
+            RATE_QUERY,
+            {"headline": "rate", "per": "day", "window": "all"},
+            "over all",
+            id="over-all",
+        ),
+        pytest.param(
+            RATE_LEVEL_QUERY,
+            {"headline": "rate", "per": "day"},
+            "a level",
+            id="level",
+        ),
+        pytest.param(
+            RATE_QUERY, {"per": "day"}, "only to a rate", id="per-without-rate"
+        ),
+        pytest.param(
+            RATE_QUERY, {"rate_of": "sum"}, "only to a rate", id="rate-of-alone"
+        ),
+        pytest.param(
+            RATE_QUERY,
+            {"headline": "rate", "per": "day", "rate_of": "avg"},
+            "rate_of must be",
+            id="rate-of-avg",
+        ),
+        pytest.param(
+            RATE_RATIO_QUERY,
+            {"headline": "rate", "per": "day"},
+            "ratio card",
+            id="ratio",
+        ),
+    ],
+)
+async def test_preflight_factory_spec_checks_a_rate_headline(
+    tmp_path, query, view, expected
+):
+    repo = tmp_path / "rate-preflight"
+    repo.mkdir()
+    _write_automation_plugin(
+        repo,
+        "code",
+        runtime=_install_runtime(),
+        config_schema={"type": "object", "additionalProperties": False},
+        outcomes={
+            "stream_name": "code",
+            "keys": {
+                "merged_prs": {"type": "number"},
+                "opened_prs": {"type": "number"},
+                "queue_depth": {"type": "number", "kind": "level"},
+            },
+        },
+    )
+    card = {
+        "id": "rate-card",
+        "type": "metric",
+        "title": "Rate",
+        "query": query,
+        "default_view": view,
+    }
+    if query is RATE_RATIO_QUERY:
+        card["display"] = {"format": "percent"}
+    factory = _write_factory_plugin(
+        repo,
+        {
+            "schema_version": "openhands.factory.plugin.v1",
+            "inputs_schema": {"type": "object"},
+            "automations": [
+                {
+                    "id": "code",
+                    "plugin": {"repo_path": "code"},
+                    "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+                }
+            ],
+            "metrics": {"cards": [card]},
+        },
+    )
+
+    response = await preflight_factory_spec(
+        _preflight_request(
+            {"source": str(repo), "repo_path": factory.relative_to(repo).as_posix()}
+        ),
+        allow_local_sources=True,
+    )
+
+    if expected is None:
+        assert response.valid is True, response.errors
+        return
+    assert response.valid is False
+    assert [error.code for error in response.errors] == ["metric_card_view_unsupported"]
+    assert expected in response.errors[0].message
