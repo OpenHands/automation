@@ -3262,3 +3262,288 @@ def test_a_card_view_takes_every_chart_and_headline_the_canvas_draws():
     for field, value in (("chart", "area"), ("headline", "latest")):
         with pytest.raises(ValidationError):
             FactoryMetricCardDefaultView.model_validate({field: value})
+
+
+def _ratio_state_world(factory, scenario: dict) -> None:
+    factory.outcome_keys = {**factory.outcome_keys, **scenario["keys"]}
+    _add_numeric_ratio(
+        factory,
+        numerator=scenario["numerator"],
+        denominator=scenario["denominator"],
+        group_by=scenario.get("group_by"),
+    )
+
+
+FLOW_KEYS = {
+    "hits": {"type": "number", "kind": "flow"},
+    "lookups": {"type": "number", "kind": "flow"},
+}
+DAILY_KEYS = {"daily_hits": DAILY, "daily_lookups": DAILY}
+RATIO_STATE_SCENARIOS = [
+    pytest.param(
+        {
+            "keys": FLOW_KEYS,
+            "numerator": {"key": "hits", "operation": "sum"},
+            "denominator": {"key": "lookups", "operation": "sum"},
+            "facts": {"hits": 0, "lookups": 0},
+        },
+        (None, "complete"),
+        id="events-reported-zero-denominator",
+    ),
+    pytest.param(
+        {
+            "keys": FLOW_KEYS,
+            "numerator": {"key": "hits", "operation": "sum"},
+            "denominator": {"key": "lookups", "operation": "sum"},
+            "facts": {},
+        },
+        (None, "missing"),
+        id="events-no-facts-at-all",
+    ),
+    pytest.param(
+        {
+            "keys": FLOW_KEYS,
+            "numerator": {"key": "hits", "operation": "sum"},
+            "denominator": {"key": "lookups", "operation": "sum"},
+            "facts": {"lookups": 4},
+        },
+        (0, "complete"),
+        id="events-sum-numerator-never-fired-is-zero",
+    ),
+    pytest.param(
+        {
+            "keys": FLOW_KEYS,
+            "numerator": {"key": "hits", "operation": "avg"},
+            "denominator": {"key": "lookups", "operation": "sum"},
+            "facts": {"lookups": 4},
+        },
+        (None, "missing"),
+        id="events-avg-numerator-never-fired",
+    ),
+    pytest.param(
+        {
+            "keys": LEVEL_KEYS,
+            "numerator": {"key": "open_conflicts", "operation": "last"},
+            "denominator": {"key": "open_prs", "operation": "last"},
+            "facts": {"open_prs": 10},
+        },
+        (None, "missing"),
+        id="level-numerator-never-reported",
+    ),
+    pytest.param(
+        {
+            "keys": LEVEL_KEYS,
+            "numerator": {"key": "open_conflicts", "operation": "last"},
+            "denominator": {"key": "open_prs", "operation": "last"},
+            "facts": {"open_conflicts": 3},
+        },
+        (None, "missing"),
+        id="level-denominator-never-reported",
+    ),
+    pytest.param(
+        {
+            "keys": LEVEL_KEYS,
+            "numerator": {"key": "open_conflicts", "operation": "last"},
+            "denominator": {"key": "open_prs", "operation": "last"},
+            "facts": {"open_conflicts": 0, "open_prs": 0},
+        },
+        (None, "complete"),
+        id="level-reported-zero-denominator",
+    ),
+    pytest.param(
+        {
+            "keys": LEVEL_KEYS,
+            "numerator": {"key": "open_conflicts", "operation": "last"},
+            "denominator": {"key": "open_prs", "operation": "last"},
+            "facts": {"open_conflicts": 3, "open_prs": 6},
+        },
+        (0.5, "complete"),
+        id="level-both-reported",
+    ),
+    pytest.param(
+        {
+            "keys": DAILY_KEYS,
+            "numerator": {"key": "daily_hits", "operation": "sum"},
+            "denominator": {"key": "daily_lookups", "operation": "sum"},
+            "facts": {"daily_lookups": 10},
+        },
+        (None, "missing"),
+        id="periods-numerator-never-reported",
+    ),
+    pytest.param(
+        {
+            "keys": DAILY_KEYS,
+            "numerator": {"key": "daily_hits", "operation": "count"},
+            "denominator": {"key": "daily_lookups", "operation": "sum"},
+            "facts": {"daily_lookups": 10},
+        },
+        (None, "missing"),
+        id="periods-count-numerator-never-reported",
+    ),
+    pytest.param(
+        {
+            "keys": DAILY_KEYS,
+            "numerator": {"key": "daily_hits", "operation": "sum"},
+            "denominator": {"key": "daily_lookups", "operation": "sum"},
+            "facts": {},
+        },
+        (None, "missing"),
+        id="periods-neither-reported",
+    ),
+    pytest.param(
+        {
+            "keys": DAILY_KEYS,
+            "numerator": {"key": "daily_hits", "operation": "sum"},
+            "denominator": {"key": "daily_lookups", "operation": "sum"},
+            "facts": {"daily_hits": 0, "daily_lookups": 0},
+        },
+        (None, "complete"),
+        id="periods-reported-zero-denominator",
+    ),
+]
+
+
+@pytest.mark.parametrize("group_by", [None, "day"], ids=["scalar", "chart"])
+@pytest.mark.parametrize(("scenario", "expected"), RATIO_STATE_SCENARIOS)
+async def test_ratio_read_says_whether_a_null_value_is_unknown_or_a_zero_denominator(
+    async_client, async_session, metric_world, scenario, expected, group_by
+):
+    factory, automation, _run, _token = metric_world
+    _ratio_state_world(factory, {**scenario, "group_by": group_by})
+    midnight = factory_metrics.utcnow().replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    for key, value in scenario["facts"].items():
+        at = (
+            midnight - timedelta(days=1)
+            if key in DAILY_KEYS
+            else factory_metrics.utcnow() - timedelta(minutes=5)
+        )
+        async_session.add(
+            _numeric_fact(factory, automation, key=key, at=at, value=value)
+        )
+    await async_session.commit()
+
+    entry = await read_card_with_window(async_client, factory, "ratio", window="7d")
+
+    result = entry["result"]
+    value, state = expected
+    if group_by is None:
+        assert result["value"] == value
+        assert result["state"] == state
+        assert "window_state" not in result
+    else:
+        assert result["window_value"] == value
+        assert result["window_state"] == state
+        assert "state" not in result
+
+
+async def test_ratio_chart_with_no_buckets_still_says_what_its_window_value_is(
+    async_client, async_session, metric_world
+):
+    factory, _automation, _run, _token = metric_world
+    _ratio_state_world(
+        factory,
+        {
+            "keys": FLOW_KEYS,
+            "numerator": {"key": "hits", "operation": "sum"},
+            "denominator": {"key": "lookups", "operation": "sum"},
+            "group_by": "day",
+        },
+    )
+    await async_session.commit()
+
+    entry = await read_card_with_window(async_client, factory, "ratio", window="all")
+
+    assert entry["result"]["points"] == []
+    assert "window_value" in entry["result"]
+    assert entry["result"]["window_value"] is None
+    assert entry["result"]["window_state"] == "missing"
+
+
+async def test_plain_cards_carry_no_ratio_fields_in_json_or_sse(
+    async_client, async_session, metric_world
+):
+    factory, _automation, _run, token = metric_world
+    _add_time_series_card(factory, card_id="over-time", key="merged_prs")
+    await async_session.commit()
+    await submit(async_client, async_session, token, "pr-1")
+
+    series = (await read_card_with_window(async_client, factory, "over-time"))["result"]
+    scalar = (await read_card_with_window(async_client, factory, "merged-prs"))[
+        "result"
+    ]
+
+    assert series["type"] == "time_series"
+    assert scalar["type"] == "scalar"
+    for result in (series, scalar):
+        assert not {"window_value", "window_state", "state"} & result.keys()
+
+
+async def test_ratio_sse_carries_the_state(async_client, async_session, metric_world):
+    factory, _automation, _run, _token = metric_world
+    _ratio_state_world(
+        factory,
+        {
+            "keys": LEVEL_KEYS,
+            "numerator": {"key": "open_conflicts", "operation": "last"},
+            "denominator": {"key": "open_prs", "operation": "last"},
+        },
+    )
+    await async_session.commit()
+    entry = await read_card_with_window(async_client, factory, "ratio", window="24h")
+
+    frame = factory_metrics._sse_card(factory_metrics.FactoryPageCardRead(**entry))
+
+    assert '"state":"missing"' in frame
+    assert '"value"' not in frame
+
+
+@pytest.mark.parametrize("group_by", [None, "day"], ids=["scalar", "chart"])
+@pytest.mark.parametrize(
+    ("numerator", "denominator", "culprit"),
+    [
+        pytest.param(
+            {"key": "fix", "operation": "sum"},
+            {"key": "fix", "operation": "count"},
+            "fix",
+            id="sum-of-a-boolean",
+        ),
+        pytest.param(
+            {"key": "hits", "operation": "last"},
+            {"key": "lookups", "operation": "sum"},
+            "hits",
+            id="last-of-a-flow",
+        ),
+        pytest.param(
+            {"key": "hits", "operation": "sum"},
+            {"key": "lookups", "operation": "last"},
+            "lookups",
+            id="last-of-the-denominator",
+        ),
+    ],
+)
+async def test_ratio_read_refuses_an_operation_its_key_cannot_take(
+    async_client, async_session, metric_world, numerator, denominator, culprit, group_by
+):
+    """A stored declaration that skipped preflight fails its own card only."""
+    factory, _automation, _run, _token = metric_world
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        **FLOW_KEYS,
+        "fix": {"type": "boolean"},
+    }
+    _add_numeric_ratio(
+        factory, numerator=numerator, denominator=denominator, group_by=group_by
+    )
+    await async_session.commit()
+
+    read = await read_cards(
+        async_client, factory, "7d", [{"card_id": "ratio"}, {"card_id": "merged-prs"}]
+    )
+
+    assert read["ratio"]["result"] is None
+    assert read["ratio"]["error"]["code"] == "operation_not_supported"
+    assert f"outcome key '{culprit}'" in read["ratio"]["error"]["message"]
+    assert read["merged-prs"]["error"] is None
+    assert read["merged-prs"]["result"] is not None

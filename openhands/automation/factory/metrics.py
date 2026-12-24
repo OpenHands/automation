@@ -9,13 +9,20 @@ import uuid
 from collections import Counter
 from collections.abc import Iterable
 from contextlib import suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+)
 from sqlalchemy import ColumnElement, exists, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -261,11 +268,26 @@ class MetricWindow(BaseModel):
     until: UtcDatetime
 
 
+RatioState = Literal["complete", "missing"]
+
+
 class ScalarMetricResult(BaseModel):
     type: Literal["scalar"] = "scalar"
     value: float | int | None
     count: int
     window: MetricWindow
+    # Ratio cards only, with the words a chart point's `state` uses. `missing`:
+    # an operand has no report, so the null value is unknown. `complete`: both
+    # are reported, so a null value is a zero denominator. A scalar has no open
+    # bucket, so it is never `partial`.
+    state: RatioState | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_ratio_only_state(self, handler: SerializerFunctionWrapHandler) -> Any:
+        data = handler(self)
+        if self.state is None:
+            data.pop("state", None)
+        return data
 
 
 class TimeSeriesMetricPoint(BaseModel):
@@ -285,8 +307,18 @@ class TimeSeriesMetricResult(BaseModel):
     window: MetricWindow
     points: list[TimeSeriesMetricPoint]
     # Ratio cards only: the ratio of the totals over the window. Summing or
-    # averaging the bucket ratios does not give it back.
+    # averaging the bucket ratios does not give it back. `window_state` says
+    # what a null `window_value` means, as `ScalarMetricResult.state` does.
     window_value: float | None = None
+    window_state: RatioState | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_ratio_only_window(self, handler: SerializerFunctionWrapHandler) -> Any:
+        data = handler(self)
+        if self.window_state is None:
+            data.pop("window_value", None)
+            data.pop("window_state", None)
+        return data
 
 
 class TableMetricResult(BaseModel):
@@ -402,6 +434,18 @@ def _operation_error(
     return None
 
 
+def _ratio_operation_error(
+    factory: FactoryRow, query: RatioMetricCardQuery
+) -> str | None:
+    for operand in (query.numerator, query.denominator):
+        definition = OutcomeKeyDefinition.model_validate(
+            factory.outcome_keys[operand.key]
+        )
+        if message := _operation_error(operand.key, definition, operand.operation):
+            return message
+    return None
+
+
 def _card_read_error(
     *, placement_id: str, card_id: str, as_of: UtcDatetime, code: str, message: str
 ) -> FactoryPageCardRead:
@@ -463,6 +507,29 @@ def _operand_total(
     ):
         return Aggregate(value=0, count=total.count)
     return total
+
+
+@dataclass(frozen=True)
+class RatioAggregate(Aggregate):
+    state: RatioState
+
+
+def _ratio_state(
+    numerator: Aggregate, denominator: Aggregate, numerator_reporting: str
+) -> RatioState:
+    """`missing` when nothing was reported to divide, else `complete`.
+
+    The denominator needs a fact. The numerator needs a value, and a `count`
+    of a key reported by period is 0 rather than null over no reports, so that
+    key is told by its count. An events key that never fired is a real 0 for a
+    count or sum (see `_operand_total`), so it does not make the ratio unknown.
+    """
+    numerator_unreported = numerator.value is None or (
+        numerator_reporting == "periods" and numerator.count == 0
+    )
+    if numerator_unreported or denominator.value is None or denominator.count == 0:
+        return "missing"
+    return "complete"
 
 
 def _ratio(
@@ -587,6 +654,17 @@ async def _read_time_series_card(
         else []
     )
     if not bucket_starts:
+        if isinstance(card.query, RatioMetricCardQuery):
+            total = await _ratio_window_value(
+                session, user, factory, card.query, window
+            )
+            return TimeSeriesMetricResult(
+                group_by=group_by,
+                window=window,
+                points=[],
+                window_value=total.value,
+                window_state=total.state,
+            )
         return TimeSeriesMetricResult(group_by=group_by, window=window, points=[])
     # Read whole buckets: a rolling window starts mid-bucket, and a periods
     # key's facts count at their period's start, before that cut.
@@ -627,6 +705,7 @@ async def _read_time_series_card(
             window=covered,
             points=_ratio_points(numerator, denominator),
             window_value=total.value,
+            window_state=total.state,
         )
     return TimeSeriesMetricResult(group_by=group_by, window=covered, points=series[0])
 
@@ -775,11 +854,15 @@ async def _ratio_window_value(
     factory: FactoryRow,
     query: RatioMetricCardQuery,
     window: MetricWindow,
-) -> Aggregate:
+) -> RatioAggregate:
     """The ratio of the two operands' totals over the whole window.
 
     A chart's per-bucket ratios cannot be summed or averaged back into this
     number, so a headline over a chart needs it from the service.
+
+    The state tells a null value apart: `missing` when an operand has nothing
+    reported in the window, `complete` when both do and the denominator sums
+    to zero. See `_ratio_state`.
     """
     totals: list[Aggregate] = []
     for operand, conditions in zip(
@@ -799,8 +882,16 @@ async def _ratio_window_value(
         )
         totals.append(_operand_total(total, operand, reporting))
     numerator, denominator = totals
-    return Aggregate(
-        value=_ratio(numerator.value, denominator.value), count=denominator.count
+    return RatioAggregate(
+        value=_ratio(numerator.value, denominator.value),
+        count=denominator.count,
+        state=_ratio_state(
+            numerator,
+            denominator,
+            OutcomeKeyDefinition.model_validate(
+                factory.outcome_keys[query.numerator.key]
+            ).reporting,
+        ),
     )
 
 
@@ -833,7 +924,9 @@ async def _read_scalar_metric_card(
     view: MetricCardDefaultView,
 ) -> FactoryPageCardRead:
     if isinstance(card.query, RatioMetricCardQuery):
-        if message := ratio_alignment_error(*_card_definitions(factory, card)):
+        if message := _ratio_operation_error(
+            factory, card.query
+        ) or ratio_alignment_error(*_card_definitions(factory, card)):
             return _card_read_error(
                 placement_id=placement_id,
                 card_id=card.id,
@@ -850,7 +943,10 @@ async def _read_scalar_metric_card(
                 card_id=card.id,
                 as_of=as_of,
                 result=ScalarMetricResult(
-                    value=aggregate.value, count=aggregate.count, window=window
+                    value=aggregate.value,
+                    count=aggregate.count,
+                    window=window,
+                    state=aggregate.state,
                 ),
             )
         return FactoryPageCardRead(
