@@ -1179,7 +1179,9 @@ class CustomWebhookCreate(BaseModel):
             "that leave it out of the payload (e.g. Bitbucket Cloud's "
             "'X-Event-Key'). When set, it is read instead of event_key_expr. "
             "The signature covers only the body, so this value is not "
-            "authenticated. Not available with 'teams_hmac_sha256'."
+            "authenticated: a delivery whose value has characters other than "
+            "letters, digits and '. : _ / -' is ignored. Must differ from "
+            "signature_header. Not available with 'teams_hmac_sha256'."
         ),
     )
     signature_header: str = Field(

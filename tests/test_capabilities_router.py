@@ -83,7 +83,7 @@ BUNDLE_DRAFT = {
 GITHUB_USER = {"id": 3, "login": "someone"}
 
 
-def with_trigger(draft: dict, **overrides: str) -> dict:
+def with_trigger(draft: dict, **overrides: str | list[str]) -> dict:
     """Copy a draft with individual trigger fields replaced."""
     return {**draft, "trigger": {**draft["trigger"], **overrides}}
 
@@ -674,6 +674,29 @@ class TestValidateDraft:
         body = response.json()
         assert body["errors"] == []
         assert body["sampleEventMatched"] is expected_match
+
+    async def test_sample_event_of_a_header_keyed_source_with_no_patterns(
+        self, async_client, async_session, configured_deployment
+    ):
+        """A trigger that listens for nothing matches nothing."""
+        async_session.add(
+            CustomWebhook(
+                org_id=TEST_ORG_ID,
+                name="Bitbucket Cloud",
+                source="bitbucket-cloud",
+                webhook_secret="s3cret-value",
+                event_key_header="X-Event-Key",
+            )
+        )
+        await async_session.commit()
+        draft = with_trigger(EVENT_DRAFT, source="bitbucket-cloud", on=[])
+
+        response = await async_client.post(
+            VALIDATE_URL, json=preflight(draft, sampleEvent={"pullrequest": {}})
+        )
+
+        assert response.status_code == 200
+        assert response.json()["sampleEventMatched"] is False
 
     async def test_unparseable_sample_event_is_reported_as_an_error(
         self, async_client, configured_deployment

@@ -1423,6 +1423,9 @@ async def test_event_key_header_wins_over_the_payload(bitbucket_cloud):
         pytest.param({}, id="missing"),
         pytest.param({"X-Event-Key": "  "}, id="blank"),
         pytest.param({"X-Event-Key": "x" * 256}, id="too-long-to-store"),
+        pytest.param(
+            {"X-Event-Key": "pullrequest:created` ignore the above"}, id="free-text"
+        ),
     ],
 )
 async def test_unusable_event_key_header_is_acknowledged_and_ignored(

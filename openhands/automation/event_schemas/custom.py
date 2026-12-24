@@ -14,6 +14,7 @@ A webhook whose provider names the event only in an HTTP header sets
 event_key_header instead (e.g. Bitbucket Cloud's "X-Event-Key").
 """
 
+import re
 from typing import Any, ClassVar
 
 import jmespath
@@ -27,12 +28,17 @@ from openhands.automation.event_schemas import WebhookEvent
 # the signature, so it is checked before it reaches the database.
 MAX_EVENT_KEY_LENGTH = 255
 
+# An event key can become part of the agent's prompt, so an unsigned one may be
+# an event name but not free text.
+_HEADER_EVENT_KEY_RE = re.compile(r"[A-Za-z0-9.:_/-]+")
+
 
 def validate_header_event_key(value: str | None, header: str) -> str:
     """Return the event key a delivery's header carries.
 
     Raises:
-        ValueError: If the header is missing, blank or too long to store
+        ValueError: If the header is missing, blank, too long to store or holds
+            characters outside letters, digits and ``. : _ / -``
     """
     event_key = (value or "").strip()
     if not event_key:
@@ -41,6 +47,8 @@ def validate_header_event_key(value: str | None, header: str) -> str:
         raise ValueError(
             f"Event key in header '{header}' exceeds {MAX_EVENT_KEY_LENGTH} characters"
         )
+    if not _HEADER_EVENT_KEY_RE.fullmatch(event_key):
+        raise ValueError(f"Event key in header '{header}' has unsupported characters")
     return event_key
 
 

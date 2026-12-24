@@ -38,7 +38,7 @@ Routes: `POST /api/automation/v1/events/{org_id}/{source}`,
 - `F11.filter-runtime-error`: a filter that raises at evaluation (`glob` on a missing field) counts as no match (200, `matched:0`, a logged warning), and the same automation matches once the field is present.
 - `F11.filter-invalid`: an automation whose `filter` or `subject_key_expr` does not compile is refused with 422 at creation.
 - `F11.nested-key`: `event_key_expr: event.name` reads a nested key, and a numeric key becomes the string `"42"`.
-- `F11.header-key`: with `event_key_header` set, the event key is that request header and `event_key_expr` is not evaluated; a delivery without the header answers 200 `matched:0` without recording the event.
+- `F11.header-key`: with `event_key_header` set, the event key is that request header and `event_key_expr` is not evaluated; a delivery without the header, or whose value has characters other than letters, digits and `. : _ / -`, answers 200 `matched:0` without recording the event. An `event_key_header` equal to `signature_header` (ignoring case) is refused with 422.
 - `F11.dedupe`: with `event_id_header` set, a second delivery with the same id answers `matched:0` and creates no run, a new id matches again; without a delivery-id header every delivery creates a run.
 - `F11.disabled-automation`: a disabled automation is not matched; re-enabled, it is.
 - `F11.builtin-github`: with `AUTOMATION_WEBHOOK_SECRET`, a signed `{payload: <pull_request opened>}` matches `on: pull_request.opened` with a filter, a redelivery with the same `X-GitHub-Delivery` matches nothing, a body without `payload` answers 400, an unsupported GitHub event (`workflow_job`) answers 200 `matched:0`, and the run's `event` is the parsed model with `event_key`.

@@ -419,6 +419,27 @@ async def test_event_key_header_flows_through_the_api(async_client):
     )
     assert invalid.status_code == 422
 
+    # The default signature header, in another case: neither side may move onto
+    # the other.
+    collision = await async_client.patch(
+        webhook_url, json={"event_key_header": "x-signature-256"}
+    )
+    assert collision.status_code == 422
+    collision = await async_client.patch(
+        webhook_url, json={"signature_header": "x-event-key"}
+    )
+    assert collision.status_code == 422
+    collision = await async_client.post(
+        url,
+        json={
+            "name": "Same header",
+            "source": "same-header",
+            "signature_header": "X-Hub-Signature",
+            "event_key_header": "X-Hub-Signature",
+        },
+    )
+    assert collision.status_code == 422
+
     cleared = await async_client.patch(webhook_url, json={"event_key_header": None})
     assert cleared.status_code == 200
     assert cleared.json()["event_key_header"] is None

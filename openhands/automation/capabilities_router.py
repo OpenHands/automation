@@ -292,9 +292,10 @@ async def validate_draft(
                         event_key_expr=delivery.event_key_expr,
                         # A sample is only a body. When the key comes from a
                         # header, assume one the trigger listens for so its
-                        # filter is still tested.
+                        # filter is still tested. An empty `on` listens for
+                        # nothing, and an empty key matches nothing.
                         event_key=(
-                            trigger.event_patterns[0]
+                            next(iter(trigger.event_patterns), "")
                             if delivery.event_key_header
                             else None
                         ),
