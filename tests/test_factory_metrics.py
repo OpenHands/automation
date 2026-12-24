@@ -368,6 +368,7 @@ async def test_factory_page_reads_period_key_uses_latest_period_report(
     factory.spec_metadata = metadata
     await async_session.commit()
 
+    period = datetime.now(UTC).date().isoformat()
     await submit(
         async_client,
         async_session,
@@ -375,7 +376,7 @@ async def test_factory_page_reads_period_key_uses_latest_period_report(
         None,
         value=1,
         key="daily_prs",
-        period="2026-12-17",
+        period=period,
     )
     await submit(
         async_client,
@@ -384,7 +385,7 @@ async def test_factory_page_reads_period_key_uses_latest_period_report(
         None,
         value=2,
         key="daily_prs",
-        period="2026-12-17",
+        period=period,
     )
 
     entry = await read_card(async_client, factory, "daily-prs")
