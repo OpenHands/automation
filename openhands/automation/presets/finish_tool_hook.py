@@ -1,5 +1,5 @@
 """Shared hook config for automation preset conversations."""
-
+import base64
 import os
 import shlex
 import sys
@@ -25,8 +25,14 @@ def _finish_tool_marker_path(script_dir: str) -> str:
 
 
 def _python_hook_command(code: str) -> str:
+    if os.name == "nt":
+        # cmd.exe does not understand POSIX quoting or multi-line arguments.
+        encoded = base64.b64encode(code.encode("utf-8")).decode("ascii")
+        return (
+            f'"{sys.executable}" -c '
+            f"\"import base64;exec(base64.b64decode('{encoded}'))\""
+        )
     return f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
-
 
 def finish_tool_required_hook_config(script_dir: str) -> HookConfig:
     marker_path = _finish_tool_marker_path(script_dir)
