@@ -276,6 +276,31 @@ async def test_a_title_does_not_let_an_option_the_key_cannot_take_through(
     assert await _rows(async_session) == {"queue-depth": {"title": "Queue"}}
 
 
+@pytest.mark.parametrize(
+    ("options", "refused"),
+    [
+        pytest.param({"chart": "bars"}, True, id="bars-without-group-by"),
+        pytest.param({"headline": "last_full_bucket"}, True, id="headline-no-group-by"),
+        pytest.param(
+            {"chart": "bars", "headline": "last_full_bucket", "group_by": "day"},
+            False,
+            id="with-group-by",
+        ),
+    ],
+)
+async def test_an_option_that_needs_buckets_needs_a_group_by(
+    async_client, async_session, options, refused
+):
+    page, url = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, [{"card_id": "merged-prs"}], 0)
+
+    response = await async_client.patch(f"{url}/merged-prs", json={"options": options})
+
+    assert response.status_code == (422 if refused else 200), response.text
+    if refused:
+        assert response.json()["detail"][0]["type"] == "view_not_supported"
+
+
 async def test_a_platform_card_can_have_a_title_and_footer(async_client, async_session):
     page, options = _urls(await _factory(async_session))
     await _put_layout(async_client, page, [{"card_id": "platform:runs"}], 0)

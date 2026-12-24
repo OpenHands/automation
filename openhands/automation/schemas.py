@@ -37,6 +37,7 @@ from openhands.automation.outcome_parsers import (
 from openhands.automation.outcome_shapes import (
     MAX_TABLE_ROWS,
     TableColumn,
+    check_href,
     check_table_columns,
 )
 from openhands.automation.outcome_values import (
@@ -1668,6 +1669,25 @@ def _is_none(value: object) -> bool:
 CARD_ID_PATTERN: Final[str] = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
 
 
+FactoryCardSize = Literal["small", "tall", "large", "full"]
+FactoryCardChart = Literal["none", "sparkline", "bars"]
+FactoryCardHeadline = Literal["window_total", "rate", "last", "last_full_bucket"]
+
+
+class FactoryMetricCardLink(BaseModel):
+    """Makes the whole card a link. An https URL or a path starting `/`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        check_href(value, "link.url")
+        return value
+
+
 class FactoryMetricCardDisplay(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1681,26 +1701,26 @@ class FactoryMetricCardDisplay(BaseModel):
     currency: str | None = Field(
         default=None, min_length=3, max_length=3, exclude_if=_is_none
     )
+    footnote: str | None = Field(
+        default=None, min_length=1, max_length=120, exclude_if=_is_none
+    )
+    count_unit: str | None = Field(
+        default=None, min_length=1, max_length=40, exclude_if=_is_none
+    )
 
 
 class FactoryMetricCardDefaultView(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    size: Literal["small", "tall", "large", "full"] | None = Field(
-        default=None, exclude_if=_is_none
-    )
-    chart: Literal["none", "sparkline"] | None = Field(
-        default=None, exclude_if=_is_none
-    )
+    size: FactoryCardSize | None = Field(default=None, exclude_if=_is_none)
+    chart: FactoryCardChart | None = Field(default=None, exclude_if=_is_none)
     window: Literal["24h", "7d", "30d", "all"] | None = Field(
         default=None, exclude_if=_is_none
     )
     group_by: Literal["none", "hour", "day", "week"] | None = Field(
         default=None, exclude_if=_is_none
     )
-    headline: Literal["window_total", "rate", "last"] | None = Field(
-        default=None, exclude_if=_is_none
-    )
+    headline: FactoryCardHeadline | None = Field(default=None, exclude_if=_is_none)
     per: Literal["hour", "day", "week"] | None = Field(
         default=None, exclude_if=_is_none
     )
@@ -1711,6 +1731,22 @@ class FactoryMetricCardDefaultView(BaseModel):
     max_rows: int | None = Field(
         default=None, ge=1, le=MAX_TABLE_ROWS, exclude_if=_is_none
     )
+
+    def bucket_error(self) -> str | None:
+        """Why a chart or last-full-bucket headline has no buckets, if it has none.
+
+        Both are drawn from the points of a time series, which only `group_by`
+        asks for. Only meaningful on a whole view (a declaration's, or one
+        layered over it): a saved option alone does not say which `group_by`
+        it will meet.
+        """
+        if self.group_by not in (None, "none"):
+            return None
+        if self.chart not in (None, "none"):
+            return f"A {self.chart} chart needs group_by to have buckets to draw"
+        if self.headline == "last_full_bucket":
+            return "A last_full_bucket headline needs group_by to have buckets to read"
+        return None
 
 
 class FactorySpecPluginMetadata(BaseModel):
@@ -1820,6 +1856,23 @@ class FactorySpecBaseMetricCardMetadata(BaseModel):
 class FactorySpecScalarMetricCardMetadata(FactorySpecBaseMetricCardMetadata):
     type: Literal["metric"]
     query: FactorySpecMetricCardQueryMetadata
+    link: FactoryMetricCardLink | None = Field(default=None, exclude_if=_is_none)
+    sizes: list[FactoryCardSize] | None = Field(
+        default=None, min_length=1, max_length=4, exclude_if=_is_none
+    )
+
+    @model_validator(mode="after")
+    def check_sizes(self) -> Self:
+        if self.sizes is None:
+            return self
+        if len(set(self.sizes)) != len(self.sizes):
+            raise ValueError("sizes must not repeat a size")
+        size = self.default_view.size if self.default_view else None
+        if size is not None and size not in self.sizes:
+            raise ValueError(
+                f"default_view.size {size!r} is not one of the card's sizes"
+            )
+        return self
 
 
 class FactorySpecTableMetricCardMetadata(FactorySpecBaseMetricCardMetadata):

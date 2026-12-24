@@ -671,6 +671,26 @@ def _view_error(
     return view.unsupported_reason(key, definition)
 
 
+def _declared_view(card: FactorySpecMetricCardMetadata) -> MetricCardDefaultView:
+    if card.default_view is None:
+        return MetricCardDefaultView()
+    return MetricCardDefaultView.model_validate(card.default_view.model_dump())
+
+
+def _whole_view_error(
+    card: FactorySpecMetricCardMetadata,
+    definitions: list[tuple[str, OutcomeKeyDefinition]],
+    view: MetricCardDefaultView,
+) -> str | None:
+    if message := _view_error(card, definitions, view):
+        return message
+    # A table is one snapshot: it has no buckets, and its preflight already
+    # refuses the settings that need them.
+    if isinstance(card, FactorySpecTableMetricCardMetadata):
+        return None
+    return view.bucket_error()
+
+
 def _effective_view(
     card: FactorySpecMetricCardMetadata,
     definitions: list[tuple[str, OutcomeKeyDefinition]],
@@ -685,16 +705,12 @@ def _effective_view(
     declaration and the preview; if that does not fit either, it is an error
     for this card only.
     """
-    declared = (
-        MetricCardDefaultView.model_validate(card.default_view.model_dump())
-        if card.default_view
-        else MetricCardDefaultView()
-    )
+    declared = _declared_view(card)
     view = declared.with_layer(saved).with_layer(preview)
-    if _view_error(card, definitions, view) is None:
+    if _whole_view_error(card, definitions, view) is None:
         return view
     view = declared.with_layer(preview)
-    if message := _view_error(card, definitions, view):
+    if message := _whole_view_error(card, definitions, view):
         return CardReadError(code="view_not_supported", message=message)
     return view
 
@@ -716,7 +732,15 @@ def saved_view_error(
         for query in metric_card_queries(card)
     ):
         return None
-    return _view_error(card, _card_definitions(factory, card), view)
+    if message := _view_error(card, _card_definitions(factory, card), view):
+        return message
+    if isinstance(card, FactorySpecTableMetricCardMetadata):
+        return None
+    if card.sizes is not None and view.size is not None and view.size not in card.sizes:
+        return f"Card {card_id!r} takes only the sizes {', '.join(card.sizes)}"
+    if view.model_fields_set & {"chart", "headline", "group_by"}:
+        return _declared_view(card).with_layer(view).bucket_error()
+    return None
 
 
 async def _saved_placement_views(
