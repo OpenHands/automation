@@ -39,7 +39,11 @@ class ConversationOutcome(Enum):
 
 
 async def _request(
-    method: str, run: AutomationRun, conversation_id: str
+    method: str,
+    run: AutomationRun,
+    conversation_id: str,
+    path: str = "",
+    params: dict[str, str] | None = None,
 ) -> httpx.Response | None:
     """Call the local agent server; None when it does not answer."""
     backend = get_backend(run)
@@ -53,7 +57,8 @@ async def _request(
             ctx = await backend.get_execution_context(client)
             return await client.request(
                 method,
-                f"{ctx.agent_url.rstrip('/')}/api/conversations/{conversation_id}",
+                f"{ctx.agent_url.rstrip('/')}/api/conversations/{conversation_id}{path}",
+                params=params,
                 headers={"X-Session-API-Key": ctx.session_key},
             )
     except httpx.HTTPError as exc:
@@ -85,8 +90,10 @@ async def check_run_conversation(
 ) -> ConversationOutcome:
     """Tell whether a person or the agent used the conversation since ``cutoff``.
 
-    A conversation can go on in Canvas long after the run that opened it. The
-    agent server moves ``updated_at`` with each conversation event.
+    A conversation can go on in Canvas long after the run that opened it. A
+    recent ``updated_at`` proves that, but an old one proves nothing: a Docker
+    conversation's container holds the new value until it stops, and a crash
+    loses it. So the stored events decide. Neither read starts a container.
     """
     response = await _request("GET", run, conversation_id)
     if response is None:
@@ -103,7 +110,25 @@ async def check_run_conversation(
         return _refused("GET", run, conversation_id, f"unexpected answer: {exc!r}")
     if running or updated_at >= cutoff:
         return ConversationOutcome.ACTIVE
-    return ConversationOutcome.IDLE
+
+    response = await _request(
+        "GET",
+        run,
+        conversation_id,
+        "/events/search",
+        {"limit": "1", "timestamp__gte": cutoff.isoformat()},
+    )
+    if response is None:
+        return ConversationOutcome.UNREACHABLE
+    if response.status_code == httpx.codes.NOT_FOUND:
+        return ConversationOutcome.IDLE
+    if not response.is_success:
+        return _refused("GET", run, conversation_id, f"HTTP {response.status_code}")
+    try:
+        recent_events = response.json()["items"]
+    except (ValueError, KeyError, TypeError) as exc:
+        return _refused("GET", run, conversation_id, f"unexpected answer: {exc!r}")
+    return ConversationOutcome.ACTIVE if recent_events else ConversationOutcome.IDLE
 
 
 async def delete_run_conversation(

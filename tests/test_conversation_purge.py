@@ -3,7 +3,7 @@
 import asyncio
 import uuid
 from collections.abc import AsyncGenerator, Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +75,8 @@ class FakeAgentServer:
             "execution_status": "finished",
             "updated_at": (utcnow() - OLD).isoformat(),
         }
+        self.events_status = 200
+        self.events: Any = {"items": [], "next_page_id": None}
         self.on_delete: Callable[[], None] | None = None
         self.requests: list[httpx.Request] = []
 
@@ -82,6 +84,8 @@ class FakeAgentServer:
         self.requests.append(request)
         if self.error is not None and self.error_on in (None, request.method):
             raise self.error
+        if request.url.path.endswith("/events/search"):
+            return httpx.Response(self.events_status, json=self.events)
         if request.method == "GET":
             return httpx.Response(self.get_status, json=self.info)
         assert request.method == "DELETE"
@@ -180,9 +184,12 @@ async def test_expired_run_loses_its_conversation_and_workspace(
     assert not path.exists()
     # The conversation goes first, so a failure can still be retried.
     assert seen == [True]
-    assert [request.method for request in agent_server.requests] == ["GET", "DELETE"]
+    url = f"{AGENT_SERVER}/api/conversations/{conversation_id}"
+    assert [
+        (request.method, str(request.url.copy_with(query=None)))
+        for request in agent_server.requests
+    ] == [("GET", url), ("GET", f"{url}/events/search"), ("DELETE", url)]
     for request in agent_server.requests:
-        assert str(request.url) == f"{AGENT_SERVER}/api/conversations/{conversation_id}"
         assert request.headers["X-Session-API-Key"] == SESSION_KEY
 
 
@@ -245,6 +252,35 @@ async def test_conversation_in_use_keeps_everything(
     assert (await purge(deferred_last_cycle=deferred)).deleted == 1
     assert not path.exists()
     assert agent_server.deleted == ([] if subject_key else [conversation_id])
+
+
+async def test_recent_event_outweighs_an_old_updated_at(agent_server, add_run, purge):
+    """A Docker conversation's updated_at is stale while its container runs."""
+    agent_server.events = {"items": [{"kind": "MessageEvent"}], "next_page_id": None}
+    _, path = await add_run(conversation_id=_conversation())
+
+    result = await purge()
+
+    assert (result.deleted, result.errors) == (0, 0)
+    assert path.exists()
+    assert agent_server.deleted == []
+    since = datetime.fromisoformat(
+        agent_server.requests[-1].url.params["timestamp__gte"]
+    )
+    age = (utcnow() - since).total_seconds()
+    assert RETENTION <= age < RETENTION + 60
+
+
+@pytest.mark.parametrize(("status", "events"), [(500, {}), (200, {}), (200, [])])
+async def test_unreadable_events_never_delete(
+    agent_server, add_run, purge, status, events
+):
+    agent_server.events_status, agent_server.events = status, events
+    _, path = await add_run(conversation_id=_conversation())
+
+    assert (await purge()).errors == 1
+    assert path.exists()
+    assert agent_server.deleted == []
 
 
 async def test_active_subject_keeps_its_conversation(agent_server, add_run, purge):
