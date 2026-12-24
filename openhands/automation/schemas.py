@@ -1741,7 +1741,7 @@ class FactorySpecAutomationMetadata(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
-class FactorySpecAggregateMetricCardQueryMetadata(BaseModel):
+class AggregateMetricCardQuery(BaseModel):
     """One aggregation of one outcome key: a plain metric, or a ratio operand."""
 
     model_config = ConfigDict(extra="forbid")
@@ -1763,24 +1763,23 @@ class FactorySpecAggregateMetricCardQueryMetadata(BaseModel):
         return validate_outcome_stream_name(value) if value is not None else None
 
 
-class FactorySpecRatioMetricCardQueryMetadata(BaseModel):
+class RatioMetricCardQuery(BaseModel):
     """`numerator / denominator`, each read as its own aggregation."""
 
     model_config = ConfigDict(extra="forbid")
 
     operation: Literal["ratio"]
-    numerator: FactorySpecAggregateMetricCardQueryMetadata
-    denominator: FactorySpecAggregateMetricCardQueryMetadata
+    numerator: AggregateMetricCardQuery
+    denominator: AggregateMetricCardQuery
 
 
-FactorySpecMetricCardQueryMetadata = Annotated[
-    FactorySpecAggregateMetricCardQueryMetadata
-    | FactorySpecRatioMetricCardQueryMetadata,
+MetricCardQuery = Annotated[
+    AggregateMetricCardQuery | RatioMetricCardQuery,
     Field(discriminator="operation"),
 ]
 
 
-class FactorySpecTableMetricCardQueryMetadata(BaseModel):
+class TableMetricCardQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     key: str = Field(..., min_length=1, max_length=100)
@@ -1802,7 +1801,7 @@ class FactorySpecTableMetricCardQueryMetadata(BaseModel):
         return validate_outcome_stream_name(value) if value is not None else None
 
 
-class FactorySpecBaseMetricCardMetadata(BaseModel):
+class BaseMetricCard(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(..., min_length=1, max_length=64, pattern=CARD_ID_PATTERN)
@@ -1822,28 +1821,28 @@ class FactorySpecBaseMetricCardMetadata(BaseModel):
         return stripped
 
 
-class FactorySpecScalarMetricCardMetadata(FactorySpecBaseMetricCardMetadata):
+class ScalarMetricCard(BaseMetricCard):
     type: Literal["metric"]
-    query: FactorySpecMetricCardQueryMetadata
+    query: MetricCardQuery
 
 
-class FactorySpecTableMetricCardMetadata(FactorySpecBaseMetricCardMetadata):
+class TableMetricCard(BaseMetricCard):
     type: Literal["table"]
-    query: FactorySpecTableMetricCardQueryMetadata
+    query: TableMetricCardQuery
 
 
-FactorySpecMetricCardMetadata = Annotated[
-    FactorySpecScalarMetricCardMetadata | FactorySpecTableMetricCardMetadata,
+MetricCard = Annotated[
+    ScalarMetricCard | TableMetricCard,
     Field(discriminator="type"),
 ]
 
 
-class FactorySpecMetricsMetadata(BaseModel):
+class FactoryMetrics(BaseModel):
     """The cards a factory declares, as written in its manifest and as stored."""
 
     model_config = ConfigDict(extra="forbid")
 
-    cards: list[FactorySpecMetricCardMetadata] = Field(default_factory=list)
+    cards: list[MetricCard] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def check_card_ids(self) -> Self:
@@ -1869,7 +1868,7 @@ class FactorySpecMetadata(BaseModel):
     inputs: dict[str, Any] = Field(default_factory=dict)
     manifest: dict[str, Any]
     automations: list[FactorySpecAutomationMetadata] = Field(default_factory=list)
-    metrics: FactorySpecMetricsMetadata | None = Field(
+    metrics: FactoryMetrics | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
@@ -1888,11 +1887,11 @@ class FactoryUnreadableMetricCard(BaseModel):
     error: str = Field(..., description="Why the stored card does not load.")
 
 
-StoredMetricCard = FactorySpecMetricCardMetadata | FactoryUnreadableMetricCard
+StoredMetricCard = MetricCard | FactoryUnreadableMetricCard
 
-_METRIC_CARD_ADAPTER: TypeAdapter[
-    FactorySpecScalarMetricCardMetadata | FactorySpecTableMetricCardMetadata
-] = TypeAdapter(FactorySpecMetricCardMetadata)
+_METRIC_CARD_ADAPTER: TypeAdapter[ScalarMetricCard | TableMetricCard] = TypeAdapter(
+    MetricCard
+)
 # Union tags pydantic puts in an error's location: the card type and the query
 # operation. They name no field, so a message leaves them out.
 _CARD_UNION_TAGS: Final[frozenset[str]] = frozenset(
@@ -1945,7 +1944,7 @@ def stored_metric_cards(spec_metadata: dict[str, Any] | None) -> list[StoredMetr
     if raw is None:
         return []
     try:
-        return list(FactorySpecMetricsMetadata.model_validate(raw).cards)
+        return list(FactoryMetrics.model_validate(raw).cards)
     except ValidationError:
         pass
     raw_cards = raw.get("cards") if isinstance(raw, dict) else None

@@ -26,7 +26,7 @@ from openhands.automation.models import (
 )
 from openhands.automation.schemas import (
     FactoryMetricCardDefaultView,
-    FactorySpecMetricsMetadata,
+    FactoryMetrics,
 )
 from openhands.automation.utils.kv import create_kv_token
 from tests.test_outcome_api import make_automation, outcome_auth  # noqa: F401
@@ -2936,7 +2936,7 @@ def test_a_manifest_card_is_stored_as_declared():
             "default_view": {"max_rows": 5},
         },
     ]
-    metrics = FactorySpecMetricsMetadata.model_validate({"cards": cards})
+    metrics = FactoryMetrics.model_validate({"cards": cards})
     assert metrics.model_dump(mode="json") == {"cards": cards}
 
 
@@ -2950,7 +2950,7 @@ def test_a_manifest_card_is_stored_as_declared():
 )
 def test_a_card_over_a_limit_is_refused(card):
     with pytest.raises(ValidationError):
-        FactorySpecMetricsMetadata.model_validate(
+        FactoryMetrics.model_validate(
             {"cards": [{"id": "a", "type": "metric", "title": "A", **card}]}
         )
 
@@ -2958,6 +2958,6 @@ def test_a_card_over_a_limit_is_refused(card):
 def test_duplicate_card_ids_are_refused():
     card = {"type": "metric", "title": "A", "query": {"key": "k", "operation": "sum"}}
     with pytest.raises(ValidationError, match="Duplicate metric card id"):
-        FactorySpecMetricsMetadata.model_validate(
+        FactoryMetrics.model_validate(
             {"cards": [{"id": "a", **card}, {"id": "a", **card}]}
         )

@@ -127,10 +127,10 @@ from openhands.automation.schemas import (
     CreateAutomationRequest,
     EventTrigger,
     Factory,
+    FactoryMetrics,
     FactorySpecAutomationMetadata,
     FactorySpecAutomationPluginMetadata,
     FactorySpecMetadata,
-    FactorySpecMetricsMetadata,
     FactorySpecPluginMetadata,
     RunCompleteRequest,
     RunPhaseRequest,
@@ -668,7 +668,7 @@ async def _factory_spec_install_response(
 
 def _factory_metrics_metadata(
     preflight: FactorySpecPreflightResponse,
-) -> FactorySpecMetricsMetadata | None:
+) -> FactoryMetrics | None:
     assert preflight.factory is not None
     return preflight.factory.manifest.metrics
 
