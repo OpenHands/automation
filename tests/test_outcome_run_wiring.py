@@ -12,6 +12,7 @@ from openhands.automation.preset_router import (
     _generate_tarball,
 )
 from openhands.automation.presets.outcome_prompt import (
+    conversation_secret_env,
     outcome_context_section,
     outcome_secret_env,
 )
@@ -85,3 +86,41 @@ def test_each_conversation_preset_bundles_shared_prompt_helper():
         with tarfile.open(fileobj=io.BytesIO(tarball), mode="r:gz") as tar:
             assert "outcome_prompt.py" in tar.getnames()
     assert "outcome_prompt.py" in _load_plugin_spec_preset_files()
+
+
+def test_worker_context_contains_only_current_run_tags():
+    env = {
+        "AUTOMATION_ID": "automation-1",
+        "AUTOMATION_NAME": 'Build "🏗️"' * 40,
+        "AUTOMATION_RUN_ID": "run-1",
+        "AUTOMATION_CONVERSATION_TAGS": '{"automationrunid":"stale"}',
+        "AUTOMATION_EVENT_PAYLOAD": '{"automationrunid":"event"}',
+        "AUTOMATION_USER_ID": "owner",
+        "AUTOMATION_KV_TOKEN": "private",
+    }
+    context = conversation_secret_env(env)
+    assert set(context) == {"AUTOMATION_CONVERSATION_TAGS"}
+    assert json.loads(context["AUTOMATION_CONVERSATION_TAGS"]) == {
+        "automationtrigger": "automation",
+        "automationrunid": "run-1",
+        "automationid": "automation-1",
+        "automationname": env["AUTOMATION_NAME"][:256],
+    }
+    assert outcome_context_section(env) is None
+    del env["AUTOMATION_RUN_ID"]
+    assert conversation_secret_env(env) == {}
+
+
+def test_worker_context_preserves_outcome_credentials_across_runs():
+    env = {
+        "AUTOMATION_OUTCOME_URL": "https://api.example/v1/outcomes",
+        "AUTOMATION_OUTCOME_TOKEN": "outcome-only",
+    }
+    assert conversation_secret_env(env) == env
+    for run_id in ("first", "second"):
+        context = conversation_secret_env({**env, "AUTOMATION_RUN_ID": run_id})
+        assert json.loads(context.pop("AUTOMATION_CONVERSATION_TAGS")) == {
+            "automationtrigger": "automation",
+            "automationrunid": run_id,
+        }
+        assert context == env
