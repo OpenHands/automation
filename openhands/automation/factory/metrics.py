@@ -11,7 +11,7 @@ from collections.abc import Iterable
 from contextlib import suppress
 from dataclasses import asdict
 from datetime import datetime, timedelta
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
@@ -50,6 +50,7 @@ from openhands.automation.outcome_timeseries import (
     MAX_TIME_SERIES_POINTS,
     BucketState,
     TimeSeriesGroupBy,
+    bucket_floor,
     cap_bucket_since,
     fill_events_points,
     fill_periods_points,
@@ -260,11 +261,38 @@ class MetricWindow(BaseModel):
     until: UtcDatetime
 
 
+RateUnit = Literal["hour", "day", "week"]
+
+
+class RateResult(BaseModel):
+    """A rate headline: the total of the whole buckets that ended in the window,
+    divided by their length in the `per` unit. The open bucket is not counted.
+
+    `since` to `until` is what was counted: `buckets` whole `bucket`s, so a
+    canvas can say "last 7 full days" without doing any maths. `reported` of
+    `expected` buckets, only for a key reported by period, say how many have a
+    report. A missing one counts as zero. `value` is null only when no fact falls
+    in the counted buckets ("no data"), never 0. `projected` is true when the
+    unit is longer than what was counted ("per week" over a day).
+    """
+
+    value: float | None
+    per: RateUnit
+    bucket: RateUnit
+    buckets: int
+    since: UtcDatetime
+    until: UtcDatetime
+    projected: bool
+    reported: int | None = None
+    expected: int | None = None
+
+
 class ScalarMetricResult(BaseModel):
     type: Literal["scalar"] = "scalar"
     value: float | int | None
     count: int
     window: MetricWindow
+    rate: RateResult | None = None
 
 
 class TimeSeriesMetricPoint(BaseModel):
@@ -286,6 +314,7 @@ class TimeSeriesMetricResult(BaseModel):
     # Ratio cards only: the ratio of the totals over the window. Summing or
     # averaging the bucket ratios does not give it back.
     window_value: float | None = None
+    rate: RateResult | None = None
 
 
 class TableMetricResult(BaseModel):
@@ -659,8 +688,8 @@ def _view_error(
 ) -> str | None:
     """Why `view` does not fit the card's keys.
 
-    A ratio ignores `rate_of` and the rate headline, but both of its operands
-    are bucketed by `group_by`, so each must be able to take it.
+    A ratio has no rate headline (`rate_view_error` refuses it), but both of its
+    operands are bucketed by `group_by`, so each must be able to take it.
     """
     if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
         for key, definition in definitions:
@@ -669,6 +698,105 @@ def _view_error(
         return None
     [(key, definition)] = definitions
     return view.unsupported_reason(key, definition)
+
+
+_UNIT_HOURS: dict[str, int] = {"hour": 1, "day": 24, "week": 24 * 7}
+
+
+def rate_view_error(
+    card: FactorySpecMetricCardMetadata,
+    definitions: list[tuple[str, OutcomeKeyDefinition]],
+    view: FactoryMetricCardDefaultView,
+    window: str | None,
+) -> str | None:
+    """Why the rate settings of a whole view cannot be read for this card.
+
+    `window` is the window the card will read, `None` when it follows a page
+    whose window is not known yet.
+    """
+    if message := view.rate_error(window):
+        return message
+    if view.headline != "rate":
+        return None
+    if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
+        return "A ratio card has no rate headline: it is already a ratio of totals"
+    [(key, definition)] = definitions
+    if definition.kind == "level":
+        return f"A rate headline does not apply to outcome key {key!r}, a level"
+    if definition.grain == "month":
+        return (
+            f"A rate headline does not apply to outcome key {key!r}, reported by month"
+        )
+    if view.rate_of not in (None, "sum", "count"):
+        return f"rate_of must be sum or count, not {view.rate_of}"
+    return _operation_error(key, definition, view.rate_of or "sum")
+
+
+async def _read_rate(
+    *,
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    card: FactorySpecScalarMetricCardMetadata,
+    view: MetricCardDefaultView,
+    window: MetricWindow,
+) -> RateResult:
+    """The rate headline of a card whose view passed `rate_view_error`.
+
+    A key reported by period is read in its own whole periods. Any other key is
+    read in whole hours over 24h and whole days over longer windows. The window
+    is cut back to the last whole bucket, so the open one is never counted.
+    """
+    assert window.since is not None and view.per is not None
+    assert not isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata)
+    definition = OutcomeKeyDefinition.model_validate(
+        factory.outcome_keys[card.query.key]
+    )
+    bucket: RateUnit
+    if definition.reporting == "periods":
+        # rate_view_error refused a month grain.
+        bucket = cast(RateUnit, definition.grain)
+    else:
+        bucket = "hour" if window.until - window.since <= timedelta(hours=24) else "day"
+    bucket_hours = _UNIT_HOURS[bucket]
+    window_hours = int((window.until - window.since).total_seconds() // 3600)
+    buckets = max(1, window_hours // bucket_hours)
+    until = bucket_floor(window.until, bucket)
+    since = until - timedelta(hours=buckets * bucket_hours)
+    conditions = _fact_conditions(
+        user, factory.id, key=card.query.key, since=since, until=until
+    )
+    total = await aggregate_total(
+        session,
+        conditions,
+        view.rate_of or "sum",
+        definition.reporting,
+        card.query.stream_name,
+    )
+    reported = expected = None
+    if definition.reporting == "periods":
+        reported = sum(
+            (
+                await reported_periods(
+                    session, conditions, bucket, card.query.stream_name
+                )
+            ).values()
+        )
+        expected = buckets
+    counted_hours = buckets * bucket_hours
+    return RateResult(
+        value=None
+        if total.count == 0
+        else float(total.value or 0) * _UNIT_HOURS[view.per] / counted_hours,
+        per=view.per,
+        bucket=bucket,
+        buckets=buckets,
+        since=since,
+        until=until,
+        projected=_UNIT_HOURS[view.per] > counted_hours,
+        reported=reported,
+        expected=expected,
+    )
 
 
 def _declared_view(card: FactorySpecMetricCardMetadata) -> MetricCardDefaultView:
@@ -681,6 +809,7 @@ def _whole_view_error(
     card: FactorySpecMetricCardMetadata,
     definitions: list[tuple[str, OutcomeKeyDefinition]],
     view: MetricCardDefaultView,
+    page_window: str | None = None,
 ) -> str | None:
     if message := _view_error(card, definitions, view):
         return message
@@ -688,7 +817,9 @@ def _whole_view_error(
     # refuses the settings that need them.
     if isinstance(card, FactorySpecTableMetricCardMetadata):
         return None
-    return view.bucket_error()
+    if message := view.bucket_error():
+        return message
+    return rate_view_error(card, definitions, view, view.window or page_window)
 
 
 def _effective_view(
@@ -696,6 +827,7 @@ def _effective_view(
     definitions: list[tuple[str, OutcomeKeyDefinition]],
     saved: MetricCardDefaultView | None,
     preview: MetricCardDefaultView | None,
+    page_window: str | None = None,
 ) -> MetricCardDefaultView | CardReadError:
     """Declaration default, then the saved placement, then the preview.
 
@@ -707,10 +839,10 @@ def _effective_view(
     """
     declared = _declared_view(card)
     view = declared.with_layer(saved).with_layer(preview)
-    if _whole_view_error(card, definitions, view) is None:
+    if _whole_view_error(card, definitions, view, page_window) is None:
         return view
     view = declared.with_layer(preview)
-    if message := _whole_view_error(card, definitions, view):
+    if message := _whole_view_error(card, definitions, view, page_window):
         return CardReadError(code="view_not_supported", message=message)
     return view
 
@@ -738,8 +870,15 @@ def saved_view_error(
         return None
     if card.sizes is not None and view.size is not None and view.size not in card.sizes:
         return f"Card {card_id!r} takes only the sizes {', '.join(card.sizes)}"
-    if view.model_fields_set & {"chart", "headline", "group_by"}:
-        return _declared_view(card).with_layer(view).bucket_error()
+    whole = _declared_view(card).with_layer(view)
+    if view.model_fields_set & {"chart", "headline", "group_by"} and (
+        message := whole.bucket_error()
+    ):
+        return message
+    if view.model_fields_set & {"headline", "per", "rate_of", "window"}:
+        return rate_view_error(
+            card, _card_definitions(factory, card), whole, whole.window
+        )
     return None
 
 
@@ -1063,7 +1202,9 @@ async def _read_metric_card(
     as_of = utcnow()
     if error := _outcome_key_read_error(factory, card, placement_id, as_of):
         return error
-    view = _effective_view(card, _card_definitions(factory, card), saved, preview)
+    view = _effective_view(
+        card, _card_definitions(factory, card), saved, preview, page_window
+    )
     if isinstance(view, CardReadError):
         return FactoryPageCardRead(
             placement_id=placement_id, card_id=card.id, as_of=as_of, error=view
@@ -1081,7 +1222,7 @@ async def _read_metric_card(
             as_of=as_of,
             view=view,
         )
-    return await _read_scalar_metric_card(
+    entry = await _read_scalar_metric_card(
         session=session,
         user=user,
         factory=factory,
@@ -1091,6 +1232,20 @@ async def _read_metric_card(
         as_of=as_of,
         view=view,
     )
+    if (
+        view.headline == "rate"
+        and entry.result is not None
+        and not isinstance(entry.result, TableMetricResult)
+    ):
+        entry.result.rate = await _read_rate(
+            session=session,
+            user=user,
+            factory=factory,
+            card=card,
+            view=view,
+            window=window,
+        )
+    return entry
 
 
 async def _get_org_factory(

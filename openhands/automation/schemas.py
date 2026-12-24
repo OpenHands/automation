@@ -1748,6 +1748,22 @@ class FactoryMetricCardDefaultView(BaseModel):
             return "A last_full_bucket headline needs group_by to have buckets to read"
         return None
 
+    def rate_error(self, window: str | None) -> str | None:
+        """Why the rate settings of a whole view cannot be read, if they cannot.
+
+        `window` is the window the card will read: its own, else the page's.
+        Only meaningful on a whole view, like `bucket_error`.
+        """
+        if self.headline != "rate":
+            if self.per is not None or self.rate_of is not None:
+                return "per and rate_of apply only to a rate headline"
+            return None
+        if self.per is None:
+            return "A rate headline needs per, the unit to count in"
+        if window == "all":
+            return "A rate headline has no window length over all, so it needs a window"
+        return None
+
 
 class FactorySpecPluginMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")

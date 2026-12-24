@@ -31,6 +31,7 @@ from pydantic import (
 
 from openhands.automation.factory.metrics import (
     outcome_declarations_for_manifest,
+    rate_view_error,
     ratio_alignment_error,
 )
 from openhands.automation.outcome_values import OutcomeAggregation, check_aggregation
@@ -957,6 +958,38 @@ def _metric_card_bucket_errors(
     ]
 
 
+def _metric_card_rate_errors(
+    card: FactorySpecScalarMetricCardMetadata,
+    index: int,
+    definition: dict[str, Any] | None,
+) -> list[FactorySpecPreflightError]:
+    """A rate settings the read could not honour: `definition` is the card's key,
+    `None` for a ratio or a key that is not declared (reported elsewhere)."""
+    view = card.default_view
+    if view is None:
+        return []
+    definitions: list[tuple[str, OutcomeKeyDefinition]] = []
+    if not isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
+        if definition is None:
+            return []
+        definitions = [
+            (card.query.key, OutcomeKeyDefinition.model_validate(definition))
+        ]
+    if not (message := rate_view_error(card, definitions, view, view.window)):
+        return []
+    return [
+        FactorySpecPreflightError(
+            code="metric_card_view_unsupported",
+            location=f"factory.metrics.cards.{index}.default_view.headline",
+            message=f"Metric card `{card.id}` is invalid: {message}.",
+            hint=(
+                "Use headline `rate` with `per` on a flow key, over a window "
+                "other than `all`, or remove per and rate_of."
+            ),
+        )
+    ]
+
+
 def _metric_card_view_errors(
     card: FactorySpecScalarMetricCardMetadata | FactorySpecTableMetricCardMetadata,
     index: int,
@@ -1117,8 +1150,11 @@ def _factory_metrics_reference_errors(
         location = f"factory.metrics.cards.{index}.query"
         if isinstance(card, FactorySpecScalarMetricCardMetadata):
             if not isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
-                validate_aggregate(card.id, card.query, location)
+                errors += _metric_card_rate_errors(
+                    card, index, validate_aggregate(card.id, card.query, location)
+                )
                 continue
+            errors += _metric_card_rate_errors(card, index, None)
             operands = {}
             for role in ("numerator", "denominator"):
                 operand = getattr(card.query, role)

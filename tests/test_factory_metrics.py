@@ -2367,7 +2367,9 @@ async def test_a_later_layer_can_replace_a_declared_field_that_does_not_fit(
 ):
     factory = windowed_world
     # `last` does not apply to a flow, so the declared view alone does not fit.
-    declare_default_view(factory, "merged-prs", rate_of="last")
+    declare_default_view(
+        factory, "merged-prs", headline="rate", per="day", rate_of="last"
+    )
     await async_session.commit()
     if saved is not None:
         await save_placements(
@@ -3169,3 +3171,433 @@ def test_a_card_view_takes_every_chart_and_headline_the_canvas_draws():
     for field, value in (("chart", "area"), ("headline", "latest")):
         with pytest.raises(ValidationError):
             FactoryMetricCardDefaultView.model_validate({field: value})
+
+
+def _add_rate_card(factory, *, card_id: str, key: str, operation="sum", **view):
+    metadata = dict(factory.spec_metadata)
+    metrics = dict(metadata["metrics"])
+    metrics["cards"] = [
+        *metrics["cards"],
+        {
+            "id": card_id,
+            "type": "metric",
+            "title": card_id,
+            "query": {"key": key, "stream_name": "code-review", "operation": operation},
+            "default_view": view,
+        },
+    ]
+    factory.spec_metadata = {**metadata, "metrics": metrics}
+
+
+async def _rate_world(async_session, metric_world):
+    """7 full days (Dec 9 to 15) with 183 merged PRs, an open day, and a day before."""
+    factory, automation, _run, _token = metric_world
+    day = datetime(2026, 12, 9, 12, tzinfo=UTC)
+    amounts = [26, 26, 26, 26, 26, 26, 27]
+    async_session.add_all(
+        [
+            _fact(factory, automation, "merged_prs", day + timedelta(days=n), amount)
+            for n, amount in enumerate(amounts)
+        ]
+        + [
+            _fact(
+                factory, automation, "merged_prs", FROZEN_NOW - timedelta(hours=5), 50
+            ),
+            _fact(
+                factory,
+                automation,
+                "merged_prs",
+                datetime(2026, 12, 8, 12, tzinfo=UTC),
+                99,
+            ),
+        ]
+    )
+    return factory, automation
+
+
+@pytest.mark.parametrize(
+    ("per", "value"),
+    [
+        pytest.param("hour", 183 / 168, id="per-hour"),
+        pytest.param("day", 183 / 7, id="per-day"),
+        pytest.param("week", 183.0, id="per-week"),
+    ],
+)
+async def test_a_rate_headline_is_the_total_of_the_last_full_days_over_their_length(
+    async_client, async_session, metric_world, frozen_now, per, value
+):
+    factory, _automation = await _rate_world(async_session, metric_world)
+    _add_rate_card(factory, card_id="rate", key="merged_prs", headline="rate", per=per)
+    await async_session.commit()
+
+    result = (await read_card_with_window(async_client, factory, "rate"))["result"]
+
+    assert result["rate"]["value"] == pytest.approx(value)
+    assert result["rate"] | {"value": None} == {
+        "value": None,
+        "per": per,
+        "bucket": "day",
+        "buckets": 7,
+        "since": "2026-12-09T00:00:00Z",
+        "until": "2026-12-16T00:00:00Z",
+        "projected": False,
+        "reported": None,
+        "expected": None,
+    }
+    assert round(183 / 7, 1) == 26.1
+
+
+async def test_a_rate_leaves_the_headline_total_and_the_open_day_apart(
+    async_client, async_session, metric_world, frozen_now
+):
+    factory, _automation = await _rate_world(async_session, metric_world)
+    _add_rate_card(
+        factory, card_id="rate", key="merged_prs", headline="rate", per="day"
+    )
+    _add_rate_card(factory, card_id="total", key="merged_prs")
+    await async_session.commit()
+
+    read = await read_cards(
+        async_client, factory, "7d", [{"card_id": "rate"}, {"card_id": "total"}]
+    )
+
+    assert read["total"]["result"].get("rate") is None
+    # The window total starts mid-day and counts the open day so far.
+    assert read["total"]["result"]["value"] == 207
+    assert read["rate"]["result"]["value"] == 207
+    assert read["rate"]["result"]["rate"]["value"] == pytest.approx(183 / 7)
+
+
+async def test_a_rate_with_a_series_keeps_the_chart_and_adds_the_rate(
+    async_client, async_session, metric_world, frozen_now
+):
+    factory, _automation = await _rate_world(async_session, metric_world)
+    _add_rate_card(
+        factory,
+        card_id="rate",
+        key="merged_prs",
+        headline="rate",
+        per="day",
+        chart="bars",
+        group_by="day",
+    )
+    await async_session.commit()
+
+    result = (await read_card_with_window(async_client, factory, "rate"))["result"]
+
+    assert result["type"] == "time_series"
+    assert len(result["points"]) == 8
+    assert result["points"][-1]["state"] == "partial"
+    assert result["rate"]["value"] == pytest.approx(183 / 7)
+
+
+async def test_an_hourly_rate_counts_the_last_24_whole_hours(
+    async_client, async_session, metric_world, frozen_now
+):
+    factory, automation, _run, _token = metric_world
+    hour = FROZEN_NOW.replace(minute=0)
+    async_session.add_all(
+        [
+            _fact(factory, automation, "merged_prs", hour - timedelta(hours=3), 24),
+            _fact(factory, automation, "merged_prs", hour - timedelta(hours=1), 24),
+            _fact(factory, automation, "merged_prs", hour + timedelta(minutes=5), 90),
+            _fact(factory, automation, "merged_prs", hour - timedelta(hours=25), 90),
+        ]
+    )
+    _add_rate_card(
+        factory,
+        card_id="rate",
+        key="merged_prs",
+        headline="rate",
+        per="hour",
+        group_by="hour",
+    )
+    await async_session.commit()
+
+    rate = (await read_card_with_window(async_client, factory, "rate", "24h"))[
+        "result"
+    ]["rate"]
+
+    assert rate["value"] == 2
+    assert (rate["bucket"], rate["buckets"]) == ("hour", 24)
+    assert rate["until"] == "2026-12-16T15:00:00Z"
+    assert rate["since"] == "2026-12-15T15:00:00Z"
+
+
+async def test_a_rate_unit_longer_than_the_window_projects_the_rate(
+    async_client, async_session, metric_world, frozen_now
+):
+    factory, automation, _run, _token = metric_world
+    hour = FROZEN_NOW.replace(minute=0)
+    async_session.add(
+        _fact(factory, automation, "merged_prs", hour - timedelta(hours=2), 24)
+    )
+    _add_rate_card(
+        factory, card_id="rate", key="merged_prs", headline="rate", per="week"
+    )
+    await async_session.commit()
+
+    rate = (await read_card_with_window(async_client, factory, "rate", "24h"))[
+        "result"
+    ]["rate"]
+
+    assert rate["value"] == 24 * 7
+    assert rate["projected"] is True
+
+
+async def test_a_rate_over_a_daily_key_counts_a_missing_day_as_zero(
+    async_client, async_session, metric_world, frozen_now
+):
+    factory, automation, _run, _token = metric_world
+    _register_daily_key(factory)
+    first = datetime(2026, 12, 9, tzinfo=UTC)
+    async_session.add_all(
+        [
+            _fact(factory, automation, "daily_prs", first + timedelta(days=n), 14)
+            for n in (0, 1, 3, 4, 6)
+        ]
+        # the open day and a day before the window do not count
+        + [
+            _fact(factory, automation, "daily_prs", first + timedelta(days=7), 100),
+            _fact(factory, automation, "daily_prs", first - timedelta(days=1), 100),
+        ]
+    )
+    _add_rate_card(factory, card_id="rate", key="daily_prs", headline="rate", per="day")
+    await async_session.commit()
+
+    rate = (await read_card_with_window(async_client, factory, "rate"))["result"][
+        "rate"
+    ]
+
+    assert rate["value"] == pytest.approx(70 / 7)
+    assert (rate["bucket"], rate["buckets"]) == ("day", 7)
+    assert (rate["reported"], rate["expected"]) == (5, 7)
+
+
+async def test_a_rate_over_a_daily_key_in_a_24h_window_is_the_last_full_day(
+    async_client, async_session, metric_world, frozen_now
+):
+    factory, automation, _run, _token = metric_world
+    _register_daily_key(factory)
+    yesterday = datetime(2026, 12, 15, tzinfo=UTC)
+    async_session.add_all(
+        [
+            _fact(factory, automation, "daily_prs", yesterday, 48),
+            _fact(factory, automation, "daily_prs", yesterday + timedelta(days=1), 9),
+        ]
+    )
+    _add_rate_card(
+        factory, card_id="rate", key="daily_prs", headline="rate", per="hour"
+    )
+    await async_session.commit()
+
+    rate = (await read_card_with_window(async_client, factory, "rate", "24h"))[
+        "result"
+    ]["rate"]
+
+    assert rate["value"] == 2
+    assert (rate["since"], rate["until"]) == (
+        "2026-12-15T00:00:00Z",
+        "2026-12-16T00:00:00Z",
+    )
+    assert (rate["reported"], rate["expected"]) == (1, 1)
+
+
+async def test_a_rate_per_day_of_an_hourly_key_is_allowed(
+    async_client, async_session, metric_world, frozen_now
+):
+    factory, automation, _run, _token = metric_world
+    factory.outcome_keys = {
+        **factory.outcome_keys,
+        "hourly_prs": {"type": "number", "reporting": "periods", "grain": "hour"},
+    }
+    hour = FROZEN_NOW.replace(minute=0)
+    async_session.add(
+        _fact(factory, automation, "hourly_prs", hour - timedelta(hours=1), 5)
+    )
+    _add_rate_card(
+        factory, card_id="rate", key="hourly_prs", headline="rate", per="day"
+    )
+    await async_session.commit()
+
+    rate = (await read_card_with_window(async_client, factory, "rate", "24h"))[
+        "result"
+    ]["rate"]
+
+    assert rate["value"] == 5
+    assert (rate["bucket"], rate["buckets"], rate["reported"], rate["expected"]) == (
+        "hour",
+        24,
+        1,
+        24,
+    )
+
+
+async def test_a_rate_of_a_window_with_no_fact_is_unknown_not_zero(
+    async_client, async_session, metric_world, frozen_now
+):
+    factory, _automation, _run, _token = metric_world
+    _add_rate_card(
+        factory, card_id="rate", key="merged_prs", headline="rate", per="day"
+    )
+    await async_session.commit()
+
+    rate = (await read_card_with_window(async_client, factory, "rate"))["result"][
+        "rate"
+    ]
+
+    assert rate["value"] is None
+    assert rate["buckets"] == 7
+
+
+async def test_a_rate_of_the_count_of_a_boolean_key(
+    async_client, async_session, metric_world, frozen_now
+):
+    factory, automation, _run, _token = metric_world
+    factory.outcome_keys = {**factory.outcome_keys, "fixed": {"type": "boolean"}}
+    day = datetime(2026, 12, 14, 12, tzinfo=UTC)
+    async_session.add_all(
+        [
+            _boolean_fact(
+                factory,
+                automation,
+                key="fixed",
+                at=day + timedelta(minutes=n),
+                value=n % 2 == 0,
+            )
+            for n in range(14)
+        ]
+    )
+    _add_rate_card(
+        factory,
+        card_id="rate",
+        key="fixed",
+        operation="count",
+        headline="rate",
+        per="day",
+        rate_of="count",
+    )
+    _add_rate_card(
+        factory,
+        card_id="sum-rate",
+        key="fixed",
+        operation="count",
+        headline="rate",
+        per="day",
+    )
+    await async_session.commit()
+
+    read = await read_cards(
+        async_client, factory, "7d", [{"card_id": "rate"}, {"card_id": "sum-rate"}]
+    )
+
+    assert read["rate"]["result"]["rate"]["value"] == pytest.approx(14 / 7)
+    assert read["sum-rate"]["error"]["code"] == "view_not_supported"
+    assert "sum does not apply" in read["sum-rate"]["error"]["message"]
+
+
+async def test_a_rate_follows_the_page_window_and_refuses_all(
+    async_client, async_session, metric_world, frozen_now
+):
+    factory, _automation = await _rate_world(async_session, metric_world)
+    _add_rate_card(
+        factory, card_id="rate", key="merged_prs", headline="rate", per="day"
+    )
+    await async_session.commit()
+
+    page_all = await read_card_with_window(async_client, factory, "rate", "all")
+    page_30d = await read_card_with_window(async_client, factory, "rate", "30d")
+
+    assert page_all["error"]["code"] == "view_not_supported"
+    assert "all" in page_all["error"]["message"]
+    assert page_30d["result"]["rate"]["buckets"] == 30
+
+
+@pytest.mark.parametrize(
+    ("definition", "operation", "view", "text"),
+    [
+        pytest.param(FLOW, "sum", {"headline": "rate"}, "needs per", id="no-per"),
+        pytest.param(
+            FLOW,
+            "sum",
+            {"headline": "rate", "per": "day", "window": "all"},
+            "window",
+            id="over-all",
+        ),
+        pytest.param(
+            LEVEL, "last", {"headline": "rate", "per": "day"}, "level", id="level"
+        ),
+        pytest.param(FLOW, "sum", {"per": "day"}, "only to a rate", id="per-alone"),
+        pytest.param(
+            FLOW, "sum", {"rate_of": "sum"}, "only to a rate", id="rate-of-alone"
+        ),
+        pytest.param(
+            FLOW,
+            "sum",
+            {"headline": "rate", "per": "day", "rate_of": "avg"},
+            "rate_of must be",
+            id="rate-of-avg",
+        ),
+    ],
+)
+async def test_a_rate_view_the_read_cannot_honour_is_refused_everywhere(
+    async_client, async_session, windowed_world, definition, operation, view, text
+):
+    factory = windowed_world
+    redefine_merged_prs(factory, definition, operation)
+    await async_session.commit()
+    page = f"/api/automation/v1/factories/{factory.id}/pages/default"
+
+    read = await read_cards(
+        async_client, factory, "7d", [{"card_id": "merged-prs", "view": view}]
+    )
+    saved = await async_client.put(
+        page,
+        json={"cards": [{"card_id": "merged-prs", "view": view}], "version": 0},
+    )
+
+    assert read["merged-prs"]["error"]["code"] == "view_not_supported"
+    assert text in read["merged-prs"]["error"]["message"]
+    assert saved.status_code == 422, saved.text
+    assert saved.json()["detail"][0]["type"] == "view_not_supported"
+    assert text in saved.json()["detail"][0]["msg"]
+
+
+async def test_a_rate_headline_on_a_ratio_card_is_refused(
+    async_client, async_session, metric_world
+):
+    factory, _automation, _run, _token = metric_world
+    add_ratio_card(
+        factory,
+        numerator="merged_prs",
+        denominator="reviewed_prs",
+        headline="rate",
+        per="day",
+    )
+    add_ratio_card(
+        factory, numerator="merged_prs", denominator="reviewed_prs", card_id="other"
+    )
+    await async_session.commit()
+    page = f"/api/automation/v1/factories/{factory.id}/pages/default"
+
+    read = await read_cards(
+        async_client,
+        factory,
+        "7d",
+        [
+            {"card_id": "ratio"},
+            {"card_id": "other", "view": {"headline": "rate", "per": "day"}},
+        ],
+    )
+    saved = await async_client.put(
+        page,
+        json={
+            "cards": [{"card_id": "other", "view": {"headline": "rate", "per": "day"}}],
+            "version": 0,
+        },
+    )
+
+    for card_id in ("ratio", "other"):
+        assert read[card_id]["error"]["code"] == "view_not_supported"
+        assert "ratio" in read[card_id]["error"]["message"]
+    assert saved.status_code == 422, saved.text

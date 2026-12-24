@@ -72,7 +72,7 @@ class TimeSeriesPoint:
     expected: int | None
 
 
-def _bucket_floor(at: datetime, unit: TimeSeriesGroupBy) -> datetime:
+def bucket_floor(at: datetime, unit: TimeSeriesGroupBy) -> datetime:
     """The start of the ``unit`` bucket containing ``at``; weeks start Monday,
     like the SQL buckets."""
     at = at.astimezone(UTC)
@@ -122,7 +122,7 @@ def generate_bucket_starts(
     if step is None:
         raise ValueError(f"Cannot generate variable-width {group_by} buckets")
     starts = []
-    cursor = _bucket_floor(since, group_by)
+    cursor = bucket_floor(since, group_by)
     while cursor < until:
         starts.append(cursor)
         cursor = cursor + step
