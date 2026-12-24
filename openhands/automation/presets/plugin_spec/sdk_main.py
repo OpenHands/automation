@@ -62,7 +62,7 @@ import os
 import sys
 import uuid
 
-from outcome_prompt import outcome_secret_env
+from outcome_prompt import conversation_run_context
 
 
 def _detect_execution_mode(environ) -> tuple[str, str]:
@@ -282,6 +282,7 @@ with workspace_ctx as workspace:
     print(f"  profile kind: {agent_profile_kind or 'UNKNOWN'}")
 
     automation_conversation_id = os.environ.get("AUTOMATION_CONVERSATION_ID")
+    run_tags, run_secrets = conversation_run_context(os.environ)
     secrets = {}
     if ATTACHES_TO_STARTED_CONVERSATION:
         # The app server started this conversation from the profile, with the
@@ -315,7 +316,7 @@ with workspace_ctx as workspace:
         conversation_kwargs = {
             "workspace": workspace,
             "plugins": plugin_sources,  # All plugins loaded here
-            **automation_conversation_kwargs(),
+            **automation_conversation_kwargs(conversation_tags=run_tags),
         }
         if automation_user_id and _conversation_supports_user_id():
             conversation_kwargs["user_id"] = automation_user_id
@@ -338,19 +339,14 @@ with workspace_ctx as workspace:
         print(f"  conversation created: {type(conversation).__name__}")
         print(f"  plugins loaded: {len(plugin_sources)}")
 
-    # Inject secrets into the conversation (auto-exported as env vars in bash)
+    secrets = {**secrets, **run_secrets}
+    if not IS_LOCAL_MODE and api_url:
+        session_url = f"{api_url}/canvas/conversations/{conversation.id}"
+        secrets["AUTOMATION_SESSION_URL"] = session_url
+        print(f"  session URL: {session_url}")
     if secrets:
         conversation.update_secrets(secrets)
         print(f"  injected {len(secrets)} secrets into conversation")
-
-    # Build session URL from conversation ID and inject as a secret so
-    # the agent can use $AUTOMATION_SESSION_URL in bash commands.
-    if not IS_LOCAL_MODE and api_url:
-        session_url = f"{api_url}/canvas/conversations/{conversation.id}"
-        conversation.update_secrets({"AUTOMATION_SESSION_URL": session_url})
-        print(f"  session URL: {session_url}")
-    if outcome_env := outcome_secret_env(os.environ):
-        conversation.update_secrets(outcome_env)
 
     try:
         print("  sending prompt")

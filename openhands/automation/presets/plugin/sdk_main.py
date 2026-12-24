@@ -97,7 +97,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from outcome_prompt import outcome_context_section, outcome_secret_env
+from outcome_prompt import conversation_run_context, outcome_context_section
 
 
 def _detect_execution_mode(environ) -> tuple[str, str]:
@@ -759,6 +759,7 @@ More activity arrived on the same subject while this run was queued:
     automation_conversation_id = os.environ.get("AUTOMATION_CONVERSATION_ID")
     max_budget_env = os.environ.get("AUTOMATION_MAX_BUDGET_PER_RUN")
     max_budget_per_run = float(max_budget_env) if max_budget_env else None
+    run_tags, run_secrets = conversation_run_context(os.environ)
     secrets = {}
     if ATTACHES_TO_STARTED_CONVERSATION:
         # The app server started this conversation from the owner's agent
@@ -785,7 +786,9 @@ More activity arrived on the same subject while this run was queued:
         request_kwargs = {
             "plugins": plugin_sources,
             "hook_config": finish_tool_required_hook_config(SCRIPT_DIR),
-            **automation_conversation_kwargs(conversation_tags=experiment_tags),
+            **automation_conversation_kwargs(
+                conversation_tags=run_tags | experiment_tags
+            ),
         }
         if max_budget_per_run is not None:
             request_kwargs["max_budget_per_run"] = max_budget_per_run
@@ -871,7 +874,9 @@ More activity arrived on the same subject while this run was queued:
             "callbacks": [event_callback],
             "hook_config": finish_tool_required_hook_config(SCRIPT_DIR),
             "delete_on_close": False,  # Keep conversation history after completion
-            **automation_conversation_kwargs(conversation_tags=experiment_tags),
+            **automation_conversation_kwargs(
+                conversation_tags=run_tags | experiment_tags
+            ),
         }
         if max_budget_per_run is not None:
             conversation_kwargs["max_budget_per_run"] = max_budget_per_run
@@ -906,20 +911,14 @@ More activity arrived on the same subject while this run was queued:
             # Not a hard failure — autotitle fallback still applies
             print(f"  set title failed (non-fatal): {e}")
 
-    # Inject secrets into the conversation (auto-exported as env vars in bash)
+    secrets = {**secrets, **run_secrets}
+    if not IS_LOCAL_MODE and api_url:
+        session_url = f"{api_url}/canvas/conversations/{conversation.id}"
+        secrets["AUTOMATION_SESSION_URL"] = session_url
+        print(f"  session URL: {session_url}")
     if secrets:
         conversation.update_secrets(secrets)
         print(f"  injected {len(secrets)} secrets into conversation")
-
-    # Build session URL from conversation ID and inject as a secret so
-    # the agent can use $AUTOMATION_SESSION_URL in bash commands.
-    if not IS_LOCAL_MODE and api_url:
-        session_url = f"{api_url}/canvas/conversations/{conversation.id}"
-        conversation.update_secrets({"AUTOMATION_SESSION_URL": session_url})
-        print(f"  session URL: {session_url}")
-
-    if outcome_env := outcome_secret_env(os.environ):
-        conversation.update_secrets(outcome_env)
 
     report_phase("Agent is working on the task")
     threading.Thread(target=_phase_poster, name="phase-poster", daemon=True).start()

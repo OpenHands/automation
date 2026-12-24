@@ -1,5 +1,6 @@
 """Shared outcome instructions and secret injection for conversation presets."""
 
+import json
 from collections.abc import Mapping
 
 
@@ -17,6 +18,21 @@ def outcome_secret_env(environ: Mapping[str, str]) -> dict[str, str]:
         )
         if environ.get(key)
     }
+
+
+def conversation_run_context(
+    environ: Mapping[str, str],
+) -> tuple[dict[str, str], dict[str, str]]:
+    tags = {}
+    secrets = outcome_secret_env(environ)
+    if run_id := environ.get("AUTOMATION_RUN_ID"):
+        tags = {"automationtrigger": "automation", "automationrunid": run_id}
+        if automation_id := environ.get("AUTOMATION_ID"):
+            tags["automationid"] = automation_id
+        if name := environ.get("AUTOMATION_NAME"):
+            tags["automationname"] = name[:256]
+        secrets["AUTOMATION_CONVERSATION_TAGS"] = json.dumps(tags)
+    return tags, secrets
 
 
 def outcome_context_section(environ: Mapping[str, str]) -> str | None:
