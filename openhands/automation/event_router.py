@@ -31,8 +31,8 @@ Authentication Model:
       nothing in the signed content expires
     - `standard_webhooks` and `slack_v0` sign a timestamp and reject
       deliveries outside a 5-minute window, so they are not replayable
-    - Header-based delivery IDs may not themselves be signed; a configured
-      body-derived ID inherits verification of the raw body
+    - Header-based delivery IDs and event keys may not themselves be signed; a
+      configured body-derived value inherits verification of the raw body
     - Teams verifies the body but does not check timestamp freshness. Its
       replay protection lasts only while the event deduplication row is retained
 
@@ -68,6 +68,7 @@ from openhands.automation.event_schemas.catalog import (
     event_detection_rules,
     supported_event_types,
 )
+from openhands.automation.event_schemas.custom import validate_header_event_key
 from openhands.automation.filter_eval import (
     FilterEvaluationError,
     evaluate_expression,
@@ -245,6 +246,7 @@ async def receive_event(
                 signature_scheme=config.signature_scheme,
                 signature_header=config.signature_header,
                 acknowledgement=config.acknowledgement,
+                event_key_header=config.event_key_header,
                 event_id_header=config.event_id_header,
                 event_id_expr=config.event_id_expr,
                 admission_expr=config.admission_expr,
@@ -358,10 +360,20 @@ async def receive_event(
             webhook_payload = payload["payload"]
             event: WebhookEvent = parse_event(source, webhook_payload)
         else:
-            # Custom webhooks: extract event_key using JMESPath expression
+            # Custom webhooks: read event_key from the configured header, or
+            # extract it from the payload using the JMESPath expression
             webhook_payload = payload
+            event_key = None
+            if config.event_key_header:
+                event_key = validate_header_event_key(
+                    get_header(request.headers, config.event_key_header),
+                    config.event_key_header,
+                )
             event = parse_event(
-                source, webhook_payload, event_key_expr=config.event_key_expr
+                source,
+                webhook_payload,
+                event_key_expr=config.event_key_expr,
+                event_key=event_key,
             )
     except HTTPException:
         raise  # Re-raise HTTPExceptions as-is

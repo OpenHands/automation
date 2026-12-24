@@ -1246,6 +1246,8 @@ async def _add_custom_webhook(
     source: str,
     *,
     secret: str = "s3cret-value",
+    signature_header: str = "X-Signature-256",
+    event_key_header: str | None = None,
     event_id_header: str | None = None,
 ) -> None:
     async_session.add(
@@ -1255,7 +1257,8 @@ async def _add_custom_webhook(
             source=source,
             webhook_secret=secret,
             event_key_expr="type",
-            signature_header="X-Signature-256",
+            event_key_header=event_key_header,
+            signature_header=signature_header,
             event_id_header=event_id_header,
         )
     )
@@ -1312,6 +1315,145 @@ async def test_redelivered_custom_event_creates_runs_once(
     events = (await async_session.execute(select(IntegrationEvent))).scalars().all()
     assert len(events) == 1
     assert events[0].provider_event_id == "72d3162e-cc78-11e3-81ab-4c9367dc0958"
+
+
+def _bitbucket_cloud_headers(body: bytes, **extra: str) -> dict[str, str]:
+    """Sign a body the way Bitbucket Cloud does; `extra` adds unsigned headers."""
+    digest = hmac.new(b"s3cret-value", body, hashlib.sha256).hexdigest()
+    return {
+        "X-Hub-Signature": f"sha256={digest}",
+        "Content-Type": "application/json",
+        **extra,
+    }
+
+
+@pytest.fixture
+async def bitbucket_cloud(
+    async_client: AsyncClient,
+    org_id: uuid.UUID,
+    async_session,
+    mock_authenticated_user,
+):
+    """A header-keyed webhook with one automation on new pull requests.
+
+    Returns a function that delivers a payload with the given headers.
+    """
+    await _add_custom_webhook(
+        async_session,
+        org_id,
+        "bitbucket-cloud",
+        signature_header="X-Hub-Signature",
+        event_key_header="X-Event-Key",
+        event_id_header="X-Request-UUID",
+    )
+    async_session.add(
+        Automation(
+            id=uuid.uuid4(),
+            user_id=mock_authenticated_user.user_id,
+            org_id=org_id,
+            name="On new pull requests",
+            tarball_path="oh-internal://uploads/test.tar.gz",
+            entrypoint="python main.py",
+            trigger={
+                "type": "event",
+                "source": "bitbucket-cloud",
+                "on": "pullrequest:created",
+            },
+        )
+    )
+    await async_session.commit()
+
+    async def deliver(payload, **headers: str):
+        body = json.dumps(payload).encode()
+        return await async_client.post(
+            f"/api/automation/v1/events/{org_id}/bitbucket-cloud",
+            content=body,
+            headers=_bitbucket_cloud_headers(body, **headers),
+        )
+
+    return deliver
+
+
+# Bitbucket Cloud sends the same top-level fields for a created and an updated
+# pull request, so only the header tells them apart.
+BITBUCKET_CLOUD_PULL_REQUEST = {
+    "actor": {"nickname": "octocat"},
+    "repository": {"full_name": "acme/widget"},
+    "pullrequest": {"id": 7, "title": "Add a login page", "state": "OPEN"},
+}
+
+
+@pytest.mark.asyncio
+async def test_event_key_header_tells_identical_payloads_apart(
+    bitbucket_cloud, async_session
+):
+    created = await bitbucket_cloud(
+        BITBUCKET_CLOUD_PULL_REQUEST, **{"X-Event-Key": "pullrequest:created"}
+    )
+    updated = await bitbucket_cloud(
+        BITBUCKET_CLOUD_PULL_REQUEST, **{"X-Event-Key": "pullrequest:updated"}
+    )
+
+    assert created.status_code == updated.status_code == 200
+    assert created.json()["matched"] == 1
+    assert updated.json()["matched"] == 0
+    events = (await async_session.execute(select(IntegrationEvent))).scalars().all()
+    assert {event.event_key for event in events} == {
+        "pullrequest:created",
+        "pullrequest:updated",
+    }
+
+
+@pytest.mark.asyncio
+async def test_event_key_header_wins_over_the_payload(bitbucket_cloud):
+    """A payload field that `event_key_expr` would read does not decide the key."""
+    response = await bitbucket_cloud(
+        {**BITBUCKET_CLOUD_PULL_REQUEST, "type": "pullrequest:created"},
+        **{"X-Event-Key": "pullrequest:updated"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["matched"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param({}, id="missing"),
+        pytest.param({"X-Event-Key": "  "}, id="blank"),
+        pytest.param({"X-Event-Key": "x" * 256}, id="too-long-to-store"),
+    ],
+)
+async def test_unusable_event_key_header_is_acknowledged_and_ignored(
+    bitbucket_cloud, async_session, headers
+):
+    """Like a payload without a key: 200, nothing recorded, no fallback to it."""
+    response = await bitbucket_cloud(
+        {**BITBUCKET_CLOUD_PULL_REQUEST, "type": "pullrequest:created"}, **headers
+    )
+
+    assert response.status_code == 200
+    assert response.json()["matched"] == 0
+    assert (await async_session.execute(select(IntegrationEvent))).first() is None
+
+
+@pytest.mark.asyncio
+async def test_event_key_header_does_not_accept_a_non_object_payload(bitbucket_cloud):
+    response = await bitbucket_cloud([1], **{"X-Event-Key": "pullrequest:created"})
+
+    assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_event_key_header_deliveries_are_deduplicated(bitbucket_cloud):
+    headers = {"X-Event-Key": "pullrequest:created", "X-Request-UUID": "delivery-1"}
+
+    first = await bitbucket_cloud(BITBUCKET_CLOUD_PULL_REQUEST, **headers)
+    second = await bitbucket_cloud(BITBUCKET_CLOUD_PULL_REQUEST, **headers)
+
+    assert first.json()["matched"] == 1
+    assert second.json()["matched"] == 0
 
 
 def _slack_headers(body: bytes, secret: str = "s3cret-value") -> dict[str, str]:

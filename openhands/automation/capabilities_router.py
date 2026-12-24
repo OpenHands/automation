@@ -290,6 +290,14 @@ async def validate_draft(
                         trigger.source,
                         body.sample_event,
                         event_key_expr=delivery.event_key_expr,
+                        # A sample is only a body. When the key comes from a
+                        # header, assume one the trigger listens for so its
+                        # filter is still tested.
+                        event_key=(
+                            trigger.event_patterns[0]
+                            if delivery.event_key_header
+                            else None
+                        ),
                     )
                 except ValueError as e:
                     errors.append(

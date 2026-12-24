@@ -6,7 +6,7 @@ authentication, checked with the custom webhook's secret and scheme
 (`hmac_sha256_hex`, `standard_webhooks` or `slack_v0`, F10 configures them) or,
 for the built-ins `github`, `jira_dc`, `bitbucket_data_center` and
 `azure_devops`, with the deployment-wide `AUTOMATION_WEBHOOK_SECRET`. The service derives an event key
-(the custom webhook's JMESPath `event_key_expr`, or the provider's detection),
+(the custom webhook's `event_key_header` or JMESPath `event_key_expr`, or the provider's detection),
 records the event, deduplicates it on the delivery-id header, matches every
 enabled event automation of that org and source on `on` and the optional
 JMESPath `filter`, and creates one PENDING run per match (`trigger_source:
@@ -38,6 +38,7 @@ Routes: `POST /api/automation/v1/events/{org_id}/{source}`,
 - `F11.filter-runtime-error`: a filter that raises at evaluation (`glob` on a missing field) counts as no match (200, `matched:0`, a logged warning), and the same automation matches once the field is present.
 - `F11.filter-invalid`: an automation whose `filter` or `subject_key_expr` does not compile is refused with 422 at creation.
 - `F11.nested-key`: `event_key_expr: event.name` reads a nested key, and a numeric key becomes the string `"42"`.
+- `F11.header-key`: with `event_key_header` set, the event key is that request header and `event_key_expr` is not evaluated; a delivery without the header answers 200 `matched:0` without recording the event.
 - `F11.dedupe`: with `event_id_header` set, a second delivery with the same id answers `matched:0` and creates no run, a new id matches again; without a delivery-id header every delivery creates a run.
 - `F11.disabled-automation`: a disabled automation is not matched; re-enabled, it is.
 - `F11.builtin-github`: with `AUTOMATION_WEBHOOK_SECRET`, a signed `{payload: <pull_request opened>}` matches `on: pull_request.opened` with a filter, a redelivery with the same `X-GitHub-Delivery` matches nothing, a body without `payload` answers 400, an unsupported GitHub event (`workflow_job`) answers 200 `matched:0`, and the run's `event` is the parsed model with `event_key`.
@@ -202,6 +203,17 @@ decode to the same key).
   control-automation state sql "SELECT event_key FROM integration_events WHERE source = 'qa-nest' ORDER BY event_key" --check count eq 2 --check rows.0.event_key eq 42 --check rows.1.event_key eq deploy.done
   ```
   A top-level `type` means nothing to this webhook (no match, not recorded).
+- **Event key from a header (`F11.header-key`).** For providers that leave the event type out of the payload, such as Bitbucket Cloud.
+  ```sh
+  control-automation api POST /v1/webhooks --json '{"name":"qa header key","source":"qa-hkey","webhook_secret":"qa-hkey-secret","signature_header":"X-Hub-Signature","event_key_header":"X-Event-Key"}' --expect 201 --check event_key_header eq X-Event-Key --quiet
+  control-automation fixture automation --kind callback --name 'qa header key' --event-source qa-hkey --on 'pullrequest:created' --field id
+  control-automation event send qa-hkey --secret qa-hkey-secret --signature-header X-Hub-Signature --header 'X-Event-Key: pullrequest:created' --json '{"pullrequest":{"id":7}}' --expect 200 --check matched eq 1 --save F11.header-key/created
+  control-automation event send qa-hkey --secret qa-hkey-secret --signature-header X-Hub-Signature --header 'X-Event-Key: pullrequest:updated' --json '{"pullrequest":{"id":7}}' --expect 200 --check matched eq 0 --save F11.header-key/updated
+  control-automation event send qa-hkey --secret qa-hkey-secret --signature-header X-Hub-Signature --json '{"type":"pullrequest:created"}' --expect 200 --check matched eq 0
+  control-automation state sql "SELECT event_key FROM integration_events WHERE source = 'qa-hkey' ORDER BY event_key" --check count eq 2 --check rows.0.event_key eq pullrequest:created --check rows.1.event_key eq pullrequest:updated
+  ```
+  The two pull request deliveries have the same body. The last one has no
+  header, so its `type` is not used and it is not recorded.
 - **Delivery-id dedupe (`F11.dedupe`).** Only a configured delivery-id header deduplicates.
   ```sh
   control-automation api POST /v1/webhooks --json '{"name":"qa dedupe","source":"qa-dedupe","webhook_secret":"qa-dedupe-secret","event_id_header":"X-Qa-Delivery"}' --expect 201 --quiet

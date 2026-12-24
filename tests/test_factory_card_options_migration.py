@@ -25,10 +25,12 @@ def _alembic(db_url: str, *args: str) -> None:
     assert result.returncode == 0, f"alembic {args} failed: {result.stderr}"
 
 
-def test_there_is_one_head_and_it_is_this_migration():
+def test_there_is_one_head_and_it_includes_this_migration():
     config = Config(os.path.join(PROJECT_ROOT, "alembic.ini"))
     config.set_main_option("script_location", os.path.join(PROJECT_ROOT, "migrations"))
-    assert ScriptDirectory.from_config(config).get_heads() == ["054"]
+    script = ScriptDirectory.from_config(config)
+    (head,) = script.get_heads()
+    assert "054" in {rev.revision for rev in script.iterate_revisions(head, "base")}
 
 
 def test_a_released_schema_upgrades_and_options_go_with_their_factory(tmp_path):

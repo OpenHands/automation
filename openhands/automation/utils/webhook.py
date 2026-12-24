@@ -101,6 +101,7 @@ async def get_webhook_config(
             secret=webhook.webhook_secret,
             is_builtin=False,
             event_key_expr=webhook.event_key_expr,
+            event_key_header=webhook.event_key_header,
             signature_header=webhook.signature_header,
             # A cleared column reads as the default.
             signature_scheme=webhook.signature_scheme or DEFAULT_VERIFIER,

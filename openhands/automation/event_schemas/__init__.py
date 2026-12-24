@@ -57,6 +57,7 @@ def parse_event(
     payload: dict[str, Any],
     *,
     event_key_expr: str | None = None,
+    event_key: str | None = None,
 ) -> WebhookEvent:
     """
     Parse a webhook payload into a typed WebhookEvent.
@@ -70,6 +71,8 @@ def parse_event(
         payload: The raw webhook payload
         event_key_expr: JMESPath expression for extracting event_key from payload
                         (used for custom webhooks, default: "type")
+        event_key: Event key already read from the delivery's headers, used by
+                   custom webhooks instead of evaluating event_key_expr
 
     Returns:
         A WebhookEvent subclass instance
@@ -91,9 +94,11 @@ def parse_event(
         extract_event_key,
     )
 
-    # Extract event_key using JMESPath expression
-    expr = event_key_expr or "type"
-    event_key = extract_event_key(payload, expr)
+    if event_key is None:
+        # Extract event_key using JMESPath expression
+        event_key = extract_event_key(payload, event_key_expr or "type")
+    elif not isinstance(payload, dict):
+        raise TypeError("Webhook payload must be a JSON object")
 
     return CustomWebhookEvent(
         _event_key=event_key,

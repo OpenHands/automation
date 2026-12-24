@@ -98,6 +98,7 @@ def _webhook_to_response(webhook: CustomWebhook) -> CustomWebhookResponse:
         source=webhook.source,
         webhook_url=_build_webhook_url(webhook.org_id, webhook.source),
         event_key_expr=webhook.event_key_expr,
+        event_key_header=webhook.event_key_header,
         signature_header=webhook.signature_header,
         # A cleared column verifies as the default.
         signature_scheme=webhook.signature_scheme or DEFAULT_VERIFIER,
@@ -165,6 +166,7 @@ async def create_webhook(
         source=data.source,
         webhook_secret=secret,
         event_key_expr=data.event_key_expr,
+        event_key_header=data.event_key_header,
         signature_header=data.signature_header,
         signature_scheme=data.signature_scheme,
         event_id_header=data.event_id_header,
@@ -250,9 +252,10 @@ async def update_webhook(
     """
     Update a webhook's configuration.
 
-    Updatable fields: `name`, `event_key_expr`, `signature_header`,
-    `signature_scheme`, `event_id_header`, `event_id_expr`, `admission_expr`,
-    `acknowledgement`, `enabled`, and write-only Teams `webhook_secret`.
+    Updatable fields: `name`, `event_key_expr`, `event_key_header`,
+    `signature_header`, `signature_scheme`, `event_id_header`, `event_id_expr`,
+    `admission_expr`, `acknowledgement`, `enabled`, and write-only Teams
+    `webhook_secret`.
     The `source` cannot be changed after creation.
     """
     webhook = await session.get(CustomWebhook, webhook_id)
@@ -273,6 +276,7 @@ async def update_webhook(
             "signature_scheme",
             "signature_header",
             "acknowledgement",
+            "event_key_header",
             "event_id_header",
             "event_id_expr",
             "admission_expr",
@@ -387,6 +391,7 @@ async def _validate_configuration(
             signature_scheme=values.get("signature_scheme"),
             signature_header=values["signature_header"],
             acknowledgement=values.get("acknowledgement"),
+            event_key_header=values.get("event_key_header"),
             event_id_header=values.get("event_id_header"),
             event_id_expr=values.get("event_id_expr"),
             admission_expr=values.get("admission_expr"),

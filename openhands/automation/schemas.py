@@ -1062,6 +1062,8 @@ class WebhookConfig(BaseModel):
     secret: str = Field(repr=False)
     is_builtin: bool = False  # True for built-in OpenHands-forwarded sources
     event_key_expr: str = "type"  # JMESPath expression for extracting event key
+    # HTTP header naming the event type, read instead of `event_key_expr`.
+    event_key_header: str | None = None
     signature_header: str = "X-Hub-Signature-256"  # HTTP header for signature
     signature_scheme: str = DEFAULT_VERIFIER  # a verifier in providers.VERIFIERS
     # HTTP header carrying the provider's own delivery id, or None when the
@@ -1167,6 +1169,17 @@ class CustomWebhookCreate(BaseModel):
         description=(
             "JMESPath expression to extract event type from payload. "
             "Examples: 'type', 'event.type', 'type || event_name'"
+        ),
+    )
+    event_key_header: str | None = Field(
+        default=None,
+        max_length=100,
+        description=(
+            "Optional HTTP header name carrying the event type, for providers "
+            "that leave it out of the payload (e.g. Bitbucket Cloud's "
+            "'X-Event-Key'). When set, it is read instead of event_key_expr. "
+            "The signature covers only the body, so this value is not "
+            "authenticated. Not available with 'teams_hmac_sha256'."
         ),
     )
     signature_header: str = Field(
@@ -1283,9 +1296,9 @@ class CustomWebhookCreate(BaseModel):
         """Validate HTTP header name format."""
         return _validate_header_name(v)
 
-    @field_validator("event_id_header")
+    @field_validator("event_id_header", "event_key_header")
     @classmethod
-    def validate_event_id_header(cls, v: str | None) -> str | None:
+    def validate_optional_header(cls, v: str | None) -> str | None:
         """Validate HTTP header name format if provided."""
         if v is None:
             return v
@@ -1310,6 +1323,7 @@ class CustomWebhookUpdate(BaseModel):
 
     name: str | None = Field(default=None, min_length=1, max_length=255)
     event_key_expr: str | None = Field(default=None, max_length=500)
+    event_key_header: str | None = Field(default=None, max_length=100)
     signature_header: str | None = Field(default=None, max_length=100)
     signature_scheme: str | None = Field(default=None, max_length=50)
     event_id_header: str | None = Field(default=None, max_length=100)
@@ -1367,9 +1381,9 @@ class CustomWebhookUpdate(BaseModel):
             return v
         return _validate_header_name(v)
 
-    @field_validator("event_id_header")
+    @field_validator("event_id_header", "event_key_header")
     @classmethod
-    def validate_event_id_header(cls, v: str | None) -> str | None:
+    def validate_optional_header(cls, v: str | None) -> str | None:
         """Validate HTTP header name format if provided."""
         if v is None:
             return v
@@ -1385,6 +1399,7 @@ class CustomWebhookResponse(BaseModel):
     source: str
     webhook_url: str
     event_key_expr: str
+    event_key_header: str | None = None
     signature_header: str
     signature_scheme: str
     event_id_header: str | None = None
@@ -2534,7 +2549,9 @@ class ValidateDraftRequest(_SetupContractModel):
         default=None,
         description=(
             "Raw provider payload to test an event trigger against, as the "
-            "webhook endpoint would receive it."
+            "webhook endpoint would receive it. A source that names its event "
+            "type in a header has no event type here, so the sample is taken as "
+            "an event the trigger listens for and only its filter is tested."
         ),
     )
 

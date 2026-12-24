@@ -54,6 +54,7 @@ def validate_webhook_protocol(
     signature_scheme: str | None,
     signature_header: str,
     acknowledgement: str | None,
+    event_key_header: str | None,
     event_id_header: str | None,
     event_id_expr: str | None,
     admission_expr: str | None,
@@ -75,6 +76,9 @@ def validate_webhook_protocol(
             raise ValueError("The Teams verifier requires the Authorization header")
         if not event_id_expr or not admission_expr:
             raise ValueError("Teams requires event_id_expr and admission_expr")
+        if event_key_header is not None:
+            # Teams routes only on the signed activity body.
+            raise ValueError("Teams does not support event_key_header")
         teams_webhook_key(webhook_secret or "")
 
 

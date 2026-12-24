@@ -631,6 +631,50 @@ class TestValidateDraft:
         assert body["valid"] is True
         assert body["sampleEventMatched"] is expected_match
 
+    @pytest.mark.parametrize(
+        ("comment_body", "expected_match"),
+        [
+            pytest.param("please look at this @openhands", True, id="matches-filter"),
+            pytest.param("nothing to see here", False, id="fails-filter"),
+        ],
+    )
+    async def test_sample_event_of_a_header_keyed_source_tests_the_filter(
+        self,
+        async_client,
+        async_session,
+        configured_deployment,
+        comment_body,
+        expected_match,
+    ):
+        """The sample has no headers, so a missing event key is not an error."""
+        async_session.add(
+            CustomWebhook(
+                org_id=TEST_ORG_ID,
+                name="Bitbucket Cloud",
+                source="bitbucket-cloud",
+                webhook_secret="s3cret-value",
+                event_key_header="X-Event-Key",
+            )
+        )
+        await async_session.commit()
+        draft = with_trigger(
+            EVENT_DRAFT,
+            source="bitbucket-cloud",
+            on="pullrequest:comment_*",
+            filter="icontains(comment.content.raw, '@openhands')",
+        )
+
+        response = await async_client.post(
+            VALIDATE_URL,
+            json=preflight(
+                draft, sampleEvent={"comment": {"content": {"raw": comment_body}}}
+            ),
+        )
+
+        body = response.json()
+        assert body["errors"] == []
+        assert body["sampleEventMatched"] is expected_match
+
     async def test_unparseable_sample_event_is_reported_as_an_error(
         self, async_client, configured_deployment
     ):

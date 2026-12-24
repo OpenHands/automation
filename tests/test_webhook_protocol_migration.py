@@ -35,7 +35,12 @@ def test_legacy_webhook_upgrade_and_downgrade(backend, request, tmp_path):
             .replace("postgresql+psycopg2://", "postgresql+pg8000://")
         )
     engine = create_engine(url, hide_parameters=True)
-    columns = {"event_id_expr", "admission_expr", "acknowledgement"}
+    columns = {
+        "event_id_expr",
+        "admission_expr",
+        "acknowledgement",
+        "event_key_header",
+    }
     try:
         migrate(url, "upgrade", "037")
         webhook_id = uuid.uuid4()
@@ -57,10 +62,10 @@ def test_legacy_webhook_upgrade_and_downgrade(backend, request, tmp_path):
         with engine.begin() as conn:
             assert conn.execute(
                 text(
-                    "SELECT event_id_expr, admission_expr, acknowledgement "
-                    "FROM custom_webhooks"
+                    "SELECT event_id_expr, admission_expr, acknowledgement, "
+                    "event_key_header FROM custom_webhooks"
                 )
-            ).one() == (None, None, None)
+            ).one() == (None, None, None, None)
             conn.execute(
                 text(
                     "UPDATE custom_webhooks SET event_id_expr='id', "
