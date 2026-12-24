@@ -342,7 +342,7 @@ async def test_factory_page_reads_scalar_card_and_deduped_replay(
 
 
 async def test_factory_page_reads_period_key_uses_latest_period_report(
-    async_client, async_session, metric_world
+    async_client, async_session, metric_world, frozen_now
 ):
     factory, _automation, _run, token = metric_world
     factory.outcome_keys = {
@@ -368,6 +368,7 @@ async def test_factory_page_reads_period_key_uses_latest_period_report(
     factory.spec_metadata = metadata
     await async_session.commit()
 
+    period = (frozen_now - timedelta(days=1)).date().isoformat()
     await submit(
         async_client,
         async_session,
@@ -375,7 +376,7 @@ async def test_factory_page_reads_period_key_uses_latest_period_report(
         None,
         value=1,
         key="daily_prs",
-        period="2026-12-17",
+        period=period,
     )
     await submit(
         async_client,
@@ -384,7 +385,7 @@ async def test_factory_page_reads_period_key_uses_latest_period_report(
         None,
         value=2,
         key="daily_prs",
-        period="2026-12-17",
+        period=period,
     )
 
     entry = await read_card(async_client, factory, "daily-prs")
