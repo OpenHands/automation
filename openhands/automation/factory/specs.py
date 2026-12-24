@@ -30,12 +30,6 @@ from pydantic import (
 )
 
 from openhands.automation.factory.metrics import (
-    AggregateMetricCardQuery,
-    FactoryMetricsDefinition,
-    RatioMetricCardQuery,
-    ScalarMetricCardDeclaration,
-    TableMetricCardDeclaration,
-    TableMetricCardQuery,
     outcome_declarations_for_manifest,
     ratio_alignment_error,
 )
@@ -62,9 +56,15 @@ from openhands.automation.plugin_specs import (
     validate_required_plugins,
 )
 from openhands.automation.schemas import (
+    AggregateMetricCardQuery,
     AutomationResponse,
     Factory,
+    FactoryMetrics,
     OutcomeKeyDefinition,
+    RatioMetricCardQuery,
+    ScalarMetricCard,
+    TableMetricCard,
+    TableMetricCardQuery,
     Trigger,
 )
 from openhands.sdk.plugin import CheckedPlugin
@@ -160,7 +160,7 @@ class FactoryPluginDefinition(_StrictModel):
     schema_version: Literal["openhands.factory.plugin.v1"]
     inputs_schema: dict[str, Any] = Field(default_factory=lambda: {"type": "object"})
     automations: list[FactoryAutomationSpec] = Field(min_length=1)
-    metrics: FactoryMetricsDefinition | None = None
+    metrics: FactoryMetrics | None = None
 
     @model_validator(mode="after")
     def validate_inputs_schema(self) -> FactoryPluginDefinition:
@@ -934,19 +934,56 @@ _SCALAR_ONLY_VIEW_FIELDS = (
     "compare",
 )
 _TABLE_ONLY_VIEW_FIELDS = ("max_rows",)
+# display fields the canvas draws only on a Metric card.
+_SCALAR_ONLY_DISPLAY_FIELDS = ("footnote", "count_unit")
+
+
+def _metric_card_bucket_errors(
+    card: ScalarMetricCard, index: int
+) -> list[FactorySpecPreflightError]:
+    """A chart and a last-full-bucket headline are drawn from buckets, which
+    only `group_by` asks the read for. The canvas sends no `group_by` of its own,
+    so a declaration without one never gets points."""
+    view = card.default_view
+    if view is None or not (message := view.bucket_error()):
+        return []
+    return [
+        FactorySpecPreflightError(
+            code="metric_card_view_unsupported",
+            location=f"factory.metrics.cards.{index}.default_view.group_by",
+            message=f"Metric card `{card.id}` is invalid: {message}.",
+            hint="Set default_view.group_by to `hour`, `day` or `week`.",
+        )
+    ]
 
 
 def _metric_card_view_errors(
-    card: ScalarMetricCardDeclaration | TableMetricCardDeclaration, index: int
+    card: ScalarMetricCard | TableMetricCard,
+    index: int,
 ) -> list[FactorySpecPreflightError]:
     view = card.default_view
-    if view is None:
-        return []
-    if isinstance(card, TableMetricCardDeclaration):
+    errors: list[FactorySpecPreflightError] = []
+    if isinstance(card, TableMetricCard):
         unsupported, card_type = _SCALAR_ONLY_VIEW_FIELDS, "table"
+        errors += [
+            FactorySpecPreflightError(
+                code="metric_card_display_unsupported",
+                location=f"factory.metrics.cards.{index}.display.{field}",
+                message=(
+                    f"Metric card `{card.id}` sets display.{field}, which a "
+                    "`table` card does not use."
+                ),
+                hint=f"Remove display.{field} from this card.",
+            )
+            for field in _SCALAR_ONLY_DISPLAY_FIELDS
+            if card.display is not None and getattr(card.display, field) is not None
+        ]
     else:
         unsupported, card_type = _TABLE_ONLY_VIEW_FIELDS, "metric"
-    return [
+        errors += _metric_card_bucket_errors(card, index)
+    if view is None:
+        return errors
+    return errors + [
         FactorySpecPreflightError(
             code="metric_card_view_unsupported",
             location=f"factory.metrics.cards.{index}.default_view.{field}",
@@ -962,7 +999,7 @@ def _metric_card_view_errors(
 
 
 def _factory_metrics_reference_errors(
-    metrics: FactoryMetricsDefinition | None,
+    metrics: FactoryMetrics | None,
     automations: list[FactoryAutomationPreview],
 ) -> list[FactorySpecPreflightError]:
     keys: dict[str, tuple[dict[str, Any], list[str]]] = {}
@@ -1077,7 +1114,7 @@ def _factory_metrics_reference_errors(
     for index, card in enumerate(metrics.cards):
         errors += _metric_card_view_errors(card, index)
         location = f"factory.metrics.cards.{index}.query"
-        if isinstance(card, ScalarMetricCardDeclaration):
+        if isinstance(card, ScalarMetricCard):
             if not isinstance(card.query, RatioMetricCardQuery):
                 validate_aggregate(card.id, card.query, location)
                 continue
@@ -1128,7 +1165,7 @@ def _factory_metrics_reference_errors(
         definition = referenced_definition(card.id, query, location)
         if definition is None:
             continue
-        if not isinstance(card, TableMetricCardDeclaration):
+        if not isinstance(card, TableMetricCard):
             continue
         table_query = card.query
 

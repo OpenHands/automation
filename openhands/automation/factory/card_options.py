@@ -25,8 +25,7 @@ from openhands.automation.auth import AuthenticatedUser, require_permission
 from openhands.automation.db import get_session, using_sqlite
 from openhands.automation.factory.metrics import (
     MetricCardDefaultView,
-    _card_by_id,
-    _stored_metrics,
+    _stored_cards,
     saved_view_error,
 )
 from openhands.automation.factory.page_options import (
@@ -42,10 +41,15 @@ from openhands.automation.models import (
 from openhands.automation.schemas import (
     PLACED_CARD_ID_PATTERN,
     FactoryPagePlacementView,
+    FactoryUnreadableMetricCard,
 )
 
 
 PLATFORM_PREFIX: Final = "platform:"
+# Canvas draws these from its own fixtures. The service stores their placements
+# and options and knows nothing else about them.
+SAMPLE_PREFIX: Final = "sample:"
+_OPAQUE_PREFIXES: Final = (PLATFORM_PREFIX, SAMPLE_PREFIX)
 
 router = APIRouter(prefix="/v1/factories", tags=["Factory page card options"])
 
@@ -121,15 +125,14 @@ def default_layout(
     declared card it can draw, in declared order, else the built-in cards. A
     card-id placement that has options and is not in that list is added at the
     end, so every saved option has its placement."""
-    try:
-        declared = _stored_metrics(factory).cards
-    except ValueError:
-        declared = []
     keys = factory.outcome_keys or {}
     ids = [
         card.id
-        for card in declared
-        if card.type != "table" or _draws_as_table(keys.get(card.query.key))
+        for card in _stored_cards(factory)
+        # A card that does not load keeps its place, where it shows its error.
+        if isinstance(card, FactoryUnreadableMetricCard)
+        or card.type != "table"
+        or _draws_as_table(keys.get(card.query.key))
     ] or list(PLATFORM_CARD_IDS)
     placeable = placeable_on_default_page(factory)
     ids += [p for p in options if p not in ids and p in placeable]
@@ -137,10 +140,9 @@ def default_layout(
 
 
 def _declared(factory: FactoryRow) -> set[str]:
-    try:
-        return set(_card_by_id(_stored_metrics(factory)))
-    except ValueError:
-        return set()
+    """Every card id the factory declares, including cards that do not load,
+    so their saved options are kept."""
+    return {card.id for card in _stored_cards(factory)}
 
 
 def placeable_on_default_page(factory: FactoryRow) -> set[str]:
@@ -212,7 +214,7 @@ async def sweep_page_options(
 
 
 def _has_declaration(factory: FactoryRow, card_id: str) -> bool:
-    return card_id.startswith(PLATFORM_PREFIX) or card_id in _declared(factory)
+    return card_id.startswith(_OPAQUE_PREFIXES) or card_id in _declared(factory)
 
 
 async def save_sent_options(
@@ -288,7 +290,7 @@ async def sweep_removed_cards(session: AsyncSession, factory: FactoryRow) -> Non
     gone = [
         row.placement_id
         for row in rows
-        if not row.card_id.startswith(PLATFORM_PREFIX) and row.card_id not in declared
+        if not row.card_id.startswith(_OPAQUE_PREFIXES) and row.card_id not in declared
     ]
     if gone:
         await session.execute(

@@ -10,7 +10,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from openhands.automation.app import app
 from openhands.automation.auth import authenticate_request, create_http_client
-from openhands.automation.factory.card_options import lock_page_writes
+from openhands.automation.factory.card_options import (
+    lock_page_writes,
+    sweep_removed_cards,
+)
 from openhands.automation.models import Factory, FactoryPageCardOptions
 
 
@@ -274,6 +277,31 @@ async def test_a_title_does_not_let_an_option_the_key_cannot_take_through(
     assert refused.json()["detail"][0]["type"] == "view_not_supported"
     assert titled.status_code == 200, titled.text
     assert await _rows(async_session) == {"queue-depth": {"title": "Queue"}}
+
+
+@pytest.mark.parametrize(
+    ("options", "refused"),
+    [
+        pytest.param({"chart": "bars"}, True, id="bars-without-group-by"),
+        pytest.param({"headline": "last_full_bucket"}, True, id="headline-no-group-by"),
+        pytest.param(
+            {"chart": "bars", "headline": "last_full_bucket", "group_by": "day"},
+            False,
+            id="with-group-by",
+        ),
+    ],
+)
+async def test_an_option_that_needs_buckets_needs_a_group_by(
+    async_client, async_session, options, refused
+):
+    page, url = _urls(await _factory(async_session))
+    await _put_layout(async_client, page, [{"card_id": "merged-prs"}], 0)
+
+    response = await async_client.patch(f"{url}/merged-prs", json={"options": options})
+
+    assert response.status_code == (422 if refused else 200), response.text
+    if refused:
+        assert response.json()["detail"][0]["type"] == "view_not_supported"
 
 
 async def test_a_platform_card_can_have_a_title_and_footer(async_client, async_session):
@@ -898,3 +926,75 @@ async def test_a_layout_save_waiting_on_the_lock_sees_a_card_removed_meanwhile(
 
     assert saved.status_code == 200, saved.text
     assert await _listed(race_client, options) == {"r": {"window": "7d"}}
+
+
+SAMPLE_PLACEMENTS = [
+    {"card_id": "sample:merged-prs-per-day", "placement_id": "s", "view": {}},
+    {"card_id": "merged-prs", "placement_id": "m", "view": {}},
+]
+
+
+async def test_a_layout_with_sample_cards_saves_and_reads_back(
+    async_client, async_session
+):
+    page, _options = _urls(await _factory(async_session))
+
+    await _put_layout(async_client, page, SAMPLE_PLACEMENTS, 0)
+
+    cards = (await async_client.get(page)).json()["cards"]
+    assert [(c["card_id"], c["placement_id"]) for c in cards] == [
+        ("sample:merged-prs-per-day", "s"),
+        ("merged-prs", "m"),
+    ]
+
+
+async def test_a_sample_card_keeps_the_options_it_is_saved_with(
+    async_client, async_session
+):
+    page, options = _urls(await _factory(async_session))
+    cards = [
+        {
+            "card_id": "sample:tokens-per-day",
+            "placement_id": "s",
+            "view": {"title": "Tokens"},
+        }
+    ]
+
+    await _put_layout(async_client, page, cards, 0)
+    patched = await async_client.patch(
+        f"{options}/s", json={"options": {"window": "7d"}}
+    )
+
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["card_id"] == "sample:tokens-per-day"
+    assert await _listed(async_client, options) == {
+        "s": {"title": "Tokens", "window": "7d"}
+    }
+
+
+@pytest.mark.parametrize(
+    "card_id", ["sample:", "sample:Bad", "sample:a:b", "samples:a", "other:a"]
+)
+async def test_a_sample_id_must_have_the_shape_of_a_card_id(
+    async_client, async_session, card_id
+):
+    page, _options = _urls(await _factory(async_session))
+
+    refused = await async_client.put(
+        page, json={"cards": [{"card_id": card_id}], "version": 0}
+    )
+
+    assert refused.status_code == 422, refused.text
+
+
+async def test_a_spec_update_keeps_sample_card_options(async_client, async_session):
+    factory = await _factory(async_session)
+    page, options = _urls(factory)
+    cards = [{"card_id": "sample:tokens-per-day", "placement_id": "s", "view": {}}]
+    await _put_layout(async_client, page, cards, 0)
+    await async_client.patch(f"{options}/s", json={"options": {"title": "Tokens"}})
+
+    await sweep_removed_cards(async_session, factory)
+    await async_session.commit()
+
+    assert await _rows(async_session) == {"s": {"title": "Tokens"}}

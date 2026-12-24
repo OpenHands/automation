@@ -7,7 +7,6 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 import openhands.automation.router as router_module
-from openhands.automation.factory.metrics import FactoryMetricsDefinition
 from openhands.automation.factory.specs import (
     FactorySpecPreflightError,
     FactorySpecPreflightResponse,
@@ -18,7 +17,7 @@ from openhands.automation.models import (
     Factory,
     FactoryPageCardOptions,
 )
-from openhands.automation.schemas import CronTrigger
+from openhands.automation.schemas import CronTrigger, FactoryMetrics
 
 
 BASE = "/api/automation/v1"
@@ -535,7 +534,7 @@ async def test_update_sweeps_the_options_of_a_card_the_spec_no_longer_declares(
     await async_session.commit()
     manifest = _preflight_response([_factory_automation_preview("keep")])
     assert manifest.factory is not None
-    manifest.factory.manifest.metrics = FactoryMetricsDefinition.model_validate(
+    manifest.factory.manifest.metrics = FactoryMetrics.model_validate(
         {
             "cards": [
                 {
