@@ -57,6 +57,20 @@ def _fixed_bucket(unit: TimeSeriesGroupBy) -> _BucketUnit:
     return _BUCKETS[unit]
 
 
+def bucket_step(group_by: TimeSeriesGroupBy) -> timedelta:
+    """The length of one ``group_by`` bucket."""
+    step = _fixed_bucket(group_by).step
+    if step is None:
+        raise ValueError(f"{group_by} buckets have no fixed length")
+    return step
+
+
+def floor_to_grain(at: datetime, grain: Literal["hour", "day", "week"]) -> datetime:
+    """The start of the ``grain`` period containing ``at``, where a key reported
+    by period counts its report."""
+    return _bucket_floor(at, grain)
+
+
 def group_by_finer_than_grain(group_by: TimeSeriesGroupBy, grain: OutcomeGrain) -> bool:
     """Whether reading in ``group_by`` buckets would split a ``grain`` period."""
     return _fixed_bucket(group_by).rank < _BUCKETS[grain].rank

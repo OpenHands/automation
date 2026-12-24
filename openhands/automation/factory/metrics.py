@@ -50,9 +50,11 @@ from openhands.automation.outcome_timeseries import (
     MAX_TIME_SERIES_POINTS,
     BucketState,
     TimeSeriesGroupBy,
+    bucket_step,
     cap_bucket_since,
     fill_events_points,
     fill_periods_points,
+    floor_to_grain,
     generate_bucket_starts,
     group_by_finer_than_grain,
 )
@@ -260,11 +262,33 @@ class MetricWindow(BaseModel):
     until: UtcDatetime
 
 
+class PreviousWindow(BaseModel):
+    since: UtcDatetime
+    until: UtcDatetime
+
+
+class PreviousMetric(BaseModel):
+    """What a card's headline is compared with, when its view has `compare`.
+
+    `value` is null when the previous window holds no facts (never 0), and
+    `window` is absent when no window comes before the headline's, as for `all`.
+    """
+
+    value: float | int | None
+    count: int
+    window: PreviousWindow | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
 class ScalarMetricResult(BaseModel):
     type: Literal["scalar"] = "scalar"
     value: float | int | None
     count: int
     window: MetricWindow
+    previous: PreviousMetric | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class TimeSeriesMetricPoint(BaseModel):
@@ -286,6 +310,9 @@ class TimeSeriesMetricResult(BaseModel):
     # Ratio cards only: the ratio of the totals over the window. Summing or
     # averaging the bucket ratios does not give it back.
     window_value: float | None = None
+    previous: PreviousMetric | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class TableMetricResult(BaseModel):
@@ -677,6 +704,12 @@ def _declared_view(card: FactorySpecMetricCardMetadata) -> MetricCardDefaultView
     return MetricCardDefaultView.model_validate(card.default_view.model_dump())
 
 
+def _table_compare_error(view: MetricCardDefaultView) -> str | None:
+    if view.compare is None:
+        return None
+    return "compare does not apply to a table card, which has no headline"
+
+
 def _whole_view_error(
     card: FactorySpecMetricCardMetadata,
     definitions: list[tuple[str, OutcomeKeyDefinition]],
@@ -687,8 +720,8 @@ def _whole_view_error(
     # A table is one snapshot: it has no buckets, and its preflight already
     # refuses the settings that need them.
     if isinstance(card, FactorySpecTableMetricCardMetadata):
-        return None
-    return view.bucket_error()
+        return _table_compare_error(view)
+    return view.bucket_error() or view.compare_error()
 
 
 def _effective_view(
@@ -735,11 +768,14 @@ def saved_view_error(
     if message := _view_error(card, _card_definitions(factory, card), view):
         return message
     if isinstance(card, FactorySpecTableMetricCardMetadata):
-        return None
+        return _table_compare_error(view)
     if card.sizes is not None and view.size is not None and view.size not in card.sizes:
         return f"Card {card_id!r} takes only the sizes {', '.join(card.sizes)}"
     if view.model_fields_set & {"chart", "headline", "group_by"}:
-        return _declared_view(card).with_layer(view).bucket_error()
+        if message := _declared_view(card).with_layer(view).bucket_error():
+            return message
+    if view.model_fields_set & {"compare", "headline", "window"}:
+        return _declared_view(card).with_layer(view).compare_error()
     return None
 
 
@@ -929,6 +965,206 @@ async def _read_scalar_metric_card(
     )
 
 
+async def _aggregate_between(
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    card: FactorySpecScalarMetricCardMetadata,
+    since: datetime,
+    until: datetime,
+) -> Aggregate:
+    """The card's own aggregation over `[since, until)`: what a read without
+    `group_by` would answer for that window."""
+    if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
+        return await _ratio_window_value(
+            session,
+            user,
+            factory,
+            card.query,
+            MetricWindow(label="previous", since=since, until=until),
+        )
+    return await aggregate_total(
+        session,
+        _fact_conditions(
+            user, factory.id, key=card.query.key, since=since, until=until
+        ),
+        card.query.operation,
+        OutcomeKeyDefinition.model_validate(
+            factory.outcome_keys[card.query.key]
+        ).reporting,
+        card.query.stream_name,
+    )
+
+
+def _previous_metric(
+    aggregate: Aggregate, since: datetime, until: datetime
+) -> PreviousMetric:
+    """No facts is null, even for a count or sum: with nothing before the
+    window there is nothing to compare, and the chip reads 'No prior data'."""
+    return PreviousMetric(
+        value=aggregate.value if aggregate.count else None,
+        count=aggregate.count,
+        window=PreviousWindow(since=since, until=until),
+    )
+
+
+_NO_PREVIOUS = PreviousMetric(value=None, count=0)
+
+
+async def _previous_of_scalar(
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    card: FactorySpecScalarMetricCardMetadata,
+    window: MetricWindow,
+) -> PreviousMetric:
+    """The window of the same length that ends where this one starts."""
+    if window.since is None:
+        return _NO_PREVIOUS
+    since = window.since - (window.until - window.since)
+    return _previous_metric(
+        await _aggregate_between(session, user, factory, card, since, window.since),
+        since,
+        window.since,
+    )
+
+
+def _previous_since(
+    factory: FactoryRow, card: FactorySpecScalarMetricCardMetadata, since: datetime
+) -> datetime:
+    """`since`, moved back to the start of its period for a key reported by
+    period: that key counts a report at its period's start, so a later `since`
+    would drop the period it falls in."""
+    for _key, definition in _card_definitions(factory, card):
+        if definition.reporting == "periods":
+            # OutcomeKeyDefinition requires a grain on a key reported by period,
+            # and a month grain is refused for every group_by of a series.
+            assert definition.grain is not None and definition.grain != "month"
+            return floor_to_grain(since, definition.grain)
+    return since
+
+
+async def _previous_buckets_last_value(
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    card: FactorySpecScalarMetricCardMetadata,
+    since: datetime,
+    end: datetime,
+    group_by: TimeSeriesGroupBy,
+    now: datetime,
+) -> PreviousMetric:
+    """The newest reported bucket of `[since, end)`, the way a `last` headline
+    reads a series."""
+    starts = generate_bucket_starts(since, end, group_by)
+    window = PreviousWindow(since=since, until=end)
+    if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata):
+        operand_conditions = _ratio_conditions(
+            user, factory, card.query, since=since, until=end
+        )
+    else:
+        operand_conditions = (
+            _fact_conditions(
+                user, factory.id, key=card.query.key, since=since, until=end
+            ),
+        )
+    series = [
+        await _operand_series(
+            session,
+            factory,
+            query,
+            conditions,
+            bucket_starts=starts,
+            until=now,
+            group_by=group_by,
+        )
+        for query, conditions in zip(
+            _aggregate_operands(card), operand_conditions, strict=True
+        )
+    ]
+    points = (
+        _ratio_points(*series)
+        if isinstance(card.query, FactorySpecRatioMetricCardQueryMetadata)
+        else series[0]
+    )
+    reported = [point for point in points if point.value is not None and point.count]
+    if not reported:
+        return PreviousMetric(value=None, count=0, window=window)
+    return PreviousMetric(
+        value=reported[-1].value, count=reported[-1].count, window=window
+    )
+
+
+async def _previous_of_series(
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    card: FactorySpecScalarMetricCardMetadata,
+    view: MetricCardDefaultView,
+    result: TimeSeriesMetricResult,
+) -> PreviousMetric:
+    """What the series' headline is compared with.
+
+    `last_full_bucket` compares the newest complete bucket with the bucket
+    before it. Any other headline compares the series' window, which starts at
+    the edge of the bucket that holds the requested start, with the window of
+    the same length that ends where it starts.
+    """
+    if not result.points:
+        return _NO_PREVIOUS
+    group_by = result.group_by
+    step = bucket_step(group_by)
+    if view.headline == "last_full_bucket":
+        complete = [point for point in result.points if point.state == "complete"]
+        if not complete:
+            return _NO_PREVIOUS
+        end = complete[-1].time
+        return _previous_metric(
+            await _aggregate_between(session, user, factory, card, end - step, end),
+            end - step,
+            end,
+        )
+    if result.window.label == "all":
+        return _NO_PREVIOUS
+    first = result.points[0].time
+    since = _previous_since(factory, card, first - (result.window.until - first))
+    if view.headline == "last":
+        return await _previous_buckets_last_value(
+            session, user, factory, card, since, first, group_by, result.window.until
+        )
+    return _previous_metric(
+        await _aggregate_between(session, user, factory, card, since, first),
+        since,
+        first,
+    )
+
+
+async def _with_previous(
+    *,
+    session: AsyncSession,
+    user: AuthenticatedUser,
+    factory: FactoryRow,
+    card: FactorySpecMetricCardMetadata,
+    view: MetricCardDefaultView,
+    entry: FactoryPageCardRead,
+) -> FactoryPageCardRead:
+    """Add `previous` to a read whose view asks to compare."""
+    result = entry.result
+    if view.compare is None or result is None:
+        return entry
+    # _effective_view refused compare on a table card.
+    assert isinstance(card, FactorySpecScalarMetricCardMetadata)
+    if isinstance(result, ScalarMetricResult):
+        result.previous = await _previous_of_scalar(
+            session, user, factory, card, result.window
+        )
+    elif isinstance(result, TimeSeriesMetricResult):
+        result.previous = await _previous_of_series(
+            session, user, factory, card, view, result
+        )
+    return entry
+
+
 async def _read_table_headline(
     *,
     session: AsyncSession,
@@ -1081,15 +1317,22 @@ async def _read_metric_card(
             as_of=as_of,
             view=view,
         )
-    return await _read_scalar_metric_card(
+    return await _with_previous(
         session=session,
         user=user,
         factory=factory,
         card=card,
-        placement_id=placement_id,
-        window=window,
-        as_of=as_of,
         view=view,
+        entry=await _read_scalar_metric_card(
+            session=session,
+            user=user,
+            factory=factory,
+            card=card,
+            placement_id=placement_id,
+            window=window,
+            as_of=as_of,
+            view=view,
+        ),
     )
 
 
@@ -1202,6 +1445,10 @@ def _card_change_fingerprint(entry: FactoryPageCardRead) -> str:
         window = result.get("window")
         if isinstance(window, dict):
             result["window"] = {"label": window.get("label")}
+        previous = result.get("previous")
+        if isinstance(previous, dict):
+            # A scalar's previous window moves with the clock, like its own.
+            previous.pop("window", None)
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 

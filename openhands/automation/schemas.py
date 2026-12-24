@@ -1748,6 +1748,27 @@ class FactoryMetricCardDefaultView(BaseModel):
             return "A last_full_bucket headline needs group_by to have buckets to read"
         return None
 
+    def compare_error(self) -> str | None:
+        """Why `compare` cannot be read with this view, if it cannot.
+
+        Only meaningful on a whole view, like `bucket_error`. A rate headline
+        has no compare. A view that names the `all` window itself has no window
+        before it, except with a last_full_bucket headline, which compares one
+        bucket with the one before it. A card that follows the page window is
+        not refused here: the page may choose `all` later, and its read then
+        has no previous value.
+        """
+        if self.compare is None:
+            return None
+        if self.headline == "rate":
+            return "compare does not apply to a rate headline"
+        if self.window == "all" and self.headline != "last_full_bucket":
+            return (
+                "compare needs a window with a previous one, and `all` has none "
+                "(a last_full_bucket headline can compare over `all`)"
+            )
+        return None
+
 
 class FactorySpecPluginMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")

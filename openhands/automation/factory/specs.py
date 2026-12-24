@@ -957,6 +957,25 @@ def _metric_card_bucket_errors(
     ]
 
 
+def _metric_card_compare_errors(
+    card: FactorySpecScalarMetricCardMetadata, index: int
+) -> list[FactorySpecPreflightError]:
+    view = card.default_view
+    if view is None or not (message := view.compare_error()):
+        return []
+    return [
+        FactorySpecPreflightError(
+            code="metric_card_view_unsupported",
+            location=f"factory.metrics.cards.{index}.default_view.compare",
+            message=f"Metric card `{card.id}` is invalid: {message}.",
+            hint=(
+                "Remove default_view.compare, or give the card a window and "
+                "headline that have a previous one."
+            ),
+        )
+    ]
+
+
 def _metric_card_view_errors(
     card: FactorySpecScalarMetricCardMetadata | FactorySpecTableMetricCardMetadata,
     index: int,
@@ -981,6 +1000,7 @@ def _metric_card_view_errors(
     else:
         unsupported, card_type = _TABLE_ONLY_VIEW_FIELDS, "metric"
         errors += _metric_card_bucket_errors(card, index)
+        errors += _metric_card_compare_errors(card, index)
     if view is None:
         return errors
     return errors + [
