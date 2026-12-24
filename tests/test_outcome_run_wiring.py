@@ -12,10 +12,13 @@ from openhands.automation.preset_router import (
     _generate_tarball,
 )
 from openhands.automation.presets.outcome_prompt import (
-    conversation_secret_env,
+    conversation_run_context,
     outcome_context_section,
     outcome_secret_env,
 )
+from openhands.sdk.automation import automation_conversation_kwargs
+from openhands.sdk.conversation.request import StartConversationRequest
+from openhands.sdk.workspace.local import LocalWorkspace
 
 
 def test_outcome_env_is_factory_gated_and_uses_scoped_outcome_token():
@@ -98,9 +101,10 @@ def test_worker_context_contains_only_current_run_tags():
         "AUTOMATION_USER_ID": "owner",
         "AUTOMATION_KV_TOKEN": "private",
     }
-    context = conversation_secret_env(env)
+    tags, context = conversation_run_context(env)
     assert set(context) == {"AUTOMATION_CONVERSATION_TAGS"}
-    assert json.loads(context["AUTOMATION_CONVERSATION_TAGS"]) == {
+    assert json.loads(context["AUTOMATION_CONVERSATION_TAGS"]) == tags
+    assert tags == {
         "automationtrigger": "automation",
         "automationrunid": "run-1",
         "automationid": "automation-1",
@@ -108,7 +112,7 @@ def test_worker_context_contains_only_current_run_tags():
     }
     assert outcome_context_section(env) is None
     del env["AUTOMATION_RUN_ID"]
-    assert conversation_secret_env(env) == {}
+    assert conversation_run_context(env) == ({}, {})
 
 
 def test_worker_context_preserves_outcome_credentials_across_runs():
@@ -116,11 +120,32 @@ def test_worker_context_preserves_outcome_credentials_across_runs():
         "AUTOMATION_OUTCOME_URL": "https://api.example/v1/outcomes",
         "AUTOMATION_OUTCOME_TOKEN": "outcome-only",
     }
-    assert conversation_secret_env(env) == env
+    assert conversation_run_context(env) == ({}, env)
     for run_id in ("first", "second"):
-        context = conversation_secret_env({**env, "AUTOMATION_RUN_ID": run_id})
-        assert json.loads(context.pop("AUTOMATION_CONVERSATION_TAGS")) == {
+        tags, context = conversation_run_context({**env, "AUTOMATION_RUN_ID": run_id})
+        assert json.loads(context.pop("AUTOMATION_CONVERSATION_TAGS")) == tags
+        assert tags == {
             "automationtrigger": "automation",
             "automationrunid": run_id,
         }
         assert context == env
+
+
+def test_manager_and_worker_share_bounded_tags_without_experiment_fields(tmp_path):
+    name = "🏗" * 500
+    tags, secrets = conversation_run_context(
+        {"AUTOMATION_NAME": name, "AUTOMATION_RUN_ID": "run"}
+    )
+    launch = StartConversationRequest(
+        workspace=LocalWorkspace(working_dir=str(tmp_path)),
+        agent_profile_id=uuid.uuid4(),
+        **automation_conversation_kwargs(
+            metadata={"automation.name": name, "automation.run_id": "run"},
+            conversation_tags=tags | {"variant": "control"},
+        ),
+    )
+    worker_tags = json.loads(secrets["AUTOMATION_CONVERSATION_TAGS"])
+    assert worker_tags["automationname"] == name[:256]
+    assert "variant" not in worker_tags
+    assert launch.tags == worker_tags | {"variant": "control"}
+    assert launch.observability_metadata["automation.name"] == name
