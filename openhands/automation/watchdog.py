@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Final
 from uuid import UUID
 
-from sqlalchemy import delete, inspect, select, update
+from sqlalchemy import and_, delete, func, inspect, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
@@ -52,6 +52,11 @@ from openhands.automation.utils.agent_server import (
 )
 from openhands.automation.utils.api_key import APIKeyError
 from openhands.automation.utils.change_events import SYSTEM_ACTOR, set_audit_actor
+from openhands.automation.utils.conversation_cleanup import (
+    ConversationOutcome,
+    check_run_conversation,
+    delete_run_conversation,
+)
 from openhands.automation.utils.run import record_first_run_outcome
 from openhands.automation.utils.run_status_detail import (
     RunStatusDetailKind,
@@ -782,13 +787,97 @@ def _is_expired(timestamp: datetime | float, cutoff: datetime) -> bool:
         return False
 
 
-def _is_terminal(status: AutomationRunStatus) -> bool:
-    return status in {
+_TERMINAL_STATUSES: Final = frozenset(
+    {
         AutomationRunStatus.COMPLETED,
         AutomationRunStatus.FAILED,
         AutomationRunStatus.CANCELLED,
         AutomationRunStatus.SKIPPED,
     }
+)
+
+
+def _is_terminal(status: AutomationRunStatus) -> bool:
+    return status in _TERMINAL_STATUSES
+
+
+async def _clean_up_conversation(
+    session_factory: async_sessionmaker[AsyncSession],
+    run_id: UUID,
+    cutoff: datetime,
+) -> ConversationOutcome:
+    """Delete an expired run's conversation, if nobody uses or needs it.
+
+    DELETED and IDLE mean the run's workspace can go too. IDLE is a
+    conversation that stays although nobody used it since ``cutoff``: its
+    subject's next event will continue it. ACTIVE means both must stay.
+    """
+    async with session_factory() as session:
+        set_audit_actor(session, SYSTEM_ACTOR)
+        run = await session.get(AutomationRun, run_id)
+        if run is None or not run.conversation_id:
+            return ConversationOutcome.IDLE
+        try:
+            # The id comes from the run's own callback and goes into a URL.
+            conversation_id = str(UUID(run.conversation_id))
+        except ValueError:
+            logger.warning(
+                "Run %s has a malformed conversation id; not deleting it", run_id
+            )
+            return ConversationOutcome.IDLE
+
+        # Runs about the same subject share one conversation. One that has not
+        # reported its conversation yet is found by subject.
+        same_conversation = AutomationRun.conversation_id.in_(
+            {run.conversation_id, conversation_id}
+        )
+        if run.subject_key is not None:
+            same_conversation = or_(
+                same_conversation,
+                and_(
+                    AutomationRun.automation_id == run.automation_id,
+                    AutomationRun.subject_key == run.subject_key,
+                ),
+            )
+        used_by = await session.scalar(
+            select(AutomationRun.id)
+            .where(
+                same_conversation,
+                or_(
+                    AutomationRun.status.not_in(_TERMINAL_STATUSES),
+                    and_(
+                        AutomationRun.id != run.id,
+                        func.coalesce(
+                            AutomationRun.completed_at, AutomationRun.created_at
+                        )
+                        >= cutoff,
+                    ),
+                ),
+            )
+            .limit(1)
+        )
+        routed_by = await session.scalar(
+            select(AutomationRun.id)
+            .where(
+                same_conversation,
+                AutomationRun.subject_key.is_not(None),
+                AutomationRun.subject_released_at.is_(None),
+            )
+            .limit(1)
+        )
+
+    if used_by is not None:
+        logger.debug(
+            "Keeping conversation %s of expired run %s: run %s still uses it",
+            conversation_id,
+            run_id,
+            used_by,
+        )
+        return ConversationOutcome.ACTIVE
+    outcome = await check_run_conversation(run, conversation_id, cutoff)
+    if outcome is not ConversationOutcome.IDLE or routed_by is not None:
+        return outcome
+    return await delete_run_conversation(run, conversation_id)
 
 
 def _delete_workspace(
@@ -808,6 +897,11 @@ async def purge_terminal_workspaces(
     deferred_last_cycle: set[UUID] | None = None,
 ) -> PurgeResult:
     """Purge expired terminal and inactive orphan workspace directories.
+
+    An expired run's conversation is deleted through the agent server first.
+    While a person, the agent or another run still uses that conversation,
+    both it and the workspace it works in stay. When the agent server fails,
+    the workspace stays too, so a later cycle finds the run and retries.
 
     The module batch constant bounds both the successful deletions and the
     classification candidate set. Failed/refused attempts and candidates that
@@ -843,7 +937,7 @@ async def purge_terminal_workspaces(
         ),
     )[:candidate_window_size]
 
-    by_id: dict[UUID, tuple[AutomationRunStatus, datetime | None]] = {}
+    by_id: dict[UUID, tuple[AutomationRunStatus, datetime | None, bool]] = {}
     candidate_ids = [run_id for run_id, _root_mtime in ordered_candidates]
     if candidate_ids:
         # The single query is safe because the candidate list is bounded by
@@ -854,16 +948,18 @@ async def purge_terminal_workspaces(
                 AutomationRun.id,
                 AutomationRun.status,
                 AutomationRun.completed_at,
+                AutomationRun.conversation_id,
             ).where(AutomationRun.id.in_(candidate_ids))
             rows = (await session.execute(stmt)).all()
             by_id.update(
-                (run_id, (status, completed_at))
-                for run_id, status, completed_at in rows
+                (run_id, (status, completed_at, bool(conversation_id)))
+                for run_id, status, completed_at, conversation_id in rows
             )
 
     deleted = missing = refused = errors = bytes_freed = 0
     deferred_this_cycle: set[UUID] = set()
     failed_this_cycle: set[UUID] = set()
+    agent_server_unreachable = False
     for run_id, root_mtime in ordered_candidates:
         if deleted >= batch_size:
             break
@@ -871,8 +967,9 @@ async def purge_terminal_workspaces(
             break
 
         row = by_id.get(run_id)
+        has_conversation = False
         if row is not None:
-            status, completed_at = row
+            status, completed_at, has_conversation = row
             if not _is_terminal(status):
                 deferred_this_cycle.add(run_id)
                 continue
@@ -888,6 +985,28 @@ async def purge_terminal_workspaces(
             continue
         if shutdown_event is not None and shutdown_event.is_set():
             break
+
+        if has_conversation:
+            if agent_server_unreachable:
+                # One timeout per cycle is enough; the rest would only hold up
+                # the watchdog's other work.
+                deferred_this_cycle.add(run_id)
+                continue
+            outcome = await _clean_up_conversation(session_factory, run_id, cutoff)
+            if outcome is ConversationOutcome.ACTIVE:
+                deferred_this_cycle.add(run_id)
+                continue
+            if outcome in (
+                ConversationOutcome.FAILED,
+                ConversationOutcome.UNREACHABLE,
+            ):
+                agent_server_unreachable = outcome is ConversationOutcome.UNREACHABLE
+                errors += 1
+                deferred_this_cycle.add(run_id)
+                failed_this_cycle.add(run_id)
+                continue
+            if shutdown_event is not None and shutdown_event.is_set():
+                break
 
         delete_result = await asyncio.to_thread(
             _delete_workspace, workspace_base, run_id
