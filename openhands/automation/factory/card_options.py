@@ -46,6 +46,10 @@ from openhands.automation.schemas import (
 
 
 PLATFORM_PREFIX: Final = "platform:"
+# Canvas draws these from its own fixtures. The service stores their placements
+# and options and knows nothing else about them.
+SAMPLE_PREFIX: Final = "sample:"
+_OPAQUE_PREFIXES: Final = (PLATFORM_PREFIX, SAMPLE_PREFIX)
 
 router = APIRouter(prefix="/v1/factories", tags=["Factory page card options"])
 
@@ -210,7 +214,7 @@ async def sweep_page_options(
 
 
 def _has_declaration(factory: FactoryRow, card_id: str) -> bool:
-    return card_id.startswith(PLATFORM_PREFIX) or card_id in _declared(factory)
+    return card_id.startswith(_OPAQUE_PREFIXES) or card_id in _declared(factory)
 
 
 async def save_sent_options(
@@ -286,7 +290,7 @@ async def sweep_removed_cards(session: AsyncSession, factory: FactoryRow) -> Non
     gone = [
         row.placement_id
         for row in rows
-        if not row.card_id.startswith(PLATFORM_PREFIX) and row.card_id not in declared
+        if not row.card_id.startswith(_OPAQUE_PREFIXES) and row.card_id not in declared
     ]
     if gone:
         await session.execute(
