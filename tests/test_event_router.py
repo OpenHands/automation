@@ -93,6 +93,49 @@ def github_pr_payload() -> dict:
 
 
 @pytest.fixture
+def github_review_comment_payload() -> dict:
+    """Sample GitHub pull_request_review_comment.created event payload."""
+    return {
+        "event_type": "pull_request_review_comment",
+        "payload": {
+            "action": "created",
+            "comment": {
+                "id": 501,
+                "body": "@openhands please handle the empty case",
+                "path": "src/app.py",
+                "line": 12,
+                "start_line": 10,
+                "side": "RIGHT",
+                "start_side": "RIGHT",
+                "original_line": 12,
+                "original_start_line": 10,
+                "subject_type": "line",
+                "diff_hunk": "@@ -8,3 +8,5 @@\n+first\n+second\n+third",
+                "commit_id": "abc123",
+                "user": {"id": 1, "login": "testuser"},
+                "html_url": "https://github.com/org/test-repo/pull/42#discussion_r501",
+            },
+            "pull_request": {
+                "id": 1,
+                "number": 42,
+                "title": "Test PR",
+                "state": "open",
+                "head": {"ref": "feature/test", "sha": "abc123"},
+                "base": {"ref": "main", "sha": "def456"},
+                "user": {"id": 1, "login": "testuser"},
+            },
+            "repository": {
+                "id": 123,
+                "name": "test-repo",
+                "full_name": "org/test-repo",
+                "private": False,
+            },
+            "sender": {"id": 1, "login": "testuser"},
+        },
+    }
+
+
+@pytest.fixture
 def github_workflow_run_payload() -> dict:
     """Sample GitHub workflow_run.completed event payload for a failed run."""
     return {
@@ -261,6 +304,7 @@ async def test_requested_github_event_types_returns_supported_event_families(
     assert data["event_types"] == [
         "pull_request",
         "pull_request_review",
+        "pull_request_review_comment",
         "issues",
         "issue_comment",
         "push",
@@ -276,6 +320,7 @@ async def test_requested_github_event_types_returns_supported_event_families(
     }
     assert {rule["event_type"] for rule in data["event_detection_rules"]} >= {
         "pull_request",
+        "pull_request_review_comment",
         "issue_comment",
         "push",
     }
@@ -553,6 +598,68 @@ async def test_receive_github_workflow_run_failure_creates_run(
     assert data["received"] is True
     assert data["matched"] == 1
     assert len(data["runs_created"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_receive_github_review_comment_creates_run_with_its_location(
+    async_client: AsyncClient,
+    org_id: uuid.UUID,
+    github_review_comment_payload: dict,
+    async_session,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_authenticated_user,
+):
+    """An inline comment starts only its own automation, which can read where it is."""
+    monkeypatch.setenv("AUTOMATION_WEBHOOK_SECRET", "test-secret")
+
+    automations = {
+        on: Automation(
+            id=uuid.uuid4(),
+            user_id=mock_authenticated_user.user_id,
+            org_id=org_id,
+            name=f"On {on}",
+            tarball_path="oh-internal://uploads/test.tar.gz",
+            entrypoint="python main.py",
+            trigger={
+                "type": "event",
+                "source": "github",
+                "on": on,
+                "filter": "icontains(comment.body, '@openhands')",
+            },
+        )
+        for on in (
+            "pull_request_review_comment.created",
+            "issue_comment.created",
+            "pull_request_review.*",
+            "pull_request.*",
+        )
+    }
+    expected_id = automations["pull_request_review_comment.created"].id
+    async_session.add_all(automations.values())
+    await async_session.commit()
+
+    signature, body = sign_payload(github_review_comment_payload, "test-secret")
+
+    response = await async_client.post(
+        f"/api/automation/v1/events/{org_id}/github",
+        content=body,
+        headers={
+            "X-Hub-Signature-256": signature,
+            "Content-Type": "application/json",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["matched"] == 1
+    run = (await async_session.execute(select(AutomationRun))).scalars().one()
+    assert run.automation_id == expected_id
+    assert run.event_payload is not None
+    assert run.event_payload["event_key"] == "pull_request_review_comment.created"
+    assert run.event_payload["pull_request"]["number"] == 42
+    sent = github_review_comment_payload["payload"]["comment"]
+    stored = run.event_payload["comment"]
+    for field in ("body", "path", "line", "start_line", "side", "diff_hunk"):
+        assert stored[field] == sent[field]
 
 
 @pytest.mark.asyncio

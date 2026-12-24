@@ -105,6 +105,14 @@ _EVENT_LABELS: dict[str, dict[str, tuple[str, str]]] = {
         "pull_request.closed": ("Pull request closed", "Pull requests"),
         "pull_request_review.*": ("Pull request reviews — all actions", "Reviews"),
         "pull_request_review.submitted": ("Pull request review submitted", "Reviews"),
+        "pull_request_review_comment.*": (
+            "Pull request inline comments — all actions",
+            "Comments",
+        ),
+        "pull_request_review_comment.created": (
+            "Pull request inline comment added",
+            "Comments",
+        ),
         "push": ("Commits pushed", "Repositories"),
         "release.*": ("Releases — all actions", "Releases"),
         "release.published": ("Release published", "Releases"),

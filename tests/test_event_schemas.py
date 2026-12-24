@@ -12,12 +12,14 @@ from openhands.automation.event_schemas.bitbucket_data_center import (
 from openhands.automation.event_schemas.detection import EventTypeDetector
 from openhands.automation.event_schemas.github import (
     GITHUB_DETECTION_RULES,
+    MAX_DIFF_HUNK_CHARS,
     CheckRunPayload,
     CheckRunSuite,
     CheckSuitePayload,
     IssueCommentPayload,
     IssuesPayload,
     PullRequestPayload,
+    PullRequestReviewCommentPayload,
     PullRequestReviewPayload,
     PushPayload,
     ReleasePayload,
@@ -478,6 +480,41 @@ class TestTriggerMatching:
 
         assert (
             matches_trigger(trigger, "github", "pull_request.opened", payload) is True
+        )
+
+
+class TestReviewCommentTriggers:
+    """An inline comment's key matches its own triggers and no other type's."""
+
+    @pytest.mark.parametrize(
+        ("on", "filter_expr", "expected"),
+        [
+            ("pull_request_review_comment.created", None, True),
+            ("pull_request_review_comment.*", None, True),
+            (
+                "pull_request_review_comment.created",
+                "icontains(comment.body, '@openhands') && glob(comment.path, 'src/*')",
+                True,
+            ),
+            (
+                "pull_request_review_comment.created",
+                "glob(comment.path, 'docs/*')",
+                False,
+            ),
+            ("issue_comment.created", None, False),
+            ("pull_request_review.*", None, False),
+            ("pull_request.*", None, False),
+        ],
+    )
+    def test_matching(self, on: str, filter_expr: str | None, expected: bool):
+        payload = {"comment": {"body": "@openhands fix this", "path": "src/app.py"}}
+        trigger = EventTrigger(source="github", on=on, filter=filter_expr)
+
+        assert (
+            matches_trigger(
+                trigger, "github", "pull_request_review_comment.created", payload
+            )
+            is expected
         )
 
 
@@ -1025,6 +1062,65 @@ class TestGitHubAutoDetection:
         assert isinstance(event, PullRequestReviewPayload)
         assert event.event_key == "pull_request_review.submitted"
 
+    def _review_comment_payload(self, **comment: object) -> dict:
+        """An inline comment; GitHub sends its pull request without `merged`."""
+        return {
+            **self._base_payload(),
+            "action": "created",
+            "comment": {
+                "id": 1,
+                "body": "Handle the empty case",
+                "path": "src/app.py",
+                "line": 12,
+                "side": "RIGHT",
+                "diff_hunk": "@@ -8,3 +8,5 @@\n+value",
+                "user": {"id": 1, "login": "testuser"},
+                **comment,
+            },
+            "pull_request": {
+                "number": 42,
+                "title": "Test PR",
+                "state": "open",
+                "head": {"ref": "feature", "sha": "abc"},
+                "base": {"ref": "main", "sha": "def"},
+                "user": {"id": 1, "login": "testuser"},
+            },
+        }
+
+    def test_detect_pull_request_review_comment(self):
+        """Detect an inline comment (has both pull_request AND comment)."""
+        payload = self._review_comment_payload()
+
+        assert detect_github_event_type(payload) == "pull_request_review_comment"
+
+        event = parse_github_event_auto(payload)
+        assert isinstance(event, PullRequestReviewCommentPayload)
+        assert event.event_key == "pull_request_review_comment.created"
+        assert event.comment.body == "Handle the empty case"
+        assert event.comment.path == "src/app.py"
+        assert event.comment.line == 12
+
+    def test_review_comment_without_a_current_line_still_parses(self):
+        """GitHub sends a null `line` for a reply in an outdated thread."""
+        event = parse_github_event_auto(
+            self._review_comment_payload(line=None, original_line=9, in_reply_to_id=7)
+        )
+
+        assert isinstance(event, PullRequestReviewCommentPayload)
+        assert event.comment.line is None
+        assert event.comment.original_line == 9
+        assert event.comment.in_reply_to_id == 7
+
+    def test_review_comment_keeps_the_end_of_a_long_diff_hunk(self):
+        """The commented line ends the hunk, so the start is what gets cut."""
+        hunk = "+x\n" * MAX_DIFF_HUNK_CHARS + "+commented line"
+        event = parse_github_event_auto(self._review_comment_payload(diff_hunk=hunk))
+
+        assert isinstance(event, PullRequestReviewCommentPayload)
+        assert event.comment.diff_hunk is not None
+        assert len(event.comment.diff_hunk) == MAX_DIFF_HUNK_CHARS
+        assert event.comment.diff_hunk.endswith("+commented line")
+
     def test_detect_issue_comment(self):
         """Detect issue_comment event (has both issue AND comment)."""
         payload = {
@@ -1281,6 +1377,7 @@ class TestGitHubDetectionRules:
         # Core event types should be detectable
         assert "pull_request" in supported
         assert "pull_request_review" in supported
+        assert "pull_request_review_comment" in supported
         assert "issues" in supported
         assert "issue_comment" in supported
         assert "push" in supported
