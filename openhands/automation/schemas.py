@@ -1,6 +1,7 @@
 """Pydantic request/response schemas for the API."""
 
 import json
+import logging
 import re
 import uuid
 import warnings
@@ -14,6 +15,7 @@ from pydantic import (
     Field,
     StringConstraints,
     Tag,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -82,6 +84,8 @@ from openhands.workspace import RepoSource
 if TYPE_CHECKING:
     from openhands.automation.models import Factory as FactoryRow
 
+
+logger = logging.getLogger("automation.schemas")
 
 # Allowed URI schemes for tarball_path (includes internal upload scheme)
 _TARBALL_SCHEME_RE = re.compile(r"^(s3|gs|https?|oh-internal)://")
@@ -1869,6 +1873,34 @@ class FactorySpecMetadata(BaseModel):
     )
 
 
+def _read_spec_metadata(factory: "FactoryRow") -> FactorySpecMetadata | None:
+    """The factory's stored spec metadata, without metrics this release cannot read.
+
+    A stored card that breaks a card model limit fails to load. Rows come from
+    validated manifests, so this only happens to a hand-edited row or after a
+    limit is tightened. Dropping the metrics keeps the factory readable and
+    listable; the factory's metric reads still report the bad card.
+    """
+    raw = factory.spec_metadata
+    if raw is None:
+        return None
+    try:
+        return FactorySpecMetadata.model_validate(raw)
+    except ValidationError:
+        if "metrics" not in raw:
+            raise
+        without_metrics = {key: value for key, value in raw.items() if key != "metrics"}
+        # Anything else that is wrong is still an error.
+        metadata = FactorySpecMetadata.model_validate(without_metrics)
+        logger.warning(
+            "Factory %s has stored metric cards this release cannot read; "
+            "returning it without them",
+            factory.id,
+            exc_info=True,
+        )
+        return metadata
+
+
 class Factory(BaseModel):
     id: uuid.UUID
     name: str
@@ -1901,11 +1933,7 @@ class Factory(BaseModel):
         from openhands.automation.outcome_key_registry import OutcomeKeys
 
         outcome_keys = OutcomeKeys.read(factory.outcome_keys)
-        spec_metadata = (
-            FactorySpecMetadata.model_validate(factory.spec_metadata)
-            if factory.spec_metadata is not None
-            else None
-        )
+        spec_metadata = _read_spec_metadata(factory)
         metric_cards = (
             spec_metadata.metrics.cards
             if spec_metadata and spec_metadata.metrics

@@ -287,6 +287,41 @@ async def test_factory_detail_exposes_ordered_metric_card_descriptors(
     ]
 
 
+async def test_factory_with_unreadable_stored_cards_stays_readable(
+    async_client, async_session, metric_world
+):
+    """A stored card that breaks a model limit drops only the factory's cards.
+
+    Rows come from validated manifests, so this is a hand-edited row or a limit
+    tightened after the row was written. The factory still loads and lists, and
+    the page read reports the bad declaration per card.
+    """
+    factory, _automation, _run, _token = metric_world
+    metadata = dict(factory.spec_metadata)
+    cards = [dict(card) for card in metadata["metrics"]["cards"]]
+    cards[0]["display"] = {**cards[0]["display"], "unit": "u" * 41}
+    metadata["metrics"] = {"cards": cards}
+    factory.spec_metadata = metadata
+    await async_session.commit()
+
+    detail = await async_client.get(f"/api/automation/v1/factories/{factory.id}")
+    listed = await async_client.get("/api/automation/v1/factories")
+    reads = await async_client.post(
+        reads_url(factory),
+        json={"window": "7d", "cards": [{"card_id": "merged-prs"}]},
+    )
+
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["metric_cards"] == []
+    assert detail.json()["spec_managed"] is True
+    assert "metrics" not in detail.json()["spec_metadata"]
+    assert listed.status_code == 200, listed.text
+    assert [item["id"] for item in listed.json()["factories"]] == [str(factory.id)]
+    assert reads.status_code == 200, reads.text
+    [entry] = reads.json()["cards"]
+    assert entry["error"]["code"] == "metrics_declaration_invalid"
+
+
 async def test_factory_page_reads_respects_expensive_reads_flag(
     async_client, metric_world, monkeypatch
 ):
