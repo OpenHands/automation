@@ -9,6 +9,8 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import stat
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from enum import StrEnum
@@ -60,6 +62,22 @@ def dir_size(path: Path) -> int:
     return total
 
 
+def _clear_readonly_and_retry(
+    func: Callable[[str], object], path: str, exc: BaseException
+) -> None:
+    """`shutil.rmtree` onexc hook: clear a read-only bit, then retry once.
+
+    Windows refuses to delete a read-only file, and Git writes its object and
+    pack files read-only. Without this, a run workspace holding a Git checkout
+    fails with ``[WinError 5] Access is denied`` on every retention sweep and
+    is never reclaimed. Anything other than a permission error is re-raised.
+    """
+    if not isinstance(exc, PermissionError):
+        raise exc
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
 def workspace_path(runs_root: Path, run_id: UUID) -> Path:
     """Build a run path from a typed UUID, never from raw path input."""
     return runs_root / str(run_id)
@@ -93,7 +111,7 @@ def delete_workspace(runs_root: Path, run_id: UUID) -> WorkspaceDeleteResult:
 
     size = dir_size(path)
     try:
-        shutil.rmtree(path)
+        shutil.rmtree(path, onexc=_clear_readonly_and_retry)
         return WorkspaceDeleteResult(DeleteOutcome.DELETED, size)
     except FileNotFoundError:
         return WorkspaceDeleteResult(DeleteOutcome.MISSING, 0)
