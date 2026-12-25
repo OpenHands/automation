@@ -772,7 +772,7 @@ class ServiceSettings(BaseSettings):
     consecutive_failure_disable_window_hours: float = 24.0
 
     # Workspace retention for local mode
-    # Set to 0 to disable workspace purging.
+    # Set to 0 to disable workspace purging: every run's workspace is kept.
     workspace_retention_seconds: int = Field(default=604800, ge=0)  # 7 days
 
     # Cloud mode: how long after a run ends before its sandbox is deleted.

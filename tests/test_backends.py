@@ -1,6 +1,7 @@
 """Tests for execution backends."""
 
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -290,6 +291,7 @@ class TestLocalAgentServerBackend:
             )
 
     def _cleanup_backend(self, mock_run, workspace_base):
+        mock_run.started_at = None
         return LocalAgentServerBackend(
             agent_server_url="http://localhost:3000",
             api_key="local-key",
@@ -297,44 +299,221 @@ class TestLocalAgentServerBackend:
             workspace_base=str(workspace_base),
         )
 
+    @staticmethod
+    def _agent_server(conversations, paused=None):
+        """Serve the conversation search and pause routes for ``conversations``."""
+        real = httpx.AsyncClient
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/acp/conversations/search":
+                return httpx.Response(404)
+            if request.url.path == "/api/conversations/search":
+                return httpx.Response(
+                    200, json={"items": conversations, "next_page_id": None}
+                )
+            if request.url.path.endswith("/pause") and paused is not None:
+                paused.append(request.url.path.split("/")[3])
+                return httpx.Response(200, json={"success": True})
+            return httpx.Response(404)
+
+        return patch(
+            "openhands.automation.utils.agent_server.httpx.AsyncClient",
+            lambda **kwargs: real(transport=httpx.MockTransport(handler), **kwargs),
+        )
+
+    @staticmethod
+    def _conversation(run_id, status, conversation_id="c1"):
+        return {
+            "id": conversation_id,
+            "execution_status": status,
+            "created_at": "2026-01-01T00:00:00Z",
+            "tags": {"automationrunid": str(run_id)},
+        }
+
+    @staticmethod
+    def _workspace(tmp_path, run_id):
+        workspace = local_runs_root(tmp_path) / str(run_id)
+        workspace.mkdir(parents=True)
+        (workspace / "work.txt").write_text("agent output", encoding="utf-8")
+        return workspace
+
     @pytest.mark.asyncio
-    async def test_cleanup_removes_only_this_runs_workspace(self, mock_run, tmp_path):
-        """#422: a finished run must not leave its uv environment behind."""
+    async def test_cleanup_pauses_an_unfinished_conversation_and_keeps_its_work(
+        self, mock_run, tmp_path
+    ):
+        """A timed-out run's agent must stop, and its work stays for the user."""
         run_id = uuid.uuid4()
-        other_id = uuid.uuid4()
-        runs_root = local_runs_root(tmp_path)
-        for candidate in (run_id, other_id):
-            (runs_root / str(candidate)).mkdir(parents=True)
-            (runs_root / str(candidate) / "env.bin").write_bytes(b"x" * 32)
+        workspace = self._workspace(tmp_path, run_id)
+        paused: list[str] = []
+        conversations = [
+            self._conversation(run_id, "running"),
+            self._conversation(uuid.uuid4(), "running", "other-run"),
+        ]
 
-        backend = self._cleanup_backend(mock_run, tmp_path)
-        await backend.cleanup_after_verification(str(run_id))
+        with self._agent_server(conversations, paused):
+            backend = self._cleanup_backend(mock_run, tmp_path)
+            await backend.cleanup_after_verification(str(run_id))
 
-        assert not (runs_root / str(run_id)).exists()
-        assert (runs_root / str(other_id) / "env.bin").exists()
-
-    @pytest.mark.asyncio
-    async def test_cleanup_refuses_a_run_id_that_is_not_a_uuid(
-        self, mock_run, tmp_path
-    ):
-        """A traversing run id must never reach rmtree."""
-        runs_root = local_runs_root(tmp_path)
-        sibling = runs_root.parent / "evil"
-        sibling.mkdir(parents=True)
-        (sibling / "keep.txt").write_text("keep", encoding="utf-8")
-
-        backend = self._cleanup_backend(mock_run, tmp_path)
-        await backend.cleanup_after_verification("../evil")
-
-        assert (sibling / "keep.txt").exists()
+        assert paused == ["c1"]
+        assert (workspace / "work.txt").exists()
 
     @pytest.mark.asyncio
-    async def test_cleanup_of_a_missing_workspace_does_not_raise(
+    async def test_cleanup_finds_the_conversation_past_the_first_page(
         self, mock_run, tmp_path
     ):
-        """Cleanup runs after a crash too, where the directory may be gone."""
-        backend = self._cleanup_backend(mock_run, tmp_path)
-        await backend.cleanup_after_verification(str(uuid.uuid4()))
+        run_id = uuid.uuid4()
+        workspace = self._workspace(tmp_path, run_id)
+        paused: list[str] = []
+        pages = {
+            None: {
+                "items": [self._conversation(uuid.uuid4(), "running", "x")],
+                "next_page_id": "p2",
+            },
+            "p2": {
+                "items": [self._conversation(run_id, "running")],
+                "next_page_id": None,
+            },
+        }
+        real = httpx.AsyncClient
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/pause"):
+                paused.append(request.url.path.split("/")[3])
+                return httpx.Response(200, json={"success": True})
+            return httpx.Response(200, json=pages[request.url.params.get("page_id")])
+
+        with patch(
+            "openhands.automation.utils.agent_server.httpx.AsyncClient",
+            lambda **kwargs: real(transport=httpx.MockTransport(handler), **kwargs),
+        ):
+            backend = self._cleanup_backend(mock_run, tmp_path)
+            await backend.cleanup_after_verification(str(run_id))
+
+        assert paused == ["c1"]
+        assert (workspace / "work.txt").exists()
+
+    @pytest.mark.asyncio
+    async def test_cleanup_keeps_the_workspace_of_a_finished_run(
+        self, mock_run, tmp_path
+    ):
+        """Workspaces are left to the retention purge, finished or not."""
+        run_id = uuid.uuid4()
+        workspace = self._workspace(tmp_path, run_id)
+        paused: list[str] = []
+        conversations = [
+            self._conversation(run_id, "finished"),
+            self._conversation(run_id, "error", "c2"),
+        ]
+
+        with self._agent_server(conversations, paused):
+            backend = self._cleanup_backend(mock_run, tmp_path)
+            await backend.cleanup_after_verification(str(run_id))
+
+        assert paused == []
+        assert (workspace / "work.txt").exists()
+
+    @pytest.mark.asyncio
+    async def test_cleanup_stops_the_command_and_finds_acp_conversations(
+        self, mock_run, tmp_path
+    ):
+        """The ACP route lists ACP conversations, which the plain search skips."""
+        run_id = uuid.uuid4()
+        requests: list[str] = []
+        real = httpx.AsyncClient
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request.url.path)
+            if request.url.path == "/api/acp/conversations/search":
+                page = {"items": [self._conversation(run_id, "running")]}
+                return httpx.Response(200, json={**page, "next_page_id": None})
+            return httpx.Response(200, json={"success": True})
+
+        with (
+            patch(
+                "openhands.automation.utils.agent_server.httpx.AsyncClient",
+                lambda **kwargs: real(transport=httpx.MockTransport(handler), **kwargs),
+            ),
+            patch(
+                "openhands.automation.backends.local.stop_bash_command",
+                new_callable=AsyncMock,
+            ) as stop,
+        ):
+            backend = self._cleanup_backend(mock_run, tmp_path)
+            mock_run.bash_command_id = "cmd-1"
+            await backend.cleanup_after_verification(str(run_id))
+
+        stop.assert_awaited_once_with(
+            agent_url="http://localhost:3000",
+            session_key="local-key",
+            command_id="cmd-1",
+        )
+        assert "/api/acp/conversations/search" in requests
+        assert "/api/conversations/c1/pause" in requests
+        assert "/api/conversations/search" not in requests
+
+    @pytest.mark.asyncio
+    async def test_cleanup_gives_up_when_no_search_route_exists(
+        self, mock_run, tmp_path
+    ):
+        run_id = uuid.uuid4()
+        workspace = self._workspace(tmp_path, run_id)
+        requests: list[str] = []
+        real = httpx.AsyncClient
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request.url.path)
+            return httpx.Response(404)
+
+        with patch(
+            "openhands.automation.utils.agent_server.httpx.AsyncClient",
+            lambda **kwargs: real(transport=httpx.MockTransport(handler), **kwargs),
+        ):
+            backend = self._cleanup_backend(mock_run, tmp_path)
+            await backend.cleanup_after_verification(str(run_id))
+
+        assert requests == [
+            "/api/acp/conversations/search",
+            "/api/conversations/search",
+        ]
+        assert (workspace / "work.txt").exists()
+
+    @pytest.mark.asyncio
+    async def test_cleanup_tolerates_an_agent_server_clock_behind(
+        self, mock_run, tmp_path
+    ):
+        run_id = uuid.uuid4()
+        workspace = self._workspace(tmp_path, run_id)
+        paused: list[str] = []
+        conversation = self._conversation(run_id, "running")
+        conversation["created_at"] = "2026-01-01T11:59:50Z"
+
+        with self._agent_server([conversation], paused):
+            backend = self._cleanup_backend(mock_run, tmp_path)
+            mock_run.started_at = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+            await backend.cleanup_after_verification(str(run_id))
+
+        assert paused == ["c1"]
+        assert (workspace / "work.txt").exists()
+
+    @pytest.mark.asyncio
+    async def test_cleanup_keeps_the_workspace_when_the_lookup_fails(
+        self, mock_run, tmp_path
+    ):
+        run_id = uuid.uuid4()
+        workspace = self._workspace(tmp_path, run_id)
+        real = httpx.AsyncClient
+
+        def refuse(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("refused", request=request)
+
+        with patch(
+            "openhands.automation.utils.agent_server.httpx.AsyncClient",
+            lambda **kwargs: real(transport=httpx.MockTransport(refuse), **kwargs),
+        ):
+            backend = self._cleanup_backend(mock_run, tmp_path)
+            await backend.cleanup_after_verification(str(run_id))
+
+        assert (workspace / "work.txt").exists()
 
 
 class TestCloudSandboxBackend:

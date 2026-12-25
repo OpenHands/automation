@@ -5,13 +5,12 @@ Uses a pre-configured local agent server instead of creating Cloud sandboxes.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 from collections.abc import Collection
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
-from uuid import UUID
 
 import httpx
 
@@ -22,10 +21,12 @@ from openhands.automation.plugin_secrets import (
 )
 from openhands.automation.utils.agent_server import (
     VerificationResult,
+    find_run_conversations,
+    pause_conversation,
     stop_bash_command,
     verify_run_on_agent_server,
 )
-from openhands.automation.utils.workspace import DeleteOutcome, delete_workspace
+from openhands.sdk.conversation.state import ConversationExecutionStatus
 
 
 if TYPE_CHECKING:
@@ -232,29 +233,32 @@ class LocalAgentServerBackend(ExecutionBackend):
         )
 
     async def cleanup_after_verification(self, run_id: str) -> None:
-        """Remove this run's isolated workspace directory.
+        """Stop the run's command, pause its active conversations, keep its work.
 
-        The agent server itself is persistent and is left untouched; what a
-        local run owns is the directory ``get_work_dir`` handed it, which holds
-        the extracted tarball and the uv environment the run built there.
-        Deletion is guarded against a runs root or run directory that is a
-        link, and against anything resolving outside that root.
+        The agent server is persistent and the workspace is the conversation's
+        work, so neither is removed here: the user can resume a paused
+        conversation, and the retention purge reclaims the workspace later.
         """
+        if self._run.bash_command_id:
+            await self.stop_command(self._run.bash_command_id)
+        started_at = self._run.started_at
         try:
-            parsed_run_id = UUID(run_id)
-        except ValueError:
-            logger.warning("Refusing workspace cleanup for non-UUID run %s", run_id)
-            return
-
-        result = await asyncio.to_thread(
-            delete_workspace, local_runs_root(self.workspace_base), parsed_run_id
-        )
-        if result.outcome is DeleteOutcome.DELETED:
-            logger.info(
-                "Removed workspace for run %s (%d bytes freed)",
+            conversations = await find_run_conversations(
+                self.agent_server_url,
+                self.api_key,
                 run_id,
-                result.bytes_freed,
+                created_after=started_at - _CLOCK_SKEW_MARGIN if started_at else None,
             )
+        except Exception:
+            logger.warning(
+                "Could not look up the conversations of run %s", run_id, exc_info=True
+            )
+            return
+        for conversation_id, status in conversations:
+            if not _is_terminal_status(status):
+                await pause_conversation(
+                    self.agent_server_url, self.api_key, conversation_id
+                )
 
     def get_work_dir(self, run_id: str, shared: bool = False) -> str:  # noqa: ARG002
         """Get an isolated working directory for this run.
@@ -268,3 +272,14 @@ class LocalAgentServerBackend(ExecutionBackend):
         work_dir = local_runs_root(self.workspace_base) / run_id
         logger.debug(f"Local mode work directory: {work_dir}")
         return os.fspath(work_dir)
+
+
+# The agent server stamps created_at with its own clock.
+_CLOCK_SKEW_MARGIN = timedelta(minutes=10)
+
+
+def _is_terminal_status(status: str) -> bool:
+    try:
+        return ConversationExecutionStatus(status).is_terminal()
+    except ValueError:
+        return False

@@ -6,12 +6,14 @@ local agent servers.
 """
 
 import logging
+from datetime import datetime
 from enum import StrEnum
 
 import httpx
 from pydantic.dataclasses import dataclass
 
 from openhands.automation.utils.log_context import log_extra
+from openhands.automation.utils.time import ensure_utc
 from openhands.automation.utils.transient import (
     TransientErrorInfo,
     classify_httpx_transient_error,
@@ -78,6 +80,58 @@ async def pause_conversation(
         return False
     logger.info("Paused conversation %s", conversation_id)
     return True
+
+
+# The SDK's RemoteWorkspace tags every conversation it creates with the
+# AUTOMATION_RUN_ID it runs under, custom runners included.
+RUN_ID_TAG = "automationrunid"
+_SEARCH_PAGE_LIMIT = 100
+
+
+async def find_run_conversations(
+    agent_url: str,
+    session_key: str,
+    run_id: str,
+    created_after: datetime | None = None,
+) -> list[tuple[str, str]]:
+    """Return (id, execution_status) of the conversations tagged with this run.
+
+    Pages newest first until the first conversation created before
+    *created_after*, or the end. Raises on transport and HTTP errors.
+    """
+    found: list[tuple[str, str]] = []
+    params: dict[str, str | int] = {
+        "limit": _SEARCH_PAGE_LIMIT,
+        "sort_order": "CREATED_AT_DESC",
+    }
+    cutoff = ensure_utc(created_after) if created_after else None
+    # The ACP route lists every conversation; the plain one skips ACP agents.
+    # Servers without the ACP route (404) get the plain one.
+    base = agent_url.rstrip("/")
+    acp_url = url = f"{base}/api/acp/conversations/search"
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        while True:
+            resp = await client.get(
+                url, params=params, headers={"X-Session-API-Key": session_key}
+            )
+            if resp.status_code == 404 and url == acp_url and "page_id" not in params:
+                url = f"{base}/api/conversations/search"
+                continue
+            resp.raise_for_status()
+            page = resp.json()
+            for item in page.get("items", []):
+                created = item.get("created_at")
+                if (
+                    cutoff
+                    and created
+                    and ensure_utc(datetime.fromisoformat(created)) < cutoff
+                ):
+                    return found
+                if (item.get("tags") or {}).get(RUN_ID_TAG) == run_id:
+                    found.append((str(item["id"]), str(item.get("execution_status"))))
+            if not page.get("next_page_id"):
+                return found
+            params["page_id"] = page["next_page_id"]
 
 
 async def get_last_bash_command_result(
