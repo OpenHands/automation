@@ -1,4 +1,4 @@
-"""Shared outcome instructions and secret injection for conversation presets."""
+"""Shared outcome and worklog instructions and secret injection for conversation presets."""
 
 from collections.abc import Mapping
 
@@ -56,3 +56,54 @@ For a final result without a configured parser, you may instead POST a strict
 flat JSON object such as `{"payload":{"score":4.5}}`. Nested objects are not
 accepted in this mode; use `values[]` for incremental reporting."""
     return section
+
+
+WORKLOG_API_PATH = "/api/service/worklog"
+
+
+def worklog_secret_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """The factory run token and the worklog URL, or nothing when the run has no
+    token (local mode, no factory, no service key) or no server URL to send it to."""
+    token = environ.get("AUTOMATION_FACTORY_TOKEN")
+    api_url = environ.get("OPENHANDS_CLOUD_API_URL", "").rstrip("/")
+    if not token or not api_url:
+        return {}
+    return {
+        "AUTOMATION_FACTORY_TOKEN": token,
+        "AUTOMATION_WORKLOG_URL": f"{api_url}{WORKLOG_API_PATH}",
+    }
+
+
+def worklog_context_section(environ: Mapping[str, str]) -> str | None:
+    if not worklog_secret_env(environ):
+        return None
+    return """## Worklog API
+
+This automation belongs to a factory. The factory keeps worklogs: named,
+append-only logs that people read on the factory's Worklogs page. Append an entry
+to record what you did or decided. Authenticate with
+`Authorization: Bearer $AUTOMATION_FACTORY_TOKEN`. This is not the outcome token,
+and no other token works here. The body is the raw request body, not a JSON
+envelope. Entries are plaintext, so never put a secret in one.
+
+```bash
+# Append to the default worklog
+curl --fail-with-body -X POST "$AUTOMATION_WORKLOG_URL/entries" \\
+  -H "Authorization: Bearer $AUTOMATION_FACTORY_TOKEN" \\
+  -H "Content-Type: text/markdown" \\
+  -H "X-Worklog-Title: Short heading" \\
+  --data-binary "What happened and why."
+
+# Append to a worklog by slug (an unknown slug returns 404)
+curl --fail-with-body -X POST "$AUTOMATION_WORKLOG_URL/<slug>/entries" \\
+  -H "Authorization: Bearer $AUTOMATION_FACTORY_TOKEN" \\
+  -H "Content-Type: application/json" \\
+  --data-binary '{"key":"value"}'
+
+# List worklogs, or read the default worklog's entries
+curl "$AUTOMATION_WORKLOG_URL" -H "Authorization: Bearer $AUTOMATION_FACTORY_TOKEN"
+curl "$AUTOMATION_WORKLOG_URL/entries" -H "Authorization: Bearer $AUTOMATION_FACTORY_TOKEN"
+```
+
+`Content-Type` is `text/markdown` or `application/json`. `X-Worklog-Title` is
+optional; a Markdown entry otherwise takes its title from its first line."""

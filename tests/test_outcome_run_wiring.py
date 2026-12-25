@@ -14,6 +14,8 @@ from openhands.automation.preset_router import (
 from openhands.automation.presets.outcome_prompt import (
     outcome_context_section,
     outcome_secret_env,
+    worklog_context_section,
+    worklog_secret_env,
 )
 
 
@@ -75,6 +77,52 @@ def test_prompt_guidance_is_credential_safe_and_describes_both_workflows(monkeyp
     assert "## Outcome Reporting API" in build_user_prompt("Do the work", None, env)
     assert "very-secret" not in build_user_prompt("Do the work", None, env)
     assert build_user_prompt("Do the work", None, {}) == "Do the work"
+
+
+WORKLOG_ENV = {
+    "AUTOMATION_FACTORY_TOKEN": "factory-run-token",
+    "OPENHANDS_CLOUD_API_URL": "https://app.example/",
+}
+
+
+def test_worklog_env_needs_a_factory_token_and_a_server_url():
+    assert worklog_secret_env({}) == {}
+    assert worklog_secret_env({"AUTOMATION_FACTORY_TOKEN": "t"}) == {}
+    assert worklog_secret_env({"OPENHANDS_CLOUD_API_URL": "https://app.example"}) == {}
+    assert worklog_secret_env(WORKLOG_ENV) == {
+        "AUTOMATION_FACTORY_TOKEN": "factory-run-token",
+        "AUTOMATION_WORKLOG_URL": "https://app.example/api/service/worklog",
+    }
+
+
+def test_worklog_guidance_names_the_factory_token_and_hides_its_value(monkeypatch):
+    preset_dir = Path(__file__).resolve().parents[1] / "openhands/automation/presets"
+    monkeypatch.syspath_prepend(str(preset_dir))
+    build_user_prompt = importlib.import_module(
+        "openhands.automation.presets.plugin_spec.prompt_builder"
+    ).build_user_prompt
+    assert worklog_context_section({}) is None
+    section = worklog_context_section(WORKLOG_ENV)
+    assert section is not None
+    assert "factory-run-token" not in section
+    assert "$AUTOMATION_FACTORY_TOKEN" in section
+    assert "$AUTOMATION_WORKLOG_URL/entries" in section
+    assert "$AUTOMATION_OUTCOME_TOKEN" not in section
+    prompt = build_user_prompt("Do the work", None, WORKLOG_ENV)
+    assert "## Worklog API" in prompt
+    assert "factory-run-token" not in prompt
+    assert "## Outcome Reporting API" not in prompt
+    assert build_user_prompt("Do the work", None, {}) == "Do the work"
+
+
+def test_each_conversation_preset_wires_the_worklog_helpers():
+    presets = Path(__file__).resolve().parents[1] / "openhands/automation/presets"
+    for name in ("prompt", "plugin", "plugin_spec"):
+        source = (presets / name / "sdk_main.py").read_text()
+        assert "worklog_secret_env(os.environ)" in source, name
+    for name in ("prompt", "plugin"):
+        source = (presets / name / "sdk_main.py").read_text()
+        assert "worklog_context_section(os.environ)" in source, name
 
 
 def test_each_conversation_preset_bundles_shared_prompt_helper():
