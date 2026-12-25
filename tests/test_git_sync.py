@@ -1747,6 +1747,124 @@ class TestKeepActivationLocal:
         assert fields["enabled"] is True
         assert fields["state"] == "ACTIVE"
 
+    @pytest.fixture
+    def dual_db_session_factory(self, dual_db_engine):
+        return async_sessionmaker(
+            dual_db_engine, class_=AsyncSession, expire_on_commit=False
+        )
+
+    @staticmethod
+    def _edit_in_git(origin: Path, slug: str, **changes) -> None:
+        editor_dir = origin.parent / f"editor-{uuid.uuid4().hex[:6]}"
+        subprocess.run(
+            ["git", "clone", f"file://{origin}", str(editor_dir)],
+            check=True,
+            capture_output=True,
+        )
+        path = editor_dir / "automations" / slug / "automation.yaml"
+        path.write_text(yaml.safe_dump({**yaml.safe_load(path.read_text()), **changes}))
+        subprocess.run(["git", "add", "-A"], cwd=editor_dir, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "e"],
+            cwd=editor_dir,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "push", "-q", "origin", "HEAD:main"], cwd=editor_dir, check=True
+        )
+
+    async def test_turning_it_off_imports_a_pending_git_edit(
+        self, dual_db_session_factory, file_store, service_settings, origin
+    ):
+        """Regression (#844): turning the option off marked every automation
+        dirty, so the next cycle skipped importing them and its export wrote
+        the DB copy over a git edit that had not been imported yet."""
+        # Arrange
+        factory = dual_db_session_factory
+        automation_id = await _create_internal_automation(factory, file_store)
+        keep_local = await self._save_option(factory, True)
+        await self._sync(factory, keep_local, service_settings)
+        self._edit_in_git(origin, "my-first-automation", timeout=800)
+
+        # Act
+        synced = await self._save_option(factory, False)
+        result = await self._sync(factory, synced, service_settings)
+
+        # Assert
+        async with factory() as session:
+            automation = await session.get(Automation, automation_id)
+            state = await session.get(AutomationGitSyncState, automation_id)
+        assert automation.timeout == 800
+        assert automation.enabled is True
+        assert state.dirty is False
+        assert result.pushed_commit is not None
+        fields = self._committed_fields(origin)
+        assert fields["timeout"] == 800
+        assert fields["enabled"] is True
+        assert fields["state"] == "ACTIVE"
+
+    async def test_turning_it_off_keeps_the_local_status_of_an_edited_automation(
+        self,
+        dual_db_session_factory,
+        file_store,
+        git_settings,
+        service_settings,
+        origin,
+    ):
+        """A file exported before the option was on still carries the old
+        status. Importing its pending edit must not bring that status back:
+        the status kept locally is the one the repo is brought in line with."""
+        # Arrange
+        factory = dual_db_session_factory
+        automation_id = await _create_internal_automation(factory, file_store)
+        await self._sync(factory, git_settings, service_settings)
+        keep_local = await self._save_option(factory, True)
+        await self._sync(factory, keep_local, service_settings)
+        await _disable_after_a_permanent_error(factory, automation_id)
+        self._edit_in_git(origin, "my-first-automation", timeout=800)
+        assert self._committed_fields(origin)["enabled"] is True
+
+        # Act
+        synced = await self._save_option(factory, False)
+        await self._sync(factory, synced, service_settings)
+
+        # Assert
+        async with factory() as session:
+            automation = await session.get(Automation, automation_id)
+        assert automation.timeout == 800
+        assert automation.enabled is False
+        fields = self._committed_fields(origin)
+        assert fields["timeout"] == 800
+        assert fields["enabled"] is False
+
+    async def test_an_api_edit_made_after_turning_it_off_still_wins(
+        self, dual_db_session_factory, file_store, service_settings, origin
+    ):
+        # Arrange
+        factory = dual_db_session_factory
+        automation_id = await _create_internal_automation(factory, file_store)
+        keep_local = await self._save_option(factory, True)
+        await self._sync(factory, keep_local, service_settings)
+        self._edit_in_git(origin, "my-first-automation", timeout=800)
+        synced = await self._save_option(factory, False)
+        async with factory() as session:
+            automation = await session.get(Automation, automation_id)
+            automation.timeout = 900
+            await mark_git_sync_dirty(session, automation)
+            await session.commit()
+
+        # Act
+        await self._sync(factory, synced, service_settings)
+
+        # Assert
+        async with factory() as session:
+            automation = await session.get(Automation, automation_id)
+        assert automation.timeout == 900
+        fields = self._committed_fields(origin)
+        assert fields["timeout"] == 900
+        assert fields["state"] == "ACTIVE"
+
 
 class TestLastError:
     async def test_failed_cycle_records_last_error(
