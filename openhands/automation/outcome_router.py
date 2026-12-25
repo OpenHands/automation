@@ -117,10 +117,14 @@ async def submit_outcome(
     run_id = auth.run_id if source == "agent" else body.run_id
     run_id = await _validated_run_id(session, automation.id, run_id)
     now = utcnow()
+    location = ""
     try:
         if body.values is not None:
             columns_list = normalize_outcome_values(
-                [item.model_dump() for item in body.values]
+                [
+                    item.model_dump(mode="json", exclude_unset=True)
+                    for item in body.values
+                ]
             )
         elif body.payload is not None:
             if automation.outcome_parsers:
@@ -131,7 +135,9 @@ async def submit_outcome(
                 columns_list = extract_outcome_value_columns(body.payload)
         else:
             raise ValueError("An outcome submission needs values or payload")
-        for columns in columns_list:
+        for index, columns in enumerate(columns_list):
+            if body.values is not None:
+                location = f"values[{index}] ({columns['key']!r}): "
             if reason := unsupported_outcome_key_reason(factory, columns["key"]):
                 raise ValueError(
                     f"Outcome key {columns['key']!r} is not supported: {reason}"
@@ -147,17 +153,20 @@ async def submit_outcome(
                     shape, shape_columns, columns["json_value"], columns["key"]
                 )
             _, reporting, grain = factory.outcome_contract(columns["key"])
+            metadata = body.metadata_for(index)
             columns["effective_at"] = resolve_effective_at(
                 columns["key"],
                 reporting,
                 grain,
-                period=body.period,
-                effective_at=body.effective_at,
-                dedupe_key=body.dedupe_key,
+                period=metadata.period,
+                effective_at=metadata.effective_at,
+                dedupe_key=metadata.dedupe_key,
                 now=now,
             )
+            columns["dedupe_key"] = metadata.dedupe_key
+            columns["dimensions"] = metadata.dimensions
     except ValueError as exc:
-        raise HTTPException(422, str(exc)) from exc
+        raise HTTPException(422, f"{location}{exc}") from exc
 
     if run_id is not None:
         existing = await session.scalar(
@@ -185,11 +194,9 @@ async def submit_outcome(
             source=source,
             stream_name=automation.outcome_stream_name,
             created_at=now,
-            dedupe_key=body.dedupe_key,
-            dimensions=body.dimensions,
             **columns,
         )
-        if body.dedupe_key is not None:
+        if columns["dedupe_key"] is not None:
             statement = statement.on_conflict_do_nothing(
                 index_elements=[
                     AutomationOutcomeValue.factory_id,
