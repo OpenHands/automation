@@ -25,6 +25,7 @@ class EventSourceDelivery:
 
     source: str
     event_key_expr: str | None = None
+    event_key_header: str | None = None
     transport: str = "webhook"
 
 
@@ -39,6 +40,7 @@ async def get_event_source_delivery(
         return EventSourceDelivery(
             source=source,
             event_key_expr=webhook.event_key_expr,
+            event_key_header=webhook.event_key_header,
             transport="webhook",
         )
 

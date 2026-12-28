@@ -31,8 +31,8 @@ Authentication Model:
       nothing in the signed content expires
     - `standard_webhooks` and `slack_v0` sign a timestamp and reject
       deliveries outside a 5-minute window, so they are not replayable
-    - Header-based delivery IDs may not themselves be signed; a configured
-      body-derived ID inherits verification of the raw body
+    - Header-based delivery IDs and event keys may not themselves be signed; a
+      configured body-derived value inherits verification of the raw body
     - Teams verifies the body but does not check timestamp freshness. Its
       replay protection lasts only while the event deduplication row is retained
 
@@ -67,6 +67,10 @@ from openhands.automation.event_schemas import WebhookEvent, parse_event
 from openhands.automation.event_schemas.catalog import (
     event_detection_rules,
     supported_event_types,
+)
+from openhands.automation.event_schemas.custom import (
+    CustomWebhookEvent,
+    validate_header_event_key,
 )
 from openhands.automation.filter_eval import (
     FilterEvaluationError,
@@ -245,6 +249,7 @@ async def receive_event(
                 signature_scheme=config.signature_scheme,
                 signature_header=config.signature_header,
                 acknowledgement=config.acknowledgement,
+                event_key_header=config.event_key_header,
                 event_id_header=config.event_id_header,
                 event_id_expr=config.event_id_expr,
                 admission_expr=config.admission_expr,
@@ -357,6 +362,22 @@ async def receive_event(
                 )
             webhook_payload = payload["payload"]
             event: WebhookEvent = parse_event(source, webhook_payload)
+        elif config.event_key_header:
+            # Custom webhooks whose provider names the event in a header
+            event_key = validate_header_event_key(
+                get_header(request.headers, config.event_key_header),
+                config.event_key_header,
+            )
+            if not isinstance(payload, dict):
+                raise HTTPException(
+                    status_code=400, detail="Webhook payload must be a JSON object"
+                )
+            webhook_payload = payload
+            event = CustomWebhookEvent(
+                _event_key=event_key,
+                payload=webhook_payload,
+                source_override=source,
+            )
         else:
             # Custom webhooks: extract event_key using JMESPath expression
             webhook_payload = payload

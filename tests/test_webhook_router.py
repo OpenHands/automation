@@ -169,6 +169,18 @@ class TestCustomWebhookCreateSchema:
             )
         assert "alphanumeric" in str(exc_info.value).lower()
 
+    def test_event_key_header_is_validated(self):
+        """event_key_header must be a valid HTTP header name."""
+        data = CustomWebhookCreate(
+            name="Test", source="test", event_key_header="X-Event-Key"
+        )
+        assert data.event_key_header == "X-Event-Key"
+
+        with pytest.raises(ValidationError):
+            CustomWebhookCreate(
+                name="Test", source="test", event_key_header="Invalid Header!"
+            )
+
     def test_user_provided_secret(self):
         """User can provide their own webhook secret."""
         data = CustomWebhookCreate(
@@ -381,6 +393,61 @@ async def test_event_id_header_flows_through_the_api(async_client):
         json={"name": "Bad", "source": "bad", "event_id_header": "Invalid Header!"},
     )
     assert invalid.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_event_key_header_flows_through_the_api(async_client):
+    """Create persists it, omitting it keeps it, and explicit null clears it."""
+    url = "/api/automation/v1/webhooks"
+    created = await async_client.post(
+        url,
+        json={
+            "name": "Bitbucket Cloud",
+            "source": "bitbucket-cloud",
+            "event_key_header": "X-Event-Key",
+        },
+    )
+    assert created.status_code == 201
+    assert created.json()["event_key_header"] == "X-Event-Key"
+    webhook_url = f"{url}/{created.json()['id']}"
+
+    kept = await async_client.patch(webhook_url, json={"name": "Renamed"})
+    assert kept.json()["event_key_header"] == "X-Event-Key"
+
+    invalid = await async_client.patch(
+        webhook_url, json={"event_key_header": "Invalid Header!"}
+    )
+    assert invalid.status_code == 422
+
+    # The default signature header, in another case: neither side may move onto
+    # the other.
+    collision = await async_client.patch(
+        webhook_url, json={"event_key_header": "x-signature-256"}
+    )
+    assert collision.status_code == 422
+    collision = await async_client.patch(
+        webhook_url, json={"signature_header": "x-event-key"}
+    )
+    assert collision.status_code == 422
+    collision = await async_client.post(
+        url,
+        json={
+            "name": "Same header",
+            "source": "same-header",
+            "signature_header": "X-Hub-Signature",
+            "event_key_header": "X-Hub-Signature",
+        },
+    )
+    assert collision.status_code == 422
+
+    cleared = await async_client.patch(webhook_url, json={"event_key_header": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["event_key_header"] is None
+    # The payload expression was kept and applies again.
+    assert cleared.json()["event_key_expr"] == "type"
+
+    default = await async_client.post(url, json={"name": "Plain", "source": "plain"})
+    assert default.json()["event_key_header"] is None
 
 
 async def _stored_webhook(session_factory, webhook_id: str) -> CustomWebhook:

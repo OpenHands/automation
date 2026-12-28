@@ -44,7 +44,7 @@ from openhands.automation.schemas import (
     ValidateDraftRequest,
     ValidateDraftResponse,
 )
-from openhands.automation.trigger_matcher import matches_trigger
+from openhands.automation.trigger_matcher import matches_filter, matches_trigger
 from openhands.automation.utils.cron import min_interval_seconds
 from openhands.automation.utils.event_sources import (
     configured_stream_sources,
@@ -286,7 +286,15 @@ async def validate_draft(
             )
         else:
             errors.extend(_event_type_errors(trigger))
-            if body.sample_event is not None:
+            if body.sample_event is not None and delivery.event_key_header:
+                # A sample is only a body, so an event key read from a header is
+                # unknown here. The filter, or an empty `on`, can still rule the
+                # sample out; otherwise the outcome stays unknown (None).
+                if not trigger.event_patterns or not matches_filter(
+                    trigger, body.sample_event
+                ):
+                    sample_event_matched = False
+            elif body.sample_event is not None:
                 try:
                     event = parse_event(
                         trigger.source,

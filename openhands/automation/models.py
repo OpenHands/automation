@@ -959,6 +959,10 @@ class CustomWebhook(Base):
     - "event.type" -> payload["event"]["type"]
     - "type || event.name" -> try payload["type"], then payload["event"]["name"]
 
+    The event_key_header field names an HTTP header to read the event identifier
+    from instead, for providers that leave it out of the payload (Bitbucket
+    Cloud: "X-Event-Key").
+
     The signature_header field specifies which HTTP header contains the HMAC
     signature. Different providers use different headers:
     - Stripe: "Stripe-Signature"
@@ -1005,6 +1009,11 @@ class CustomWebhook(Base):
     event_key_expr: Mapped[str] = mapped_column(
         String(500), nullable=False, default="type"
     )
+
+    # HTTP header naming the event type, for providers that send it only as a
+    # header (e.g. Bitbucket Cloud's "X-Event-Key"). When set, it is read
+    # instead of `event_key_expr`.
+    event_key_header: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
     # HTTP header name containing the HMAC signature. Different providers
     # use different headers (e.g., Stripe: "Stripe-Signature",

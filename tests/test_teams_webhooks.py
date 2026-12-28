@@ -319,6 +319,7 @@ async def test_source_admission_before_storage_or_unfiltered_automation(
         {"acknowledgement": None},
         {"acknowledgement": "unregistered"},
         {"event_id_header": "X-Delivery"},
+        {"event_key_header": "X-Event-Key"},
     ],
 )
 async def test_reject_invalid_configuration(async_client, override):
