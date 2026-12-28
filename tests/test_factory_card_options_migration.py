@@ -29,8 +29,8 @@ def test_there_is_one_head_and_it_includes_this_migration():
     config = Config(os.path.join(PROJECT_ROOT, "alembic.ini"))
     config.set_main_option("script_location", os.path.join(PROJECT_ROOT, "migrations"))
     script = ScriptDirectory.from_config(config)
-    (head,) = script.get_heads()
-    assert "054" in {rev.revision for rev in script.iterate_revisions(head, "base")}
+    assert len(script.get_heads()) == 1
+    assert script.get_revision("054") is not None
 
 
 def test_a_released_schema_upgrades_and_options_go_with_their_factory(tmp_path):

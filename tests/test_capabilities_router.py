@@ -635,7 +635,7 @@ class TestValidateDraft:
     @pytest.mark.parametrize(
         ("comment_body", "expected_match"),
         [
-            pytest.param("please look at this @openhands", True, id="matches-filter"),
+            pytest.param("please look at this @openhands", None, id="passes-filter"),
             pytest.param("nothing to see here", False, id="fails-filter"),
         ],
     )
@@ -647,7 +647,10 @@ class TestValidateDraft:
         comment_body,
         expected_match,
     ):
-        """The sample has no headers, so a missing event key is not an error."""
+        """The sample has no headers, so its event key is unknown, not an error.
+
+        The filter can rule the sample out but cannot confirm a match.
+        """
         async_session.add(
             CustomWebhook(
                 org_id=TEST_ORG_ID,

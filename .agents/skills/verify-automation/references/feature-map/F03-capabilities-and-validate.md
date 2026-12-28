@@ -31,7 +31,7 @@ Routes: `GET /api/automation/v1/capabilities`, `POST /api/automation/v1/validate
 - `F03.validate-interval-too-short`: a schedule faster than the deployment's floor gets `interval_too_short` on `trigger.schedule`.
 - `F03.validate-event-source`: an event trigger on a source nothing delivers gets `event_source_not_configured` on `trigger.source` ("No event delivery is configured for '<source>' events in this deployment.", wording since #611).
 - `F03.validate-event-type`: with GitHub built in, a pattern GitHub cannot deliver gets `event_type_not_delivered` on `trigger.on`.
-- `F03.validate-sample-event`: for a configured source, `sampleEvent` reports `sampleEventMatched` true or false (event key and filter), and a payload the source cannot parse gets `unparseable_sample_event`.
+- `F03.validate-sample-event`: for a configured source, `sampleEvent` reports `sampleEventMatched` true or false (event key and filter), and a payload the source cannot parse gets `unparseable_sample_event`. For a source with `event_key_header` the sample has no event key, so it is false when the filter fails and null when it passes.
 - `F03.validate-agent-profile`: on `/v1` and the prompt and plugin presets, `agent_profile_id` with `model` gets `invalid_agent_profile` ("An agent profile already specifies the model"); a non-UUID id is a schema error; in local mode a profile alone is not looked up.
 - `F03.validate-advisory`: validate writes nothing and does not run every creation check: an `http://` tarball validates but `POST /v1` refuses it with 422.
 

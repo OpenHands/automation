@@ -2608,8 +2608,8 @@ class ValidateDraftRequest(_SetupContractModel):
         description=(
             "Raw provider payload to test an event trigger against, as the "
             "webhook endpoint would receive it. A source that names its event "
-            "type in a header has no event type here, so the sample is taken as "
-            "an event the trigger listens for and only its filter is tested."
+            "type in a header has no event type here, so only the trigger's "
+            "filter is tested."
         ),
     )
 
@@ -2623,6 +2623,8 @@ class ValidateDraftResponse(_SetupContractModel):
         default=None,
         description=(
             "Whether the sample event would fire this trigger. Null when no "
-            "sample event was supplied or the trigger is not event-based."
+            "sample event was supplied, the trigger is not event-based, or the "
+            "sample passes the filter but its source names the event type in a "
+            "header, which a sample does not carry."
         ),
     )

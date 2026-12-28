@@ -288,11 +288,12 @@ async def validate_draft(
             errors.extend(_event_type_errors(trigger))
             if body.sample_event is not None and delivery.event_key_header:
                 # A sample is only a body, so an event key read from a header is
-                # unknown here and only the filter can be tested. A trigger with
-                # an empty `on` listens for nothing.
-                sample_event_matched = bool(trigger.event_patterns) and matches_filter(
+                # unknown here. The filter, or an empty `on`, can still rule the
+                # sample out; otherwise the outcome stays unknown (None).
+                if not trigger.event_patterns or not matches_filter(
                     trigger, body.sample_event
-                )
+                ):
+                    sample_event_matched = False
             elif body.sample_event is not None:
                 try:
                     event = parse_event(
