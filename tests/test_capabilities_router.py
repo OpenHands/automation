@@ -218,6 +218,7 @@ class TestGetCapabilities:
         assert "factories" in body["features"]
         assert "factoryPageCardDisplay" in body["features"]
         assert "factoryPageCardOptions" in body["features"]
+        assert "factoryPageSampleCards" in body["features"]
         assert "factoryMetricCardReads" in body["features"]
         assert "outcomes" in body["features"]
         assert "automationDescription" in body["features"]

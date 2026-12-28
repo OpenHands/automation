@@ -83,7 +83,7 @@ def check_table_columns(columns: list[TableColumn]) -> None:
         raise ValueError("Table column names must be unique")
 
 
-def _check_href(href: Any, where: str) -> None:
+def check_href(href: Any, where: str) -> None:
     valid = (
         isinstance(href, str)
         and len(href) <= MAX_TABLE_HREF_LENGTH
@@ -94,7 +94,7 @@ def _check_href(href: Any, where: str) -> None:
         )
     )
     if not valid:
-        raise ValueError(f"{where}.href must be an https:// URL or a path starting /")
+        raise ValueError(f"{where} must be an https:// URL or a path starting /")
 
 
 def _check_cell_value(value: Any, column: dict[str, Any], where: str) -> None:
@@ -142,7 +142,7 @@ def _check_cell(cell: Any, column: dict[str, Any], where: str) -> None:
                 f"{MAX_OUTCOME_STRING_LENGTH} characters"
             )
     if "href" in cell:
-        _check_href(cell["href"], where)
+        check_href(cell["href"], f"{where}.href")
 
 
 def validate_table_value(

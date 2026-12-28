@@ -934,6 +934,27 @@ _SCALAR_ONLY_VIEW_FIELDS = (
     "compare",
 )
 _TABLE_ONLY_VIEW_FIELDS = ("max_rows",)
+# display fields the canvas draws only on a Metric card.
+_SCALAR_ONLY_DISPLAY_FIELDS = ("footnote", "count_unit")
+
+
+def _metric_card_bucket_errors(
+    card: ScalarMetricCard, index: int
+) -> list[FactorySpecPreflightError]:
+    """A chart and a last-full-bucket headline are drawn from buckets, which
+    only `group_by` asks the read for. The canvas sends no `group_by` of its own,
+    so a declaration without one never gets points."""
+    view = card.default_view
+    if view is None or not (message := view.bucket_error()):
+        return []
+    return [
+        FactorySpecPreflightError(
+            code="metric_card_view_unsupported",
+            location=f"factory.metrics.cards.{index}.default_view.group_by",
+            message=f"Metric card `{card.id}` is invalid: {message}.",
+            hint="Set default_view.group_by to `hour`, `day` or `week`.",
+        )
+    ]
 
 
 def _metric_card_view_errors(
@@ -941,13 +962,28 @@ def _metric_card_view_errors(
     index: int,
 ) -> list[FactorySpecPreflightError]:
     view = card.default_view
-    if view is None:
-        return []
+    errors: list[FactorySpecPreflightError] = []
     if isinstance(card, TableMetricCard):
         unsupported, card_type = _SCALAR_ONLY_VIEW_FIELDS, "table"
+        errors += [
+            FactorySpecPreflightError(
+                code="metric_card_display_unsupported",
+                location=f"factory.metrics.cards.{index}.display.{field}",
+                message=(
+                    f"Metric card `{card.id}` sets display.{field}, which a "
+                    "`table` card does not use."
+                ),
+                hint=f"Remove display.{field} from this card.",
+            )
+            for field in _SCALAR_ONLY_DISPLAY_FIELDS
+            if card.display is not None and getattr(card.display, field) is not None
+        ]
     else:
         unsupported, card_type = _TABLE_ONLY_VIEW_FIELDS, "metric"
-    return [
+        errors += _metric_card_bucket_errors(card, index)
+    if view is None:
+        return errors
+    return errors + [
         FactorySpecPreflightError(
             code="metric_card_view_unsupported",
             location=f"factory.metrics.cards.{index}.default_view.{field}",
