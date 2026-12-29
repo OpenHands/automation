@@ -30,7 +30,7 @@ dependencies = [
   "httpx>=0.27",
   "jmespath>=1.0",
   # SDK 1.63 imports gpt_5_transformation, removed in LiteLLM 1.109.
-  "litellm>=1.108.3,<1.114",
+  "litellm>=1.108.3,<1.115",
   "openhands-sdk==1.73.1",
   "openhands-workspace==1.73.1",
   "pg8000>=1.31",

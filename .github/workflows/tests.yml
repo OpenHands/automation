@@ -90,5 +90,6 @@ jobs:
                   uv run python -m pytest -v
                   tests/test_windows_runner.py
                   tests/test_execution.py
+                  tests/test_finish_tool_hook.py
                   tests/test_preset_runner_refresh.py
                   tests/test_plugin_specs.py
