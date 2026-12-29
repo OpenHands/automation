@@ -14,7 +14,8 @@ event`) whose script receives the event in `AUTOMATION_EVENT_PAYLOAD`. A
 `continue_conversation` trigger folds later events about the same subject into
 that run instead. Built-in forwarders also read
 `/v1/events/{source}/requested-types` to learn which event types to forward
-(each built-in's whole catalog) and, for `jira_dc`, which orgs to fan out to.
+(each built-in's whole catalog) and which orgs to fan out to: always for
+`jira_dc`, and for any other built-in when asked with `?include_org_ids=true`.
 
 Source: `openhands/automation/event_router.py`, `openhands/automation/ingest.py`, `openhands/automation/providers.py`, `openhands/automation/trigger_matcher.py`, `openhands/automation/filter_eval.py`, `openhands/automation/conversations.py`, `openhands/automation/subjects.py`, `openhands/automation/utils/webhook.py`, `openhands/automation/event_schemas/`, `openhands/automation/dispatcher.py`
 
@@ -42,7 +43,7 @@ Routes: `POST /api/automation/v1/events/{org_id}/{source}`,
 - `F11.disabled-automation`: a disabled automation is not matched; re-enabled, it is.
 - `F11.builtin-github`: with `AUTOMATION_WEBHOOK_SECRET`, a signed `{payload: <pull_request opened>}` matches `on: pull_request.opened` with a filter, a redelivery with the same `X-GitHub-Delivery` matches nothing, a body without `payload` answers 400, an unsupported GitHub event (`workflow_job`) answers 200 `matched:0`, and the run's `event` is the parsed model with `event_key`.
 - `F11.builtin-jira-bitbucket`: `jira_dc` keys on `payload.webhookEvent` and `bitbucket_data_center` on `payload.eventKey`; a jira payload without `webhookEvent` answers 200 `matched:0`.
-- `F11.requested-types`: every built-in answers its full event catalog (#653, #687): `github` its 10 parseable event types and 10 detection rules, `bitbucket_data_center` 16 types with 16 `eventKey == '...'` rules, `azure_devops` 5 with `eventType` rules, `jira_dc` 6 with `webhookEvent` rules plus `org_ids` (the orgs with an enabled `jira_dc` automation); automations' `on` patterns do not change the list; a custom source answers 404, and a tampered or missing signature 401.
+- `F11.requested-types`: every built-in answers its full event catalog (#653, #687): `github` its 10 parseable event types and 10 detection rules, `bitbucket_data_center` 16 types with 16 `eventKey == '...'` rules, `azure_devops` 5 with `eventType` rules, `jira_dc` 6 with `webhookEvent` rules plus `org_ids` (the orgs with an enabled `jira_dc` automation); `?include_org_ids=true` adds `org_ids` for any other built-in; automations' `on` patterns do not change the list; a custom source answers 404, and a tampered or missing signature 401.
 - `F11.builtin-unconfigured`: without `AUTOMATION_WEBHOOK_SECRET` the built-ins answer 404 on both routes, even correctly signed; with it back, they answer 200.
 - `F11.continue-conversation`: with `destination: continue_conversation`, the first event on a subject creates a run, a second event on the same subject while that run is still queued answers `runs_created:[]` and `conversations_continued:[<uuid5>]`, an event without a subject creates an ordinary run, and the run starts with `AUTOMATION_CONVERSATION_ID` set to that id and the second event in `follow_up_turns`.
 
