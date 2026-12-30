@@ -19,6 +19,7 @@ Routes: `POST /api/automation/v1/{automation_id}/dispatch`,
 `GET /api/automation/v1/{automation_id}/runs`,
 `POST /api/automation/v1/runs/{run_id}/complete`,
 `POST /api/automation/v1/runs/{run_id}/phase`,
+`POST /api/automation/v1/runs/{run_id}/conversation`,
 `POST /api/automation/v1/runs/{run_id}/cancel`
 
 ## Sub-features
@@ -29,6 +30,7 @@ Routes: `POST /api/automation/v1/{automation_id}/dispatch`,
 - `F07.run-env`: the bash chain receives `AUTOMATION_RUN_ID`, `AUTOMATION_CALLBACK_URL`, `AUTOMATION_PHASE_URL`, `AUTOMATION_API_URL`, `AUTOMATION_TRIGGER_SOURCE=manual`, `AUTOMATION_EVENT_PAYLOAD`, `WORKSPACE_BASE` (the run directory), `AGENT_SERVER_URL`, a callback key and a KV token; `AUTOMATION_MODEL` only when the automation sets `model`.
 - `F07.preset-e2e`: a prompt preset dispatched on DeepSeek flash completes through its own callback with a `conversation_id`, a `cost`, `run_metadata.finish_tool_response`, and the file the prompt asked for in the run directory.
 - `F07.phase`: `POST /v1/runs/{id}/phase` sets `current_phase` while the run is `PENDING` or `RUNNING`, collapses whitespace and control characters, and answers 422 for an empty, blank or over-200-character phase and 404 for an unknown run.
+- `F07.conversation-link`: `POST /v1/runs/{id}/conversation` stores `conversation_id` while the run is `RUNNING` and leaves its status alone; the same id again is a no-op, a different id is 409, an unsafe id is 422 and an unknown run is 404. A cancelled run keeps the id, and linking it after that is 409.
 - `F07.complete-fields`: a COMPLETED callback stores `conversation_id` and `cost`; `task_outcome` is accepted and ignored; an unknown conversation leaves `run_metadata` null.
 - `F07.complete-failed`: a FAILED callback without `error` stores `Completion callback reported failure`; with a string error it stores the string, and `status_detail` is `{phase: callback, kind: execution_error, source: sdk_callback}`.
 - `F07.complete-structured-error`: a FAILED callback with a structured error and classification stores `error_detail` `CODE: detail [kind=..., source=...]` and copies `kind`, `code`, `source` and `user_action` into `status_detail`.
@@ -42,7 +44,7 @@ Routes: `POST /api/automation/v1/{automation_id}/dispatch`,
 
 ## How to get to it (agent POV)
 
-- REST: the five routes above. Agent Canvas's "Run now" button and the
+- REST: the six routes above. Agent Canvas's "Run now" button and the
   OpenHands extensions' `automation` skill call `POST /v1/{id}/dispatch` and
   poll `GET /v1/{id}/runs`; there is no per-run GET.
 - Inside a run (the consumer of `/phase` and `/complete`):
@@ -142,6 +144,21 @@ Preconditions:
   ```
   Refused phases leave the stored phase unchanged. The run is cancelled at
   the end so nothing waits on it.
+- **Early conversation link (`F07.conversation-link`).** Link a sleeping run, then cancel it.
+  ```sh
+  CA=$(control-automation fixture automation --kind sleep --name 'qa conversation link' --timeout 60 --field id)
+  CR=$(control-automation api POST "/v1/$CA/dispatch" --expect 201 --field id)
+  control-automation api GET "/v1/$CA/runs" --until-ok 60 --check runs.0.status eq RUNNING --check runs.0.current_phase eq 'qa: sleeping' --check runs.0.conversation_id eq null --quiet
+  control-automation api POST "/v1/runs/$CR/conversation" --json '{"conversation_id":"qa-early-1"}' --expect 200 --check conversation_id eq qa-early-1 --check status eq RUNNING --check completed_at eq null --save F07.conversation-link/linked --quiet
+  control-automation api POST "/v1/runs/$CR/conversation" --json '{"conversation_id":"qa-early-1"}' --expect 200 --check conversation_id eq qa-early-1 --quiet
+  control-automation api POST "/v1/runs/$CR/conversation" --json '{"conversation_id":"qa-early-2"}' --expect 409 --check detail eq 'Run is already linked to another conversation'
+  control-automation api POST "/v1/runs/$CR/conversation" --json '{"conversation_id":"../x"}' --expect 422 --check detail.0.type eq string_pattern_mismatch
+  control-automation api POST /v1/runs/00000000-0000-0000-0000-000000000000/conversation --json '{"conversation_id":"qa-early-1"}' --expect 404 --check detail eq 'Run not found'
+  control-automation api POST "/v1/runs/$CR/cancel" --expect 200 --check status eq CANCELLED --check conversation_id eq qa-early-1
+  control-automation api POST "/v1/runs/$CR/conversation" --json '{"conversation_id":"qa-early-1"}' --expect 409 --check detail eq 'Run is CANCELLED, expected RUNNING'
+  control-automation api GET "/v1/$CA/runs" --expect 200 --check runs.0.conversation_id eq qa-early-1 --quiet
+  ```
+  Only `conversation_id` changes, and the cancelled run still names its conversation.
 - **Callback fields (`F07.complete-fields`).** Complete a sleeping run directly with a conversation id and a cost.
   ```sh
   FA=$(control-automation fixture automation --kind sleep --name 'qa complete fields' --timeout 60 --field id)
