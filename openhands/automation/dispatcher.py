@@ -114,6 +114,7 @@ from openhands.automation.utils.run import (
     expire_aged_deferred_runs,
     mark_run_status,
     mark_run_terminal,
+    record_run_conversation,
     record_run_metadata,
     requeue_deferred_run,
     run_is_running,
@@ -1864,10 +1865,16 @@ async def _execute_run(
         if started is not None:
             env_vars["AUTOMATION_CONVERSATION_ID"] = started.conversation_id
             env_vars["AUTOMATION_CONVERSATION_STARTED"] = "app_server"
+            # The conversation exists now: link it to the run before the
+            # entrypoint starts, so the run shows it while RUNNING and keeps it
+            # if the watchdog ends the run without a completion callback.
+            run.conversation_id = started.conversation_id
+            await record_run_conversation(
+                session_factory, run.id, started.conversation_id
+            )
             if shared_sandbox and started.workspace_dir:
                 # The runner clones and works in the conversation's own folder.
                 env_vars["AUTOMATION_WORKSPACE_DIR"] = started.workspace_dir
-                run.conversation_id = started.conversation_id
             if conversation_start.max_budget_per_run is not None:
                 await record_run_metadata(
                     session_factory,
