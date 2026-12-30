@@ -1631,6 +1631,20 @@ class TestExecuteRunPhaseReporting:
         assert env_vars["AUTOMATION_PHASE_URL"].endswith(f"/v1/runs/{run_id}/phase")
 
     @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_exposes_conversation_callback_url_to_sandbox(
+        self, mock_execute, async_session_factory, mock_settings, mock_client
+    ):
+        """The runner posts the conversation it creates here (issue #330)."""
+        run_id = await self._run_successful_execution(
+            mock_execute, async_session_factory, mock_settings, mock_client
+        )
+
+        env_vars = mock_execute.await_args.kwargs["env_vars"]
+        assert env_vars["AUTOMATION_CONVERSATION_CALLBACK_URL"].endswith(
+            f"/v1/runs/{run_id}/conversation"
+        )
+
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
     async def test_injects_callback_key_but_not_agent_server_url(
         self, mock_execute, async_session_factory, mock_settings, mock_client
     ):

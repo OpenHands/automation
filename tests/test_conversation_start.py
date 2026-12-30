@@ -2093,6 +2093,62 @@ def _load_preset_function(preset_name: str, function_name: str, namespace: dict)
 PRESETS = ["prompt", "plugin", "plugin_spec"]
 
 
+class TestRunnersReportTheirConversationEarly:
+    """The stock runners link the run to its conversation at once (#330)."""
+
+    URL = "https://automation.test/v1/runs/r-1/conversation"
+
+    @staticmethod
+    def _report(preset_name: str, url: str, token: str = "run-key"):
+        token_name = (
+            "_CALLBACK_TOKEN" if preset_name == "plugin_spec" else "_PHASE_TOKEN"
+        )
+        return _load_preset_function(
+            preset_name,
+            "report_conversation",
+            {"AUTOMATION_CONVERSATION_CALLBACK_URL": url, token_name: token},
+        )
+
+    @pytest.mark.parametrize("preset_name", PRESETS)
+    def test_posts_the_conversation_id_signed_with_the_run_key(self, preset_name):
+        report = self._report(preset_name, self.URL)
+        conversation_id = uuid.UUID(CONVERSATION_ID)
+
+        with patch("httpx.post") as post:
+            report(conversation_id)
+
+        post.assert_called_once()
+        assert post.call_args.args == (self.URL,)
+        assert post.call_args.kwargs["json"] == {"conversation_id": CONVERSATION_ID}
+        assert post.call_args.kwargs["headers"] == {"Authorization": "Bearer run-key"}
+
+    @pytest.mark.parametrize("preset_name", PRESETS)
+    @pytest.mark.parametrize(
+        ("url", "token"), [("", "run-key"), (URL, "")], ids=["older-service", "no-key"]
+    )
+    def test_sends_nothing_without_a_url_or_a_key(self, preset_name, url, token):
+        report = self._report(preset_name, url, token)
+
+        with patch("httpx.post") as post:
+            report(CONVERSATION_ID)
+
+        post.assert_not_called()
+
+    @pytest.mark.parametrize("preset_name", PRESETS)
+    def test_a_failed_post_never_fails_the_run(self, preset_name):
+        report = self._report(preset_name, self.URL)
+
+        with patch("httpx.post", side_effect=httpx.ConnectError("down")):
+            report(CONVERSATION_ID)
+
+    @pytest.mark.parametrize("preset_name", PRESETS)
+    def test_every_conversation_path_reports_it(self, preset_name):
+        """Called once, after the attach / profile / create branches join."""
+        source = (PRESETS_DIR / preset_name / "sdk_main.py").read_text()
+
+        assert source.count("report_conversation(conversation.id)") == 1
+
+
 class TestRunnersAttachToTheStartedConversation:
     @pytest.mark.parametrize("preset_name", PRESETS)
     def test_attaches_only_when_the_service_started_it(self, preset_name):

@@ -25,6 +25,7 @@ from openhands.automation.models import (
 from openhands.automation.utils import utcnow
 from openhands.automation.utils.agent_server import (
     BashCommandResult,
+    VerificationOutcome,
     VerificationResult,
 )
 from openhands.automation.utils.api_key import APIKeyError
@@ -320,6 +321,79 @@ class TestVerifyAndMarkRunExitCodes:
             assert run.status == AutomationRunStatus.FAILED
             assert "exit_code=127" in run.error_detail
             assert "Timed out" not in run.error_detail
+
+
+class TestWatchdogKeepsTheConversationLink:
+    """A run the watchdog ends still names the conversation it created (#330).
+
+    The run is linked as soon as its conversation exists (dispatcher or
+    ``/runs/{id}/conversation``); no watchdog path may clear that link.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("verification", "expected_status"),
+        [
+            (
+                VerificationResult(verified=True, success=True, exit_code=0),
+                AutomationRunStatus.COMPLETED,
+            ),
+            (
+                VerificationResult(verified=True, success=False, exit_code=1),
+                AutomationRunStatus.FAILED,
+            ),
+            (
+                VerificationResult(verified=True, success=False, exit_code=-1),
+                AutomationRunStatus.FAILED,
+            ),
+            (
+                VerificationResult(
+                    outcome=VerificationOutcome.ENVIRONMENT_UNAVAILABLE,
+                    detail="sandbox not found",
+                ),
+                AutomationRunStatus.FAILED,
+            ),
+            (RuntimeError("agent server unreachable"), AutomationRunStatus.FAILED),
+        ],
+        ids=[
+            "missed-callback",
+            "failed",
+            "timed-out",
+            "environment-unavailable",
+            "verification-failed",
+        ],
+    )
+    async def test_the_link_survives_every_watchdog_ending(
+        self,
+        async_session_factory,
+        automation_with_run,
+        mock_settings,
+        verification,
+        expected_status,
+    ):
+        run_id = automation_with_run["run_id"]
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            run.conversation_id = "conv-linked-early"
+            await session.commit()
+
+        if isinstance(verification, Exception):
+            mock_backend = _create_mock_backend(VerificationResult())
+            mock_backend.verify_run = AsyncMock(side_effect=verification)
+        else:
+            mock_backend = _create_mock_backend(verification)
+        with patch(
+            "openhands.automation.watchdog.get_backend", return_value=mock_backend
+        ):
+            async with async_session_factory() as session:
+                run = await session.get(AutomationRun, run_id)
+                assert await _verify_and_mark_run(session, run, mock_settings)
+                await session.commit()
+
+        async with async_session_factory() as session:
+            run = await session.get(AutomationRun, run_id)
+            assert run.status == expected_status
+            assert run.conversation_id == "conv-linked-early"
 
 
 class TestVerifyAndMarkRunFirstRunOutcome:
