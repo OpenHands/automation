@@ -24,7 +24,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import RedirectResponse
-from sqlalchemy import case, delete, func, select, update
+from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -133,6 +133,7 @@ from openhands.automation.schemas import (
     FactorySpecMetadata,
     FactorySpecPluginMetadata,
     RunCompleteRequest,
+    RunConversationRequest,
     RunPhaseRequest,
     UpdateAutomationRequest,
     all_hands_keep_alive,
@@ -3183,6 +3184,67 @@ async def report_run_phase(
             status.HTTP_409_CONFLICT,
             detail=f"Run is {run.status.value}, expected PENDING or RUNNING",
         )
+
+    await session.refresh(run)
+    return AutomationRunResponse.model_validate(run)
+
+
+# --- Run conversation registration ---
+
+
+@router.post("/runs/{run_id}/conversation")
+async def register_run_conversation(
+    run_id: uuid.UUID,
+    body: RunConversationRequest,
+    user: AuthenticatedUser = Depends(_require_view_automations),
+    session: AsyncSession = Depends(get_session, scope="function"),
+) -> AutomationRunResponse:
+    """Link a RUNNING run to the conversation its entrypoint just created.
+
+    Called from inside the sandbox (``AUTOMATION_CONVERSATION_CALLBACK_URL``)
+    as soon as the conversation exists, so the run shows it while it runs and
+    keeps it if the watchdog ends the run without a completion callback.
+    Authenticated like ``complete_run``: the caller must own the run's parent
+    automation. Only ``conversation_id`` is written; status, cost, completion
+    time and sandbox cleanup are left to the completion callback.
+
+    Repeating the call with the same id is a no-op. 409 when the run is no
+    longer RUNNING, or is already linked to a different conversation (the
+    completion callback still reports, and may replace, the final one).
+    """
+    result = await session.execute(
+        select(AutomationRun)
+        .where(AutomationRun.id == run_id)
+        .options(selectinload(AutomationRun.automation))
+    )
+    run = result.scalars().first()
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Run not found")
+
+    automation = run.automation
+    if automation.user_id != user.user_id or automation.org_id != user.org_id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, detail="Not your automation")
+
+    stmt = (
+        update(AutomationRun)
+        .where(
+            AutomationRun.id == run_id,
+            AutomationRun.status == AutomationRunStatus.RUNNING,
+            or_(
+                AutomationRun.conversation_id.is_(None),
+                AutomationRun.conversation_id == body.conversation_id,
+            ),
+        )
+        .values(conversation_id=body.conversation_id)
+    )
+    db_result: CursorResult = await session.execute(stmt)  # type: ignore[assignment]
+    if db_result.rowcount == 0:
+        await session.refresh(run)
+        if run.status != AutomationRunStatus.RUNNING:
+            detail = f"Run is {run.status.value}, expected RUNNING"
+        else:
+            detail = "Run is already linked to another conversation"
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=detail)
 
     await session.refresh(run)
     return AutomationRunResponse.model_validate(run)

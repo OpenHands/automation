@@ -1510,6 +1510,11 @@ async def _execute_run(
     env_vars["AUTOMATION_PHASE_URL"] = (
         f"{settings.resolved_base_url.rstrip('/')}/v1/runs/{run_id}/phase"
     )
+    # The entrypoint posts the conversation it creates here right away, so the
+    # run is linked to it before (and without) the completion callback.
+    env_vars["AUTOMATION_CONVERSATION_CALLBACK_URL"] = (
+        f"{settings.resolved_base_url.rstrip('/')}/v1/runs/{run_id}/conversation"
+    )
     env_vars["AUTOMATION_API_URL"] = settings.resolved_base_url
     env_vars["AUTOMATION_EVENT_PAYLOAD"] = json.dumps(
         _build_event_payload(automation, run)

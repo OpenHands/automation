@@ -2380,6 +2380,18 @@ class RunPhaseRequest(BaseModel):
         return " ".join(_PHASE_CONTROL_CHARS_RE.sub(" ", v).split())
 
 
+class RunConversationRequest(BaseModel):
+    """The conversation a running entrypoint has just created or attached to."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # The service later puts this id in agent-server and app-server URLs, so
+    # only the characters of a UUID (hyphenated or hex) are accepted.
+    conversation_id: str = Field(
+        ..., min_length=1, max_length=255, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+
+
 class AutomationRunResponse(BaseModel):
     """Response for a single automation run."""
 
