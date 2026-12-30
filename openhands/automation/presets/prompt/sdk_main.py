@@ -300,6 +300,36 @@ def report_phase(message: str) -> None:
         pass  # phases are cosmetic; the run must never fail because of them
 
 
+# --- Early conversation registration (best-effort, never fatal) -------------
+# Keep this block in sync with presets/plugin/sdk_main.py and
+# presets/plugin_spec/sdk_main.py.
+AUTOMATION_CONVERSATION_CALLBACK_URL = os.environ.get(
+    "AUTOMATION_CONVERSATION_CALLBACK_URL", ""
+)
+
+
+def report_conversation(conversation_id) -> None:
+    """Link this run to its conversation now, not only at completion.
+
+    The run then shows its conversation while it runs, and keeps it if it is
+    ended without a completion callback. Services before this endpoint do not
+    set the URL. Never raises: the completion callback still reports the id.
+    """
+    if not AUTOMATION_CONVERSATION_CALLBACK_URL or not _PHASE_TOKEN:
+        return
+    try:
+        import httpx  # installed alongside the SDK by setup.sh
+
+        httpx.post(
+            AUTOMATION_CONVERSATION_CALLBACK_URL,
+            json={"conversation_id": str(conversation_id)},
+            headers={"Authorization": f"Bearer {_PHASE_TOKEN}"},
+            timeout=5.0,
+        )
+    except Exception:
+        pass
+
+
 def _clone_configured_repos(workspace, config_file: str, listed=None):
     """Clone the automation's repositories, or fail the run if any cannot be.
 
@@ -841,6 +871,8 @@ More activity arrived on the same subject while this run was queued:
         conversation = Conversation(**conversation_kwargs)
         assert isinstance(conversation, RemoteConversation)
         print(f"  conversation created: {type(conversation).__name__}")
+
+    report_conversation(conversation.id)
 
     # Set a descriptive title so automation runs are distinguishable in the
     # conversation panel — otherwise the agent-server's autotitle falls back

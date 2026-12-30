@@ -210,10 +210,16 @@ async def _run(
     return await _load_run(session_factory, run_id)
 
 
-async def _dispatch(run, settings, session_factory, api: FakeOpenHandsApi):
+async def _dispatch(
+    run,
+    settings,
+    session_factory,
+    api: FakeOpenHandsApi,
+    executed: SimpleNamespace | None = None,
+):
     backend = CloudSandboxBackend(api_url=API, run=run)
     backend._poll_interval = 0
-    executed = SimpleNamespace(
+    executed = executed or SimpleNamespace(
         success=True, sandbox_id="sb-1", error=None, bash_command_id="cmd-1"
     )
     mint_key = AsyncMock(return_value="run-key")

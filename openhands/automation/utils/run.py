@@ -391,6 +391,37 @@ async def update_bash_command_id(
         logger.exception("Failed to update bash_command_id for run %s", run_id)
 
 
+async def record_run_conversation(
+    session_factory: async_sessionmaker[AsyncSession],
+    run_id: uuid.UUID,
+    conversation_id: str,
+) -> None:
+    """Link a run to its conversation as soon as the conversation exists.
+
+    Until now only the completion callback wrote ``conversation_id``, so a run
+    that is still RUNNING showed no conversation, and a run the watchdog ended
+    (timeout, missed callback, failed verification) never got one. The write
+    only fills an empty column: it never replaces an id the completion
+    callback already stored, and it does not depend on the run's status, since
+    a run that was cancelled or failed meanwhile still started this
+    conversation. Failure is non-fatal: the completion callback still reports
+    the id.
+    """
+    try:
+        async with session_factory() as session:
+            await session.execute(
+                update(AutomationRun)
+                .where(
+                    AutomationRun.id == run_id,
+                    AutomationRun.conversation_id.is_(None),
+                )
+                .values(conversation_id=conversation_id)
+            )
+            await session.commit()
+    except Exception:
+        logger.exception("Failed to record conversation_id for run %s", run_id)
+
+
 async def update_run_resolved_runtime(
     session_factory: async_sessionmaker[AsyncSession],
     run_id: uuid.UUID,

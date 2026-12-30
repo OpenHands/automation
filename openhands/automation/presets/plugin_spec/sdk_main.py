@@ -172,6 +172,41 @@ print(f"  AUTOMATION_USER_ID: {'OK' if automation_user_id else 'NONE'}")
 print(f"  AUTOMATION_ORG_ID: {'OK' if os.environ.get('AUTOMATION_ORG_ID') else 'NONE'}")
 print(f"  AUTOMATION_RUN_ID: {os.environ.get('AUTOMATION_RUN_ID') or 'NONE'}")
 
+# --- Early conversation registration (best-effort, never fatal) -------------
+# Keep this block in sync with presets/prompt/sdk_main.py and
+# presets/plugin/sdk_main.py.
+AUTOMATION_CONVERSATION_CALLBACK_URL = os.environ.get(
+    "AUTOMATION_CONVERSATION_CALLBACK_URL", ""
+)
+_CALLBACK_TOKEN = (
+    os.environ.get("AUTOMATION_CALLBACK_API_KEY")
+    or os.environ.get("OPENHANDS_API_KEY")
+    or ""
+)
+
+
+def report_conversation(conversation_id) -> None:
+    """Link this run to its conversation now, not only at completion.
+
+    The run then shows its conversation while it runs, and keeps it if it is
+    ended without a completion callback. Services before this endpoint do not
+    set the URL. Never raises: the completion callback still reports the id.
+    """
+    if not AUTOMATION_CONVERSATION_CALLBACK_URL or not _CALLBACK_TOKEN:
+        return
+    try:
+        import httpx  # an SDK dependency
+
+        httpx.post(
+            AUTOMATION_CONVERSATION_CALLBACK_URL,
+            json={"conversation_id": str(conversation_id)},
+            headers={"Authorization": f"Bearer {_CALLBACK_TOKEN}"},
+            timeout=5.0,
+        )
+    except Exception:
+        pass
+
+
 # SDK imports (before workspace context so import errors are caught)
 from openhands.sdk import Conversation, RemoteConversation
 from openhands.sdk.automation import automation_conversation_kwargs
@@ -337,6 +372,8 @@ with workspace_ctx as workspace:
         assert isinstance(conversation, RemoteConversation)
         print(f"  conversation created: {type(conversation).__name__}")
         print(f"  plugins loaded: {len(plugin_sources)}")
+
+    report_conversation(conversation.id)
 
     # Inject secrets into the conversation (auto-exported as env vars in bash)
     if secrets:

@@ -217,6 +217,7 @@ The dispatcher uses a **fire-and-forget** model. For each PENDING run:
 8. **Return immediately** — Dispatcher does not wait for completion
 
 Completion is handled asynchronously:
+- **Conversation link**: the run's `conversation_id` is written as soon as the conversation exists, not only at completion: by the dispatcher when the app server starts it, otherwise by the runner through `POST /v1/runs/{id}/conversation` (`AUTOMATION_CONVERSATION_CALLBACK_URL`). Neither replaces an id already stored, so a run the watchdog ends still names its conversation
 - **Happy path**: SDK inside sandbox POSTs to `POST /v1/runs/{id}/complete` on the service (injected as `AUTOMATION_CALLBACK_URL`; the service serves it under the `/api/automation` base path)
 - **Fallback**: Watchdog scans for runs past their `timeout_at` deadline, verifies status via sandbox bash history, and marks as COMPLETED or FAILED
 
@@ -233,6 +234,7 @@ Completion is handled asynchronously:
 | `SESSION_API_KEY` | Cloud sandbox creation response or local backend | SDK reads for settings API auth |
 | `AUTOMATION_FACTORY_TOKEN` | Dispatcher, cloud mode only, when the automation belongs to a factory and the service key is set | Run token naming the run's factory, for services that hold the service key (see Factory references from other services). Absent in local mode, for an automation with no factory, and without a service key; the run starts anyway |
 | `AUTOMATION_CALLBACK_URL` | Constructed by dispatcher | SDK posts completion status here |
+| `AUTOMATION_CONVERSATION_CALLBACK_URL` | Constructed by dispatcher (`/v1/runs/{id}/conversation`) | The stock runners post `{"conversation_id": ...}` here as soon as they create or attach to the run's conversation, signed like the phase callback. It only links the RUNNING run to its conversation (no status, cost or cleanup change), so the run shows it while running and keeps it if the watchdog ends the run. Best effort; the completion callback still reports the id. When the app server starts the conversation, the dispatcher has already recorded it |
 | `AUTOMATION_RUN_ID` | Run ID | Included in callback payload |
 | `AUTOMATION_EVENT_PAYLOAD` | Trigger context JSON | Available to user's script; preset scripts also use it to set a descriptive conversation title |
 | `AUTOMATION_CONVERSATION_ID` | Derived by the service for `continue_conversation` runs; the started conversation's id when the app server started it | The id the script must give its conversation, so a later event on the same subject reaches it. A custom script that ignores it gets a fresh conversation per event |

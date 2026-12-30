@@ -5389,6 +5389,167 @@ class TestReportRunPhase:
         assert run.current_phase == "Running QA checks"
 
 
+class TestRegisterRunConversation:
+    """Tests for POST /runs/{run_id}/conversation (issue #330)."""
+
+    CONVERSATION_ID = "0a1b2c3d-0000-4000-8000-000000000330"
+
+    async def _seed_run(
+        self, async_session, status, *, user_id=None, org_id=None, **values
+    ):
+        from openhands.automation.models import AutomationRunStatus
+
+        automation = Automation(
+            user_id=user_id or TEST_USER_ID,
+            org_id=org_id or TEST_ORG_ID,
+            name="Conversation Link Automation",
+            trigger={"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+            tarball_path="s3://bucket/code.tar.gz",
+            entrypoint="uv run script.py",
+        )
+        async_session.add(automation)
+        await async_session.commit()
+
+        run = AutomationRun(
+            automation_id=automation.id,
+            status=AutomationRunStatus(status),
+            **values,
+        )
+        async_session.add(run)
+        await async_session.commit()
+        return run
+
+    async def _register(self, async_client, run_id, conversation_id):
+        return await async_client.post(
+            f"/api/automation/v1/runs/{run_id}/conversation",
+            json={"conversation_id": conversation_id},
+        )
+
+    async def test_links_a_running_run_and_changes_nothing_else(
+        self, async_client, async_session
+    ):
+        run = await self._seed_run(async_session, "RUNNING", current_phase="Working")
+
+        response = await self._register(async_client, run.id, self.CONVERSATION_ID)
+
+        assert response.status_code == 200
+        assert response.json()["conversation_id"] == self.CONVERSATION_ID
+        await async_session.refresh(run)
+        assert run.conversation_id == self.CONVERSATION_ID
+        assert run.status.value == "RUNNING"
+        assert run.completed_at is None
+        assert run.cost is None
+        assert run.sandbox_cleanup_due_at is None
+        assert run.current_phase == "Working"
+
+    async def test_the_same_conversation_again_is_a_no_op(
+        self, async_client, async_session
+    ):
+        """The dispatcher may have linked it already when the app server started it."""
+        run = await self._seed_run(
+            async_session, "RUNNING", conversation_id=self.CONVERSATION_ID
+        )
+
+        response = await self._register(async_client, run.id, self.CONVERSATION_ID)
+
+        assert response.status_code == 200
+        assert response.json()["conversation_id"] == self.CONVERSATION_ID
+
+    async def test_a_different_conversation_is_a_conflict(
+        self, async_client, async_session
+    ):
+        run = await self._seed_run(
+            async_session, "RUNNING", conversation_id=self.CONVERSATION_ID
+        )
+
+        response = await self._register(async_client, run.id, "other-conversation")
+
+        assert response.status_code == 409
+        assert "another conversation" in response.json()["detail"]
+        await async_session.refresh(run)
+        assert run.conversation_id == self.CONVERSATION_ID
+
+    @pytest.mark.parametrize("status", ["PENDING", "COMPLETED", "FAILED", "CANCELLED"])
+    async def test_a_run_that_is_not_running_is_a_conflict(
+        self, async_client, async_session, status
+    ):
+        run = await self._seed_run(async_session, status)
+
+        response = await self._register(async_client, run.id, self.CONVERSATION_ID)
+
+        assert response.status_code == 409
+        assert f"Run is {status}" in response.json()["detail"]
+        await async_session.refresh(run)
+        assert run.conversation_id is None
+
+    @pytest.mark.parametrize(
+        "conversation_id",
+        ["", "../../api/sandboxes", "conv id", "a" * 256, "conv/1"],
+        ids=["empty", "traversal", "space", "too-long", "slash"],
+    )
+    async def test_an_id_that_is_not_a_conversation_id_is_refused(
+        self, async_client, async_session, conversation_id
+    ):
+        """The id is later put in agent-server and app-server URLs."""
+        run = await self._seed_run(async_session, "RUNNING")
+
+        response = await self._register(async_client, run.id, conversation_id)
+
+        assert response.status_code == 422
+        await async_session.refresh(run)
+        assert run.conversation_id is None
+
+    async def test_an_unknown_run_is_404(self, async_client):
+        response = await self._register(
+            async_client, uuid.uuid4(), self.CONVERSATION_ID
+        )
+
+        assert response.status_code == 404
+
+    async def test_another_users_run_is_403(self, async_client, async_session):
+        run = await self._seed_run(
+            async_session, "RUNNING", user_id=OTHER_USER_ID, org_id=OTHER_ORG_ID
+        )
+
+        response = await self._register(async_client, run.id, self.CONVERSATION_ID)
+
+        assert response.status_code == 403
+        await async_session.refresh(run)
+        assert run.conversation_id is None
+
+    async def test_a_completion_without_an_id_keeps_the_early_link(
+        self, async_client, async_session
+    ):
+        """Older runners and custom tarballs often send no conversation_id."""
+        run = await self._seed_run(async_session, "RUNNING")
+        await self._register(async_client, run.id, self.CONVERSATION_ID)
+
+        response = await async_client.post(
+            f"/api/automation/v1/runs/{run.id}/complete",
+            json={"status": "COMPLETED"},
+        )
+
+        assert response.status_code == 200
+        await async_session.refresh(run)
+        assert run.status.value == "COMPLETED"
+        assert run.conversation_id == self.CONVERSATION_ID
+
+    async def test_the_completion_callback_still_reports_the_final_conversation(
+        self, async_client, async_session
+    ):
+        run = await self._seed_run(async_session, "RUNNING")
+        await self._register(async_client, run.id, self.CONVERSATION_ID)
+
+        response = await async_client.post(
+            f"/api/automation/v1/runs/{run.id}/complete",
+            json={"status": "COMPLETED", "conversation_id": "final-conversation"},
+        )
+
+        assert response.status_code == 200
+        await async_session.refresh(run)
+        assert run.conversation_id == "final-conversation"
+
+
 class TestDownloadTarball:
     """Tests for GET /{automation_id}/tarball endpoint."""
 
