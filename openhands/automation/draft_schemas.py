@@ -121,6 +121,13 @@ class _BaseDraftBody(BaseModel):
     factory_id: uuid.UUID | None = Field(
         default=None, description=FACTORY_ID_DESCRIPTION
     )
+    concurrency_pool_id: uuid.UUID | None = Field(
+        default=None,
+        description=(
+            "Concurrency pool whose slots this automation's test runs share. "
+            "Null leaves it on the service-wide limit."
+        ),
+    )
     description: str | None = Field(default=None, max_length=2000)
     model: str | None = Field(
         default=None,

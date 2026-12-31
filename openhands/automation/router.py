@@ -36,6 +36,13 @@ from openhands.automation.auth import (
     require_permission,
 )
 from openhands.automation.backends import get_backend
+from openhands.automation.concurrency import (
+    authorize_pool_change,
+    lock_pool_change,
+    lock_pool_for_assignment,
+    reject_pool_conflict,
+)
+from openhands.automation.concurrency_router import run_responses
 from openhands.automation.config import get_config
 from openhands.automation.db import get_session, using_sqlite
 from openhands.automation.factory.card_options import sweep_removed_cards
@@ -298,6 +305,7 @@ async def create_automation(
     body: CreateAutomationRequest,
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     user: AuthenticatedUser = Depends(require_automation_creator),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> AutomationResponse:
@@ -314,6 +322,8 @@ async def create_automation(
     """
     validate_agent_profile_combination(body.agent_profile_id, body.model)
     await authorize_factory_for_create(session, user, body.factory_id)
+    if body.concurrency_pool_id is not None:
+        await authorize_pool_change(session, user, body.concurrency_pool_id)
     await validate_parser_registry(
         session, user.org_id, body.factory_id, body.outcome_parsers
     )
@@ -327,6 +337,7 @@ async def create_automation(
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
+            reject_pool_conflict(existing, body.concurrency_pool_id)
             reject_template_install_conflict(existing, user, body)
             response.status_code = status.HTTP_200_OK
             return AutomationResponse.model_validate(existing)
@@ -381,6 +392,7 @@ async def create_automation(
         else None,
         tags=body.tags,
         factory_id=body.factory_id,
+        concurrency_pool_id=body.concurrency_pool_id,
         tarball_path=body.tarball_path,
         setup_script_path=body.setup_script_path,
         entrypoint=body.entrypoint,
@@ -394,6 +406,7 @@ async def create_automation(
     )
     # Before ``add``: the new row must not count as another user of the upload.
     await assign_upload_to_run_as(session, body.tarball_path, user.org_id, run_as)
+    await lock_pool_for_assignment(session, user.org_id, body.concurrency_pool_id)
     await lock_factory_for_assignment(session, user.org_id, body.factory_id)
     session.add(auto)
     await session.flush()
@@ -404,7 +417,8 @@ async def create_automation(
         creation_properties["template_id"] = body.template.id
         creation_properties["template_version"] = body.template.version
     creation_properties.update(await automation_created_properties(session, auto))
-    await capture_automation_event(
+    background_tasks.add_task(
+        capture_automation_event,
         automation_created_event(),
         request=request,
         user=user,
@@ -423,17 +437,21 @@ async def create_automation_from_plugin_spec(
     body: CreatePluginSpecAutomationRequest,
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     user: AuthenticatedUser = Depends(require_automation_creator),
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> AutomationResponse:
     """Create an automation from an executable plugin specification."""
     await authorize_factory_for_create(session, user, body.factory_id)
+    if body.concurrency_pool_id is not None:
+        await authorize_pool_change(session, user, body.concurrency_pool_id)
     if body.template is not None:
         existing = await find_existing_template_automation(
             session, user, body.template.id
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
+            reject_pool_conflict(existing, body.concurrency_pool_id)
             reject_template_install_conflict(existing, user, body)
             response.status_code = status.HTTP_200_OK
             return AutomationResponse.model_validate(existing)
@@ -479,17 +497,20 @@ async def create_automation_from_plugin_spec(
         name=body.name,
         preset_metadata=preset_metadata,
         factory_id=body.factory_id,
+        concurrency_pool_id=body.concurrency_pool_id,
         max_budget_per_run=body.max_budget_per_run,
         observability_associations=body.observability_associations,
         timeout=default_automation_timeout(body.timeout),
         keep_alive=keep_alive,
     )
+    await lock_pool_for_assignment(session, user.org_id, body.concurrency_pool_id)
     await lock_factory_for_assignment(session, user.org_id, body.factory_id)
     session.add(automation)
     await session.flush()
     await session.refresh(automation)
     await mark_git_sync_dirty(session, automation)
-    await capture_automation_event(
+    background_tasks.add_task(
+        capture_automation_event,
         automation_created_event(),
         request=request,
         user=user,
@@ -1959,6 +1980,11 @@ async def update_automation(
     auto = await _get_org_automation(session, automation_id, user)
     await _assert_can_manage(auto, user)
     update_data = body.model_dump(exclude_unset=True)
+    # Pool membership is local operational configuration, handled separately: an
+    # unchanged assignment is not written and needs no extra permission.
+    pool_requested = "concurrency_pool_id" in update_data
+    requested_pool_id = update_data.pop("concurrency_pool_id", None)
+    pool_changing = pool_requested and requested_pool_id != auto.concurrency_pool_id
     assert_direct_automation_edit_allowed(auto)
     # Membership gives an automation access to its factory's data, so the creator
     # exception of _assert_can_manage does not extend to editing what it runs.
@@ -1996,6 +2022,15 @@ async def update_automation(
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="A draft automation cannot change its factory",
+            )
+    if pool_changing:
+        await authorize_pool_change(session, user, requested_pool_id)
+        # The hidden test-run automation of a draft holds the pool its test runs
+        # consume; reassigning it goes through the draft API, not a direct PATCH.
+        if auto.state == ModelAutomationState.DRAFT:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A draft automation cannot change its concurrency pool",
             )
     if auto.plugin_spec is not None and update_data.get("outcome_parsers") is not None:
         raise HTTPException(
@@ -2259,24 +2294,18 @@ async def update_automation(
             elif auto.user_id == user.user_id:
                 update_data["model"] = resolve_model_profile_for_user(None, user)
 
-    if factory_changing:
-        await lock_factory_for_assignment(
-            session, user.org_id, update_data["factory_id"]
-        )
-
-    original_prompt = auto.prompt
-    for field, value in update_data.items():
-        setattr(auto, field, value)
-
     # A preset automation bakes its prompt and repositories into the tarball the
     # dispatcher executes; the `prompt` column and preset metadata are a record
     # only. When either actually changes, rebuild the tarball once so the next
-    # dispatch runs the edit instead of the original baked files. Skipped when
-    # the values are unchanged (a no-op edit), or for non-preset automations.
+    # dispatch runs the edit instead of the original baked files. Prepared
+    # before the locks below so storage I/O is never held under them and a
+    # failure leaves the row untouched.
+    original_prompt = auto.prompt
+    staged_prompt = update_data.get("prompt", auto.prompt)
     prompt_changed = (
         "prompt" in update_data
-        and isinstance(auto.prompt, str)
-        and auto.prompt != original_prompt
+        and isinstance(staged_prompt, str)
+        and staged_prompt != original_prompt
     )
     new_repos = dump_repos(body.repos)
     repos_changed = repos_requested and new_repos != (
@@ -2284,16 +2313,21 @@ async def update_automation(
     )
     files: dict[str, str | None] = {}
     if prompt_changed:
-        files["prompt.txt"] = auto.prompt
+        files["prompt.txt"] = staged_prompt
     if repos_changed:
         files["repos_config.json"] = repos_config_json(new_repos) if new_repos else None
+    staged_tarball_path: str | None = None
+    staged_preset_metadata: dict[str, Any] | None = None
     if files:
-        new_tarball_path = await regenerate_preset_tarball(
-            auto, files, session, background_tasks
+        staged_tarball_path = await regenerate_preset_tarball(
+            auto,
+            files,
+            session,
+            background_tasks,
+            source_path=update_data.get("tarball_path"),
+            name=update_data.get("name"),
         )
-        if new_tarball_path is not None:
-            auto.tarball_path = new_tarball_path
-        elif repos_changed:
+        if staged_tarball_path is None and repos_changed:
             # Unlike the prompt column, recorded repositories that the tarball
             # does not clone would claim a checkout the next run never makes.
             raise HTTPException(
@@ -2306,13 +2340,31 @@ async def update_automation(
         if auto.preset_metadata is not None:
             metadata = dict(auto.preset_metadata)
             if prompt_changed:
-                metadata["prompt"] = auto.prompt
+                metadata["prompt"] = staged_prompt
             if repos_changed:
                 if new_repos:
                     metadata["repos"] = new_repos
                 else:
                     metadata.pop("repos", None)
-            auto.preset_metadata = metadata
+            staged_preset_metadata = metadata
+
+    # Keep staged upload changes out of the database until admission is locked.
+    with session.no_autoflush:
+        if pool_changing and await lock_pool_change(
+            session, user, auto, requested_pool_id
+        ):
+            update_data["concurrency_pool_id"] = requested_pool_id
+        if factory_changing:
+            await lock_factory_for_assignment(
+                session, user.org_id, update_data["factory_id"]
+            )
+
+    for field, value in update_data.items():
+        setattr(auto, field, value)
+    if staged_tarball_path is not None:
+        auto.tarball_path = staged_tarball_path
+    if staged_preset_metadata is not None:
+        auto.preset_metadata = staged_preset_metadata
 
     if skip_pending_reason is not None:
         await skip_pending_runs_for_disabled_automation(
@@ -2328,19 +2380,28 @@ async def update_automation(
     # Note: updated_at is handled automatically by the model's onupdate=utcnow
     await session.flush()
     await session.refresh(auto)
-    await mark_git_sync_dirty(
-        session,
-        auto,
-        # Nothing but an on/off switch: `enabled`/`state` and the disable
-        # bookkeeping derived from them above.
-        activation_only=not repos_requested
-        and update_data.keys()
-        <= {"enabled", "state", "disabled_reason", "disabled_detail", "disabled_at"},
-    )
+    # A dirty definition wins over pending changes from Git. Local-only pool
+    # assignments must not cause that overwrite, even alongside an activation.
+    definition_fields = update_data.keys() - {"concurrency_pool_id"}
+    if definition_fields or repos_requested:
+        await mark_git_sync_dirty(
+            session,
+            auto,
+            activation_only=not repos_requested
+            and definition_fields
+            <= {
+                "enabled",
+                "state",
+                "disabled_reason",
+                "disabled_detail",
+                "disabled_at",
+            },
+        )
     updated_fields = sorted(
         update_data.keys() | ({"repos"} if repos_requested else set())
     )
-    await capture_automation_event(
+    background_tasks.add_task(
+        capture_automation_event,
         "automation_updated",
         request=request,
         user=user,
@@ -2786,7 +2847,7 @@ async def dispatch_automation(
         run=run,
         properties={"trigger_source": "manual"},
     )
-    return AutomationRunResponse.model_validate(run)
+    return (await run_responses(session, user, auto, [run]))[0]
 
 
 @router.get("/{automation_id}/runs")
@@ -2802,7 +2863,7 @@ async def list_automation_runs(
     Returns runs ordered by creation time (latest first), with pagination.
     """
     # Verify the automation exists and belongs to the caller's org
-    await _get_org_automation(session, automation_id, user)
+    auto = await _get_org_automation(session, automation_id, user)
 
     # Count lifetime runs by status for this automation
     count_result = await session.execute(
@@ -2825,7 +2886,7 @@ async def list_automation_runs(
     runs = result.scalars().all()
 
     return AutomationRunListResponse(
-        runs=[AutomationRunResponse.model_validate(r) for r in runs],
+        runs=await run_responses(session, user, auto, runs),
         total=total,
         status_counts=status_counts,
     )

@@ -451,3 +451,17 @@ def test_profile_reference_survives_git_round_trip():
     restored = deserialize_automation(serialize_automation(automation, None))
     assert restored is not None
     assert restored.fields["agent_profile_id"] == str(selected)
+
+
+def test_concurrency_pool_is_local_and_not_exported():
+    pool_id = uuid.uuid4()
+    automation = _make_automation(concurrency_pool_id=pool_id)
+
+    exported = serialize_automation(automation, _make_tarball({"main.py": b"x"}))
+
+    fields = yaml.safe_load(exported["automation.yaml"])
+    assert "concurrency_pool_id" not in fields
+    assert str(pool_id) not in exported["automation.yaml"].decode()
+    restored = deserialize_automation(exported)
+    assert restored is not None
+    assert "concurrency_pool_id" not in restored.fields

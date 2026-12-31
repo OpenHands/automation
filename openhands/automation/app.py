@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from openhands.automation.audit_forwarder import audit_forward_loop
 from openhands.automation.auth import create_http_client
 from openhands.automation.capabilities_router import router as capabilities_router
+from openhands.automation.concurrency_router import router as concurrency_router
 from openhands.automation.config import ServiceSettings, get_config, get_settings
 from openhands.automation.db import (
     create_engine,
@@ -352,6 +353,7 @@ _base_path = get_settings().base_path
 # and fail UUID validation.
 app.include_router(uploads_router, prefix=_base_path)
 app.include_router(capabilities_router, prefix=_base_path)
+app.include_router(concurrency_router, prefix=_base_path)
 app.include_router(preset_router, prefix=_base_path)
 app.include_router(draft_router, prefix=_base_path)
 app.include_router(event_router, prefix=_base_path)

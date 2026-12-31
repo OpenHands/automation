@@ -32,9 +32,15 @@ from openhands.automation.capabilities_router import (
     _cron_errors,
     _event_type_errors,
     _schema_errors,
+    concurrency_pool_id_errors,
     factory_id_errors,
 )
-from openhands.automation.db import get_session
+from openhands.automation.concurrency import (
+    lock_dispatch_admission,
+    lock_pool_change,
+    lock_pool_for_assignment,
+)
+from openhands.automation.db import get_session, rollback_tasks, using_sqlite
 from openhands.automation.draft_schemas import (
     FINAL_DRAFT_MODELS,
     DraftModel,
@@ -59,6 +65,7 @@ from openhands.automation.preset_router import (
     CreatePluginAutomationRequest,
     CreatePromptAutomationRequest,
     _bytes_to_async_iter,
+    _delete_storage_object_best_effort,
     _generate_plugin_tarball,
     _generate_tarball,
     _get_preset_entrypoint,
@@ -164,6 +171,29 @@ async def _get_org_draft(
             status.HTTP_404_NOT_FOUND, detail="Automation draft not found"
         )
     return draft
+
+
+async def _lock_draft_materialized_automation_id(
+    session: AsyncSession, draft: AutomationDraft, user: AuthenticatedUser
+) -> uuid.UUID | None:
+    """Lock the live draft row and return its current materialization pointer.
+
+    The caller holds the dispatch admission lock, so this read sees every
+    committed materialization and serializes with a concurrent delete.
+    """
+    query = select(AutomationDraft.materialized_automation_id).where(
+        AutomationDraft.id == draft.id,
+        _draft_visible_to(user),
+        AutomationDraft.deleted_at.is_(None),
+    )
+    if not using_sqlite():
+        query = query.with_for_update()
+    row = (await session.execute(query)).one_or_none()
+    if row is None:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, detail="Automation draft not found"
+        )
+    return row.materialized_automation_id
 
 
 def _draft_run_as_user_id(draft: AutomationDraft) -> uuid.UUID:
@@ -323,6 +353,9 @@ async def _validate_draft_body(
         )
 
     errors.extend(await factory_id_errors(draft.factory_id, user, session))
+    errors.extend(
+        await concurrency_pool_id_errors(draft.concurrency_pool_id, user, session)
+    )
 
     if isinstance(draft, CreatePluginAutomationRequest):
         try:
@@ -423,8 +456,6 @@ async def _write_generated_tarball(
         status=UploadStatus.UPLOADING,
         storage_path=storage_path,
     )
-    session.add(upload)
-    await session.flush()
 
     try:
         size_bytes = await file_store.write_stream(
@@ -443,6 +474,10 @@ async def _write_generated_tarball(
             detail=f"Failed to upload tarball: {e!s}",
         )
 
+    session.add(upload)
+    rollback_tasks(session).add_task(
+        _delete_storage_object_best_effort, file_store, storage_path
+    )
     return build_internal_url(upload_id)
 
 
@@ -614,6 +649,16 @@ async def _materialize_draft(
             detail="Unsupported draft endpoint",
         )
 
+    # Staging above may involve remote artifact work. Only now take the
+    # admission lock, then refresh the draft pointer before choosing whether to
+    # reuse or create the materialized automation. Without this, two first
+    # test dispatches can both create an automation and one pointer wins,
+    # orphaning the other live automation (and its pool membership).
+    with session.no_autoflush:
+        await lock_dispatch_admission(session)
+        draft.materialized_automation_id = await _lock_draft_materialized_automation_id(
+            session, draft, user
+        )
     automation = await _get_live_materialized_draft_automation(
         session, draft, run_as.user_id
     )
@@ -627,9 +672,11 @@ async def _materialize_draft(
             "disabled_at": None,
             # A private automation's test run is as hidden as the automation.
             "visibility": parsed.visibility,
+            "concurrency_pool_id": parsed.concurrency_pool_id,
         }
     )
     if automation is None:
+        await lock_pool_for_assignment(session, user.org_id, parsed.concurrency_pool_id)
         automation = Automation(
             id=uuid.uuid4(),
             user_id=run_as.user_id,
@@ -644,6 +691,7 @@ async def _materialize_draft(
         session.add(automation)
         draft.materialized_automation_id = automation.id
     else:
+        await lock_pool_change(session, user, automation, parsed.concurrency_pool_id)
         for field, value in values.items():
             setattr(automation, field, value)
     await session.flush()
@@ -766,7 +814,12 @@ async def delete_draft(
 ) -> None:
     draft = await _get_org_draft(session, draft_id, user)
     deleted_at = utcnow()
-    draft.deleted_at = deleted_at
+    with session.no_autoflush:
+        await lock_dispatch_admission(session)
+        draft.materialized_automation_id = await _lock_draft_materialized_automation_id(
+            session, draft, user
+        )
+        draft.deleted_at = deleted_at
     await _delete_materialized_draft_automation(
         session,
         draft,
@@ -787,7 +840,6 @@ async def dispatch_draft(
     session: AsyncSession = Depends(get_session, scope="function"),
     file_store: FileStore = Depends(get_file_store),
 ) -> AutomationRunResponse:
-    del background_tasks
     draft = await _get_org_draft(session, draft_id, user)
     validated = await _refresh_validation(draft, request, user, session)
     if validated is None:
@@ -842,7 +894,8 @@ async def dispatch_draft(
     draft.last_test_run_id = run.id
     await session.flush()
     await session.refresh(run)
-    await capture_automation_event(
+    background_tasks.add_task(
+        capture_automation_event,
         "automation_run_created",
         request=request,
         user=user,

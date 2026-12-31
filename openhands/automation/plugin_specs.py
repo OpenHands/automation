@@ -478,6 +478,14 @@ class CreatePluginSpecAutomationRequest(BaseModel):
     factory_id: uuid.UUID | None = Field(
         default=None, description=FACTORY_ID_DESCRIPTION
     )
+    concurrency_pool_id: uuid.UUID | None = Field(
+        default=None,
+        description=(
+            "Concurrency pool whose slots this automation's runs share. "
+            "Null leaves it on the service-wide limit; setting it requires "
+            "manage_automations."
+        ),
+    )
     plugin: AutomationPluginSource
     config: dict[str, Any] = Field(default_factory=dict)
     trigger: Trigger | None = None

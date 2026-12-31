@@ -19,6 +19,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     Uuid,
     false,
     text,
@@ -89,6 +90,24 @@ class AutomationChangeActorKind(StrEnum):
     GIT_SYNC = "git_sync"
     # The service itself: the scheduler, the watchdog, the unhealthy check.
     SYSTEM = "system"
+
+
+class ConcurrencyPool(Base):
+    """A shared cap on concurrent runs for automations assigned to it."""
+
+    __tablename__ = "concurrency_pools"
+    __table_args__ = (
+        CheckConstraint(
+            "max_concurrent_runs > 0",
+            name="ck_concurrency_pools_max_concurrent_runs_positive",
+        ),
+        UniqueConstraint("org_id", "name", name="uq_concurrency_pools_org_name"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    org_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    max_concurrent_runs: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class Factory(Base):
@@ -312,6 +331,15 @@ class Automation(Base):
         nullable=True,
         index=True,
     )
+    # The concurrency pool this automation belongs to. NULL means no pool. The
+    # database clears it when the pool row is deleted.
+    concurrency_pool_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey("concurrency_pools.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+
     factory_spec_automation_key: Mapped[str | None] = mapped_column(
         String(100), nullable=True
     )

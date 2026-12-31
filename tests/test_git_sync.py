@@ -57,6 +57,7 @@ from openhands.automation.models import (
     AutomationRunStatus,
     AutomationState,
     Base,
+    ConcurrencyPool,
     CustomWebhook,
     TarballUpload,
     UploadStatus,
@@ -3624,3 +3625,120 @@ def test_synced_plugin_entrypoint_rejects_unsafe_wrappers(entrypoint):
 
     with pytest.raises(ValueError):
         validate_synced_plugin_entrypoint(entrypoint)
+
+
+def _committed_automation_yaml(origin: Path, slug: str) -> bytes:
+    return subprocess.run(
+        [
+            "git",
+            "--git-dir",
+            str(origin),
+            "show",
+            f"main:automations/{slug}/automation.yaml",
+        ],
+        check=True,
+        capture_output=True,
+    ).stdout
+
+
+async def test_git_round_trip_keeps_an_existing_local_pool_assignment(
+    sqlite_session_factory, file_store, git_settings, service_settings, origin
+):
+    automation_id = await _create_internal_automation(
+        sqlite_session_factory, file_store
+    )
+    pool_id = uuid.uuid4()
+    async with sqlite_session_factory() as session:
+        session.add(
+            ConcurrencyPool(
+                id=pool_id,
+                org_id=LOCAL_ORG_ID,
+                name="agents",
+                max_concurrent_runs=2,
+            )
+        )
+        automation = await session.get(Automation, automation_id)
+        assert automation is not None
+        automation.concurrency_pool_id = pool_id
+        await session.commit()
+
+    await run_sync_cycle(
+        sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+    )
+
+    exported = _committed_automation_yaml(origin, "my-first-automation")
+    assert "concurrency_pool_id" not in yaml.safe_load(exported)
+    assert str(pool_id) not in exported.decode()
+
+    editor_dir = origin.parent / "editor"
+    await ensure_repo(editor_dir, f"file://{origin}", "main", "", 30)
+    await pull(editor_dir, "main", "", 30)
+    yaml_path = editor_dir / "automations" / "my-first-automation" / "automation.yaml"
+    edited = yaml.safe_load(yaml_path.read_text())
+    edited["name"] = "Renamed in git"
+    edited["concurrency_pool_id"] = str(uuid.uuid4())
+    yaml_path.write_text(yaml.safe_dump(edited, sort_keys=True))
+    await commit_and_push(
+        editor_dir,
+        "automations",
+        "edit",
+        "Human",
+        "human@example.com",
+        "main",
+        "",
+        30,
+    )
+
+    result = await run_sync_cycle(
+        sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+    )
+
+    assert result.imported == 0
+    async with sqlite_session_factory() as session:
+        automation = await session.get(Automation, automation_id)
+        assert automation is not None
+        assert automation.name == "Renamed in git"
+        assert automation.concurrency_pool_id == pool_id
+
+
+async def test_git_authored_automation_ignores_concurrency_pool_id(
+    sqlite_session_factory, git_settings, service_settings, origin
+):
+    seed_dir = origin.parent / "seed"
+    await ensure_repo(seed_dir, f"file://{origin}", "main", "", 30)
+    await pull(seed_dir, "main", "", 30)
+    autodir = seed_dir / "automations" / "hand-written"
+    autodir.mkdir(parents=True)
+    (autodir / "automation.yaml").write_text(
+        "name: Hand Written\n"
+        "entrypoint: python main.py\n"
+        "trigger:\n"
+        "  type: cron\n"
+        "  schedule: '0 12 * * *'\n"
+        "  timezone: UTC\n"
+        "enabled: true\n"
+        f"concurrency_pool_id: {uuid.uuid4()}\n"
+    )
+    (autodir / "tarball").mkdir()
+    (autodir / "tarball" / "main.py").write_text('print("hi")')
+    await commit_and_push(
+        seed_dir,
+        "automations",
+        "seed",
+        "Human",
+        "human@example.com",
+        "main",
+        "",
+        30,
+    )
+
+    result = await run_sync_cycle(
+        sqlite_session_factory, LOCAL_ORG_ID, git_settings, service_settings
+    )
+
+    assert result.imported == 1
+    async with sqlite_session_factory() as session:
+        automation = await session.scalar(select(Automation))
+        assert automation is not None
+        assert automation.name == "Hand Written"
+        assert automation.concurrency_pool_id is None

@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.auth import AuthenticatedUser, require_permission
+from openhands.automation.concurrency import authorize_pool_change
 from openhands.automation.config import get_config
 from openhands.automation.db import get_session
 from openhands.automation.draft_schemas import (
@@ -80,6 +81,8 @@ _STATIC_FEATURES = (
     # An automation that runs as a person can be private, and its visibility
     # is reported.
     "automationVisibility",
+    # Automations can share named concurrency pools with their own run limits.
+    "concurrencyPools",
     "conversationDispatch",
     # Can run a client-supplied tarball, so an entry may ship a script bundle.
     "customTarball",
@@ -262,6 +265,9 @@ async def validate_draft(
         errors.append(_agent_profile_error(e))
 
     errors.extend(await factory_id_errors(draft.factory_id, user, session))
+    errors.extend(
+        await concurrency_pool_id_errors(draft.concurrency_pool_id, user, session)
+    )
 
     trigger = draft.trigger
     if isinstance(trigger, CronTrigger):
@@ -330,6 +336,26 @@ async def factory_id_errors(
             DraftValidationError(
                 field="factory_id",
                 code=f"factory_id_{e.status_code}",
+                message=str(e.detail),
+            )
+        ]
+    return []
+
+
+async def concurrency_pool_id_errors(
+    pool_id: uuid.UUID | None, user: AuthenticatedUser, session: AsyncSession
+) -> list[DraftValidationError]:
+    """The problems creating the draft in ``pool_id`` would hit: permission
+    to manage pools and the pool's existence in the caller's organization."""
+    if pool_id is None:
+        return []
+    try:
+        await authorize_pool_change(session, user, pool_id)
+    except HTTPException as e:
+        return [
+            DraftValidationError(
+                field="concurrency_pool_id",
+                code=f"concurrency_pool_id_{e.status_code}",
                 message=str(e.detail),
             )
         ]
