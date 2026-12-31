@@ -88,6 +88,7 @@ def test_existing_rows_survive_the_upgrade_with_no_factory(tmp_path):
     assert [
         (fk["referred_table"], fk.get("options", {}).get("ondelete"))
         for fk in foreign_keys
+        if fk["constrained_columns"] == ["factory_id"]
     ] == [("factories", "SET NULL")]
     assert factory_columns == {
         "id",

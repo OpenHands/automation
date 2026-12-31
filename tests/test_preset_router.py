@@ -20,7 +20,12 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from openhands.automation.models import Automation, TarballUpload, UploadStatus
+from openhands.automation.models import (
+    Automation,
+    ConcurrencyPool,
+    TarballUpload,
+    UploadStatus,
+)
 from openhands.automation.preset_router import (
     CreatePluginAutomationRequest,
     CreatePromptAutomationRequest,
@@ -3969,3 +3974,252 @@ def preset_file_store():
     app.dependency_overrides[get_file_store] = lambda: store
     yield store
     app.dependency_overrides.pop(get_file_store, None)
+
+
+async def _seed_pool(
+    session, name: str = "agents", limit: int = 2, *, org_id: uuid.UUID
+) -> ConcurrencyPool:
+    pool = ConcurrencyPool(org_id=org_id, name=name, max_concurrent_runs=limit)
+    session.add(pool)
+    await session.commit()
+    return pool
+
+
+def _prompt_pool_body(pool_id: str | None = None, **extra: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "name": "Pooled prompt",
+        "prompt": "Summarize open PRs",
+        "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+        **extra,
+    }
+    if pool_id is not None:
+        body["concurrency_pool_id"] = pool_id
+    return body
+
+
+def _plugin_pool_body(pool_id: str | None = None, **extra: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "name": "Pooled plugin",
+        "plugins": [{"source": "github:owner/repo", "ref": "v1"}],
+        "prompt": "Review the changes",
+        "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+        **extra,
+    }
+    if pool_id is not None:
+        body["concurrency_pool_id"] = pool_id
+    return body
+
+
+async def test_prompt_preset_assigns_a_concurrency_pool(
+    async_client, async_session, preset_file_store
+):
+    pool = await _seed_pool(async_session, "agents", org_id=TEST_ORG_ID)
+    pool_id = pool.id
+
+    assigned = await async_client.post(
+        "/api/automation/v1/preset/prompt",
+        json=_prompt_pool_body(str(pool.id), name="Assigned prompt"),
+    )
+    unpooled = await async_client.post(
+        "/api/automation/v1/preset/prompt",
+        json=_prompt_pool_body(name="Unpooled prompt"),
+    )
+
+    assert assigned.status_code == 201, assigned.text
+    assert assigned.json()["concurrency_pool_id"] == str(pool.id)
+    assert unpooled.status_code == 201, unpooled.text
+    assert unpooled.json()["concurrency_pool_id"] is None
+    async_session.expire_all()
+    automation = await async_session.get(Automation, uuid.UUID(assigned.json()["id"]))
+    assert automation is not None
+    assert automation.concurrency_pool_id == pool_id
+
+
+async def test_plugin_preset_assigns_a_concurrency_pool(
+    async_client, async_session, preset_file_store
+):
+    pool = await _seed_pool(async_session, "agents", org_id=TEST_ORG_ID)
+    pool_id = pool.id
+
+    assigned = await async_client.post(
+        "/api/automation/v1/preset/plugin",
+        json=_plugin_pool_body(str(pool.id), name="Assigned plugin"),
+    )
+    unpooled = await async_client.post(
+        "/api/automation/v1/preset/plugin",
+        json=_plugin_pool_body(name="Unpooled plugin"),
+    )
+
+    assert assigned.status_code == 201, assigned.text
+    assert assigned.json()["concurrency_pool_id"] == str(pool.id)
+    assert unpooled.status_code == 201, unpooled.text
+    assert unpooled.json()["concurrency_pool_id"] is None
+    async_session.expire_all()
+    automation = await async_session.get(Automation, uuid.UUID(assigned.json()["id"]))
+    assert automation is not None
+    assert automation.concurrency_pool_id == pool_id
+
+
+async def test_plugin_preset_variants_assign_a_concurrency_pool(
+    async_client, async_session, preset_file_store
+):
+    pool = await _seed_pool(async_session, "agents", org_id=TEST_ORG_ID)
+    pool_id = pool.id
+    payload = {
+        "name": "Pooled experiment",
+        "experiment_id": "pool-experiment",
+        "variants": [
+            {
+                "name": "control",
+                "weight": 50,
+                "plugins": [{"source": "github:owner/repo", "ref": "v1"}],
+            },
+            {
+                "name": "treatment",
+                "weight": 50,
+                "plugins": [{"source": "github:owner/repo", "ref": "v2"}],
+            },
+        ],
+        "prompt": "Test prompt",
+        "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+        "concurrency_pool_id": str(pool.id),
+    }
+
+    response = await async_client.post("/api/automation/v1/preset/plugin", json=payload)
+
+    assert response.status_code == 201, response.text
+    assert response.json()["concurrency_pool_id"] == str(pool.id)
+    async_session.expire_all()
+    automation = await async_session.get(Automation, uuid.UUID(response.json()["id"]))
+    assert automation is not None
+    assert automation.concurrency_pool_id == pool_id
+
+
+@pytest.mark.parametrize(
+    ("path", "build"),
+    [
+        ("/api/automation/v1/preset/prompt", _prompt_pool_body),
+        ("/api/automation/v1/preset/plugin", _plugin_pool_body),
+    ],
+)
+async def test_preset_creation_rejects_an_unknown_concurrency_pool(
+    async_client, preset_file_store, path, build
+):
+    response = await async_client.post(
+        path, json=build(name="Unknown pool", concurrency_pool_id=str(uuid.uuid4()))
+    )
+
+    assert response.status_code == 404, response.text
+    assert response.json()["detail"] == "Concurrency pool not found"
+
+
+@pytest.mark.parametrize(
+    ("path", "build"),
+    [
+        ("/api/automation/v1/preset/prompt", _prompt_pool_body),
+        ("/api/automation/v1/preset/plugin", _plugin_pool_body),
+    ],
+)
+async def test_preset_creation_with_pool_requires_manage_automations(
+    readonly_client, async_session, preset_file_store, path, build
+):
+    pool = await _seed_pool(async_session, "agents", org_id=TEST_ORG_ID)
+
+    response = await readonly_client.post(
+        path, json=build(str(pool.id), name="Member pool")
+    )
+
+    assert response.status_code == 403, response.text
+
+
+async def test_prompt_preset_template_reenable_conflicts_on_a_different_pool(
+    async_client, async_session, preset_file_store
+):
+    first = await _seed_pool(async_session, "first", org_id=TEST_ORG_ID)
+    second = await _seed_pool(async_session, "second", org_id=TEST_ORG_ID)
+    template = {"id": "pool-template", "version": "1.0.0"}
+    created = await async_client.post(
+        "/api/automation/v1/preset/prompt",
+        json=_prompt_pool_body(
+            str(first.id), template=template, name="Installed template"
+        ),
+    )
+    assert created.status_code == 201, created.text
+    existing_id = created.json()["id"]
+
+    same = await async_client.post(
+        "/api/automation/v1/preset/prompt",
+        json=_prompt_pool_body(
+            str(first.id), template=template, name="Re-enabled template"
+        ),
+    )
+    omitted = await async_client.post(
+        "/api/automation/v1/preset/prompt",
+        json=_prompt_pool_body(template=template, name="Re-enabled template"),
+    )
+    conflict = await async_client.post(
+        "/api/automation/v1/preset/prompt",
+        json=_prompt_pool_body(
+            str(second.id), template=template, name="Re-enabled template"
+        ),
+    )
+
+    assert same.status_code == 200, same.text
+    assert same.json()["id"] == existing_id
+    assert omitted.status_code == 200, omitted.text
+    assert omitted.json()["id"] == existing_id
+    assert conflict.status_code == 409, conflict.text
+    assert "different concurrency pool" in conflict.json()["detail"]
+    stored = await async_session.get(Automation, uuid.UUID(existing_id))
+    assert stored is not None
+    assert stored.concurrency_pool_id == first.id
+
+    no_pool_template = {"id": "no-pool-template", "version": "1.0.0"}
+    installed = await async_client.post(
+        "/api/automation/v1/preset/prompt",
+        json=_prompt_pool_body(template=no_pool_template, name="No pool template"),
+    )
+    assert installed.status_code == 201, installed.text
+    asking = await async_client.post(
+        "/api/automation/v1/preset/prompt",
+        json=_prompt_pool_body(
+            str(first.id), template=no_pool_template, name="Asking for pool"
+        ),
+    )
+    assert asking.status_code == 409, asking.text
+    assert "different concurrency pool" in asking.json()["detail"]
+
+
+async def test_plugin_preset_template_reenable_conflicts_on_a_different_pool(
+    async_client, async_session, preset_file_store
+):
+    first = await _seed_pool(async_session, "first", org_id=TEST_ORG_ID)
+    second = await _seed_pool(async_session, "second", org_id=TEST_ORG_ID)
+    template = {"id": "shared-plugin-template", "version": "1.0.0"}
+    installed = await async_client.post(
+        "/api/automation/v1/preset/prompt",
+        json=_prompt_pool_body(str(first.id), template=template, name="Prompt install"),
+    )
+    assert installed.status_code == 201, installed.text
+    existing_id = installed.json()["id"]
+
+    same = await async_client.post(
+        "/api/automation/v1/preset/plugin",
+        json=_plugin_pool_body(
+            str(first.id), template=template, name="Plugin reenable"
+        ),
+    )
+    conflict = await async_client.post(
+        "/api/automation/v1/preset/plugin",
+        json=_plugin_pool_body(
+            str(second.id), template=template, name="Plugin reenable"
+        ),
+    )
+
+    assert same.status_code == 200, same.text
+    assert same.json()["id"] == existing_id
+    assert conflict.status_code == 409, conflict.text
+    assert "different concurrency pool" in conflict.json()["detail"]
+    stored = await async_session.get(Automation, uuid.UUID(existing_id))
+    assert stored is not None
+    assert stored.concurrency_pool_id == first.id

@@ -21,6 +21,7 @@ from sqlalchemy.orm import selectinload
 
 from openhands.automation import runtime_policy
 from openhands.automation.backends import CloudSandboxBackend
+from openhands.automation.concurrency import lock_dispatch_admission
 from openhands.automation.config import clear_config_cache, get_config
 from openhands.automation.conversations import COALESCED_TURNS_KEY
 from openhands.automation.dispatcher import (
@@ -28,7 +29,6 @@ from openhands.automation.dispatcher import (
     _execute_run,
     _execute_run_safe,
     _fetch_plugins_on_agent_server,
-    _lock_dispatch_admission,
     _validate_plugin_run_agent_profile,
     dispatch_pending_runs,
     dispatcher_loop,
@@ -2876,7 +2876,7 @@ class TestDispatchAdmissionLock:
         async def holder():
             nonlocal holder_marked_release
             async with async_session_factory() as session:
-                await _lock_dispatch_admission(session)
+                await lock_dispatch_admission(session)
                 holder_ready.set()
                 # Hold the lock while the second holder tries to acquire it.
                 await asyncio.sleep(0.3)
@@ -2890,7 +2890,7 @@ class TestDispatchAdmissionLock:
             nonlocal release_flag_at_second_acquire
             async with async_session_factory() as session:
                 await holder_ready.wait()
-                await _lock_dispatch_admission(session)
+                await lock_dispatch_admission(session)
                 release_flag_at_second_acquire = holder_marked_release
                 await session.commit()
 

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, get_args
 
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Discriminator,
     Field,
@@ -706,6 +707,7 @@ class CreateAutomationRequest(BaseModel):
     )
     outcome_parsers: list[OutcomeParserDefinition] | None = None
     tags: list[str] = Field(default_factory=list, description=TAGS_DESCRIPTION)
+    concurrency_pool_id: uuid.UUID | None = None
     factory_id: uuid.UUID | None = Field(
         default=None, description=FACTORY_ID_DESCRIPTION
     )
@@ -946,6 +948,11 @@ class UpdateAutomationRequest(BaseModel):
     tags: list[str] | None = Field(
         default=None,
         description=f"{TAGS_DESCRIPTION} Replaces the whole list; [] clears it.",
+    )
+    concurrency_pool_id: uuid.UUID | None = Field(
+        default=None,
+        description="Omit to keep the current pool; null detaches it. Changes "
+        "require manage_automations and no running executions.",
     )
     factory_id: uuid.UUID | None = Field(
         default=None,
@@ -1474,6 +1481,7 @@ class AutomationResponse(BaseModel):
     outcome_stream_name: str | None = None
     tags: list[str] = Field(default_factory=list)
     factory_id: uuid.UUID | None = None
+    concurrency_pool_id: uuid.UUID | None = None
     tarball_path: str
     setup_script_path: str | None
     entrypoint: str
@@ -1621,6 +1629,54 @@ class UnsupportedOutcomeKey(BaseModel):
         ),
     )
     reason: str
+
+
+def _trim_pool_name(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    if re.search(r"[\x00-\x1f\x7f-\x9f]", value):
+        raise ValueError("Pool names cannot contain control characters")
+    return value.strip()
+
+
+PoolName = Annotated[
+    str,
+    StringConstraints(min_length=1, max_length=80),
+    BeforeValidator(_trim_pool_name),
+]
+PoolLimit = Annotated[int, Field(strict=True, ge=1, le=2_147_483_647)]
+
+
+class ConcurrencyPoolCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: PoolName
+    max_concurrent_runs: PoolLimit
+
+
+class ConcurrencyPoolUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: PoolName | None = None
+    max_concurrent_runs: PoolLimit | None = None
+
+    @model_validator(mode="after")
+    def require_changes(self) -> Self:
+        if not self.model_fields_set or any(
+            getattr(self, field) is None for field in self.model_fields_set
+        ):
+            raise ValueError("Supply at least one field and no null values")
+        return self
+
+
+class ConcurrencyPoolResponse(ConcurrencyPoolCreate):
+    id: uuid.UUID
+    running_count: int
+    pending_count: int
+
+
+class ConcurrencyPoolListResponse(BaseModel):
+    items: list[ConcurrencyPoolResponse]
 
 
 class FactoryCreate(BaseModel):
@@ -2380,6 +2436,14 @@ class RunPhaseRequest(BaseModel):
         return " ".join(_PHASE_CONTROL_CHARS_RE.sub(" ", v).split())
 
 
+class PoolWait(BaseModel):
+    """A read-time signal. Only managers can see organization-wide usage."""
+
+    name: str | None = None
+    running_count: int | None = None
+    max_concurrent_runs: int | None = None
+
+
 class AutomationRunResponse(BaseModel):
     """Response for a single automation run."""
 
@@ -2391,6 +2455,7 @@ class AutomationRunResponse(BaseModel):
     error_detail: str | None
     status_detail: dict[str, Any] | None = None
     current_phase: str | None = None
+    pool_wait: PoolWait | None = None
     # Set only while a run blocked by a transient limit waits to be retried.
     deferred_until: UtcDatetime | None = None
     conversation_id: str | None

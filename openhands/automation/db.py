@@ -14,7 +14,7 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import Request
+from fastapi import BackgroundTasks, Request
 from sqlalchemy import event
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import (
@@ -311,6 +311,11 @@ def using_sqlite() -> bool:
     return _is_sqlite
 
 
+def rollback_tasks(session: AsyncSession) -> BackgroundTasks:
+    """Compensating I/O for staged artifacts, only after releasing DB locks."""
+    return session.info.setdefault("rollback_tasks", BackgroundTasks())
+
+
 async def get_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency that yields a database session from app.state.
 
@@ -330,9 +335,14 @@ async def get_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
         bind_request(session, request)
         try:
             yield session
+            # Once commit starts its outcome may be ambiguous (lost connection).
+            # Never remove an object which might have become live.
+            session.info.pop("rollback_tasks", None)
             await session.commit()
         except Exception:
             await session.rollback()
+            if cleanup := session.info.pop("rollback_tasks", None):
+                await cleanup()
             raise
 
 

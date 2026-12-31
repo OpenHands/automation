@@ -10,7 +10,7 @@ import pytest
 from openhands.automation.app import app
 from openhands.automation.auth import authenticate_request
 from openhands.automation.config import clear_config_cache
-from openhands.automation.models import CustomWebhook
+from openhands.automation.models import ConcurrencyPool, CustomWebhook
 from openhands.automation.schemas import CONTINUE_CONVERSATION_KEEP_ALIVE_ERROR
 from openhands.workspace import GitProvider, RepoSource
 
@@ -216,6 +216,7 @@ class TestGetCapabilities:
         assert "kvStore" in body["features"]
         assert "customTarball" in body["features"]
         assert "factories" in body["features"]
+        assert "concurrencyPools" in body["features"]
         assert "factoryPageCardDisplay" in body["features"]
         assert "factoryPageCardOptions" in body["features"]
         assert "factoryPageSampleCards" in body["features"]
@@ -925,3 +926,71 @@ class TestValidateDraft:
         )
 
         assert response.status_code == 422
+
+    async def test_validate_reports_an_unknown_or_other_org_concurrency_pool(
+        self, async_client, async_session
+    ):
+        foreign = ConcurrencyPool(
+            org_id=uuid.UUID("11111111-2222-4333-8444-555555555555"),
+            name="theirs",
+            max_concurrent_runs=1,
+        )
+        async_session.add(foreign)
+        await async_session.commit()
+
+        unknown = await async_client.post(
+            VALIDATE_URL,
+            json=preflight({**CRON_DRAFT, "concurrency_pool_id": str(uuid.uuid4())}),
+        )
+        other_org = await async_client.post(
+            VALIDATE_URL,
+            json=preflight({**CRON_DRAFT, "concurrency_pool_id": str(foreign.id)}),
+        )
+
+        for response in (unknown, other_org):
+            assert response.status_code == 200
+            body = response.json()
+            assert body["valid"] is False
+            assert addressed_errors(body) == [
+                ("concurrency_pool_id", "concurrency_pool_id_404")
+            ]
+
+    async def test_validate_accepts_a_usable_concurrency_pool(
+        self, async_client, async_session
+    ):
+        pool = ConcurrencyPool(org_id=TEST_ORG_ID, name="agents", max_concurrent_runs=2)
+        async_session.add(pool)
+        await async_session.commit()
+
+        response = await async_client.post(
+            VALIDATE_URL,
+            json=preflight({**CRON_DRAFT, "concurrency_pool_id": str(pool.id)}),
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {
+            "valid": True,
+            "errors": [],
+            "sampleEventMatched": None,
+        }
+
+    async def test_validate_reports_a_member_setting_a_concurrency_pool(
+        self, readonly_client, async_session
+    ):
+        pool = ConcurrencyPool(
+            org_id=TEST_ORG_ID, name="member-pool", max_concurrent_runs=1
+        )
+        async_session.add(pool)
+        await async_session.commit()
+
+        response = await readonly_client.post(
+            VALIDATE_URL,
+            json=preflight({**CRON_DRAFT, "concurrency_pool_id": str(pool.id)}),
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["valid"] is False
+        assert addressed_errors(body) == [
+            ("concurrency_pool_id", "concurrency_pool_id_403")
+        ]

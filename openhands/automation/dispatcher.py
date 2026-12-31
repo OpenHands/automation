@@ -4,7 +4,7 @@ Polls the automation_runs table for PENDING jobs and dispatches them
 to execution backends (Cloud sandbox or local agent server).
 
 Uses FOR UPDATE SKIP LOCKED for multi-worker safety (PostgreSQL).
-SQLite deployments skip row locking (single-process mode assumed).
+SQLite serializes admission with a transaction-scoped writer lock.
 
 Completion is handled asynchronously: the SDK running inside the execution
 environment POSTs to ``/v1/runs/{id}/complete`` when the entry-point
@@ -27,7 +27,7 @@ from typing import Any
 
 import httpx
 from fastapi import HTTPException
-from sqlalchemy import and_, or_, select, text
+from sqlalchemy import and_, func, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
@@ -39,6 +39,7 @@ from openhands.automation.backends import (
     StartedConversation,
     get_backend,
 )
+from openhands.automation.concurrency import lock_dispatch_admission, running_by_pool
 from openhands.automation.config import ServiceSettings, get_config
 from openhands.automation.conversations import COALESCED_TURNS_KEY
 from openhands.automation.db import using_sqlite
@@ -60,6 +61,7 @@ from openhands.automation.models import (
     AutomationRun,
     AutomationRunStatus,
     AutomationState,
+    ConcurrencyPool,
 )
 from openhands.automation.observability import (
     add_event,
@@ -686,20 +688,15 @@ async def _poll_pending_runs(
     session: AsyncSession,
     batch_size: int,
 ) -> list[AutomationRun]:
-    """Poll pending runs, optionally using FOR UPDATE SKIP LOCKED.
+    """Claim eligible rows in stable queue order, skipping saturated pools.
 
-    For PostgreSQL: Uses FOR UPDATE SKIP LOCKED so multiple workers can poll
-    concurrently without picking the same rows.
-
-    For SQLite: Skips row locking (not supported). SQLite deployments assume
-    single-process mode where row locking isn't needed.
-
-    Eagerly loads the ``automation`` relationship so that ``user_id``,
-    ``org_id``, and tarball config are available for dispatch.
-
-    A PENDING run whose ``deferred_until`` is still in the future was returned
-    to the queue by a transient limit and is not eligible yet.
+    The caller already holds admission for SQLite and for a global cap. With
+    no cap and no pools PostgreSQL keeps the parallel SKIP LOCKED fast path.
     """
+    pooled = await session.scalar(select(select(ConcurrencyPool.id).exists()))
+    if pooled and not using_sqlite() and not get_config().service.max_concurrent_runs:
+        await lock_dispatch_admission(session)
+
     select_query = (
         select(AutomationRun)
         .join(AutomationRun.automation)
@@ -719,41 +716,62 @@ async def _poll_pending_runs(
                 ),
             ),
         )
-        .order_by(AutomationRun.created_at.asc())
-        .limit(batch_size)
+        .order_by(AutomationRun.created_at, AutomationRun.id)
     )
 
-    # Apply row locking for PostgreSQL only (SQLite doesn't support it)
-    if not using_sqlite():
-        select_query = select_query.with_for_update(skip_locked=True)
+    member = Automation.concurrency_pool_id
+    if not pooled:
+        # A first assignment may have committed since EXISTS. Lock both the
+        # automation and run so a concurrent reassignment sees our claim.
+        unpooled = select_query.where(member.is_(None)).limit(batch_size)
+        if not using_sqlite():
+            unpooled = unpooled.with_for_update(skip_locked=True)
+        return list(await session.scalars(unpooled))
 
-    result = await session.execute(select_query)
-    return list(result.scalars().all())
-
-
-# Fixed key for the admission advisory lock. Namespaced away from the hashed
-# per-subject keys in conversations.py so the two can never collide.
-DISPATCH_ADMISSION_LOCK_ID = -0x4F48_4155_544F_0001  # "-OHAUTO-0001"
-
-
-async def _lock_dispatch_admission(session: AsyncSession) -> None:
-    """Serialize the count-and-claim admission step across replicas.
-
-    Under read-committed isolation two replicas each read the same RUNNING
-    count, compute the same free capacity, and then claim *distinct* pending
-    rows under SKIP LOCKED, so their combined admissions exceed the configured
-    cap. A transaction-scoped advisory lock held across the count and the
-    commit closes that gap: the second replica waits until the first commits
-    its RUNNING rows, then sees them. Released by the caller's commit. SQLite
-    runs single-process and skips it (the same pattern as conversations.py).
-    """
-    if using_sqlite():
-        return
-    await session.execute(
-        text("SELECT pg_advisory_xact_lock(:key)").bindparams(
-            key=DISPATCH_ADMISSION_LOCK_ID
+    counts = running_by_pool()
+    free = ConcurrencyPool.max_concurrent_runs - func.coalesce(counts.c.running, 0)
+    candidates = (
+        select_query.outerjoin(
+            ConcurrencyPool,
+            and_(
+                member == ConcurrencyPool.id,
+                Automation.org_id == ConcurrencyPool.org_id,
+            ),
         )
+        .outerjoin(counts, counts.c.pool_id == ConcurrencyPool.id)
+        .add_columns(member, free)
+        .where(or_(member.is_(None), free > 0))
     )
+    if not using_sqlite():
+        candidates = candidates.with_for_update(of=AutomationRun, skip_locked=True)
+
+    # The aggregate cannot see claims within this batch. Spend each pool's
+    # budget locally, then seek past the page without scanning its backlog.
+    chosen: list[AutomationRun] = []
+    remaining: dict[uuid.UUID, int] = {}
+    exhausted: set[uuid.UUID] = set()
+    page = candidates
+    while len(chosen) < batch_size:
+        size = batch_size - len(chosen)
+        rows = (await session.execute(page.limit(size))).all()
+        for run, pool_id, slots in rows:
+            if pool_id is not None:
+                available = remaining.setdefault(pool_id, slots)
+                if not available:
+                    continue
+                remaining[pool_id] = available - 1
+                if available == 1:
+                    exhausted.add(pool_id)
+            chosen.append(run)
+        if len(rows) < size or len(chosen) == batch_size:
+            break
+        last = rows[-1][0]
+        page = candidates.where(
+            tuple_(AutomationRun.created_at, AutomationRun.id)
+            > (last.created_at, last.id),
+            or_(member.is_(None), member.not_in(exhausted)),
+        )
+    return chosen
 
 
 def _build_event_payload(
@@ -2069,11 +2087,9 @@ async def dispatch_pending_runs(
         )
 
     async with session_factory() as session:
-        capacity: int | None = None
+        if using_sqlite() or max_concurrent > 0:
+            await lock_dispatch_admission(session)
         if max_concurrent > 0:
-            # Serialize the count-and-claim across replicas so two simultaneous
-            # polls cannot each admit the full apparent capacity.
-            await _lock_dispatch_admission(session)
             running = await count_running_runs(session)
             capacity = max(0, max_concurrent - running)
             if capacity == 0:
@@ -2082,13 +2098,12 @@ async def dispatch_pending_runs(
                     running,
                 )
                 return []
+            batch_size = min(batch_size, capacity)
 
         pending_runs = await _poll_pending_runs(session, batch_size)
 
         dispatched_runs = []
         for run in pending_runs:
-            if capacity is not None and len(dispatched_runs) >= capacity:
-                break
             run_id = str(run.id)
             automation_id = str(run.automation_id) if run.automation_id else None
             extra = log_extra(run_id=run_id, automation_id=automation_id)
@@ -2125,13 +2140,8 @@ async def dispatch_pending_runs(
                 dispatched_runs.append(run)
             except Exception:
                 logger.exception("Failed to dispatch run", extra=extra)
-                await capture_automation_event(
-                    "automation_run_dispatch_failed",
-                    automation=run.automation,
-                    run=run,
-                    properties={"trigger_source": "dispatcher"},
-                    session=session,
-                )
+                # Never commit a partial batch or start work on a failed claim.
+                raise
 
         await session.commit()
 

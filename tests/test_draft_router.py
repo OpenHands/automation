@@ -16,6 +16,7 @@ from openhands.automation.models import (
     AutomationRunStatus,
     AutomationState,
     AutomationVisibility,
+    ConcurrencyPool,
     CustomWebhook,
     TarballUpload,
     UploadStatus,
@@ -1189,3 +1190,223 @@ async def test_a_draft_with_an_invalid_agent_profile_is_not_dispatchable(
     assert [
         (error["field"], error["code"]) for error in created.json()["validation_errors"]
     ] == [("agent_profile_id", "invalid_agent_profile")]
+
+
+async def _seed_pool(session, name: str = "agents", limit: int = 2) -> ConcurrencyPool:
+    pool = ConcurrencyPool(org_id=TEST_ORG_ID, name=name, max_concurrent_runs=limit)
+    session.add(pool)
+    await session.commit()
+    return pool
+
+
+async def test_prompt_draft_with_pool_rematerializes_assignment(
+    async_client, async_session, draft_file_store
+):
+    first = await _seed_pool(async_session, "first")
+    second = await _seed_pool(async_session, "second")
+    second_id = second.id
+    created = await async_client.post(
+        "/api/automation/v1/drafts",
+        json={
+            "endpoint": "/v1/preset/prompt",
+            "draft": {**PROMPT_DRAFT, "concurrency_pool_id": str(first.id)},
+        },
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["dispatchable"] is True
+    assert created.json()["draft"]["concurrency_pool_id"] == str(first.id)
+    draft_id = created.json()["id"]
+
+    first_dispatch = await async_client.post(
+        f"/api/automation/v1/drafts/{draft_id}/dispatch"
+    )
+    assert first_dispatch.status_code == 201, first_dispatch.text
+    automation_id = first_dispatch.json()["automation_id"]
+    automation = await async_session.get(Automation, uuid.UUID(automation_id))
+    assert automation is not None
+    assert automation.concurrency_pool_id == first.id
+
+    updated = await async_client.patch(
+        f"/api/automation/v1/drafts/{draft_id}",
+        json={
+            "draft": {**PROMPT_DRAFT, "concurrency_pool_id": str(second.id)},
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["dispatchable"] is True
+
+    second_dispatch = await async_client.post(
+        f"/api/automation/v1/drafts/{draft_id}/dispatch"
+    )
+    assert second_dispatch.status_code == 201, second_dispatch.text
+    assert second_dispatch.json()["automation_id"] == automation_id
+    async_session.expire_all()
+    automation = await async_session.get(Automation, uuid.UUID(automation_id))
+    assert automation is not None
+    assert automation.concurrency_pool_id == second_id
+
+
+async def test_draft_with_unknown_pool_is_not_dispatchable(async_client, async_session):
+    created = await async_client.post(
+        "/api/automation/v1/drafts",
+        json={
+            "endpoint": "/v1/preset/prompt",
+            "draft": {**PROMPT_DRAFT, "concurrency_pool_id": str(uuid.uuid4())},
+        },
+    )
+
+    assert created.status_code == 201, created.text
+    assert created.json()["dispatchable"] is False
+    assert [
+        (error["field"], error["code"]) for error in created.json()["validation_errors"]
+    ] == [("concurrency_pool_id", "concurrency_pool_id_404")]
+    dispatched = await async_client.post(
+        f"/api/automation/v1/drafts/{created.json()['id']}/dispatch"
+    )
+    assert dispatched.status_code == 422, dispatched.text
+    assert await async_session.scalar(select(func.count(Automation.id))) == 0
+
+
+async def test_member_draft_with_pool_is_not_dispatchable(
+    readonly_client, async_session
+):
+    pool = await _seed_pool(async_session, "agents")
+
+    created = await readonly_client.post(
+        "/api/automation/v1/drafts",
+        json={
+            "endpoint": "/v1/preset/prompt",
+            "draft": {**PROMPT_DRAFT, "concurrency_pool_id": str(pool.id)},
+        },
+    )
+
+    assert created.status_code == 201, created.text
+    assert created.json()["dispatchable"] is False
+    assert [
+        (error["field"], error["code"]) for error in created.json()["validation_errors"]
+    ] == [("concurrency_pool_id", "concurrency_pool_id_403")]
+
+
+async def test_deleting_a_pool_makes_an_unmaterialized_draft_stale(
+    async_client, async_session
+):
+    pool = await _seed_pool(async_session, "agents")
+    created = await async_client.post(
+        "/api/automation/v1/drafts",
+        json={
+            "endpoint": "/v1/preset/prompt",
+            "draft": {**PROMPT_DRAFT, "concurrency_pool_id": str(pool.id)},
+        },
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["dispatchable"] is True
+    draft_id = created.json()["id"]
+
+    deleted = await async_client.delete(
+        f"/api/automation/v1/concurrency-pools/{pool.id}"
+    )
+    assert deleted.status_code == 204, deleted.text
+
+    patched = await async_client.patch(
+        f"/api/automation/v1/drafts/{draft_id}", json={"name": "Renamed draft"}
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["dispatchable"] is False
+    assert [
+        (error["field"], error["code"]) for error in patched.json()["validation_errors"]
+    ] == [("concurrency_pool_id", "concurrency_pool_id_404")]
+    dispatched = await async_client.post(
+        f"/api/automation/v1/drafts/{draft_id}/dispatch"
+    )
+    assert dispatched.status_code == 422, dispatched.text
+    assert await async_session.scalar(select(func.count(Automation.id))) == 0
+    draft = await async_session.get(AutomationDraft, uuid.UUID(draft_id))
+    assert draft is not None
+    assert draft.materialized_automation_id is None
+
+
+async def test_hidden_draft_automation_pool_cannot_be_changed_directly(
+    async_client, async_session, draft_file_store
+):
+    first = await _seed_pool(async_session, "first")
+    first_id = first.id
+    second = await _seed_pool(async_session, "second")
+    created = await async_client.post(
+        "/api/automation/v1/drafts",
+        json={
+            "endpoint": "/v1/preset/prompt",
+            "draft": {**PROMPT_DRAFT, "concurrency_pool_id": str(first.id)},
+        },
+    )
+    assert created.status_code == 201, created.text
+    dispatched = await async_client.post(
+        f"/api/automation/v1/drafts/{created.json()['id']}/dispatch"
+    )
+    assert dispatched.status_code == 201, dispatched.text
+    automation_id = dispatched.json()["automation_id"]
+
+    changed = await async_client.patch(
+        f"/api/automation/v1/{automation_id}",
+        json={"concurrency_pool_id": str(second.id)},
+    )
+    detached = await async_client.patch(
+        f"/api/automation/v1/{automation_id}",
+        json={"concurrency_pool_id": None},
+    )
+
+    assert changed.status_code == 409, changed.text
+    assert detached.status_code == 409, detached.text
+    async_session.expire_all()
+    automation = await async_session.get(Automation, uuid.UUID(automation_id))
+    assert automation is not None
+    assert automation.concurrency_pool_id == first_id
+
+
+async def test_rematerializing_a_draft_cannot_change_pool_while_run_is_running(
+    async_client, async_session, draft_file_store
+):
+    first = await _seed_pool(async_session, "first")
+    first_id = first.id
+    second = await _seed_pool(async_session, "second")
+    created = await async_client.post(
+        "/api/automation/v1/drafts",
+        json={
+            "endpoint": "/v1/preset/prompt",
+            "draft": {**PROMPT_DRAFT, "concurrency_pool_id": str(first.id)},
+        },
+    )
+    assert created.status_code == 201, created.text
+    draft_id = created.json()["id"]
+    dispatched = await async_client.post(
+        f"/api/automation/v1/drafts/{draft_id}/dispatch"
+    )
+    assert dispatched.status_code == 201, dispatched.text
+    automation_id = dispatched.json()["automation_id"]
+    run = await async_session.scalar(
+        select(AutomationRun).where(
+            AutomationRun.automation_id == uuid.UUID(automation_id)
+        )
+    )
+    assert run is not None
+    run.status = AutomationRunStatus.RUNNING
+    await async_session.flush()
+
+    updated = await async_client.patch(
+        f"/api/automation/v1/drafts/{draft_id}",
+        json={
+            "draft": {**PROMPT_DRAFT, "concurrency_pool_id": str(second.id)},
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["dispatchable"] is True
+
+    refused = await async_client.post(f"/api/automation/v1/drafts/{draft_id}/dispatch")
+
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"] == (
+        "Cannot change concurrency pool while runs are running"
+    )
+    async_session.expire_all()
+    automation = await async_session.get(Automation, uuid.UUID(automation_id))
+    assert automation is not None
+    assert automation.concurrency_pool_id == first_id

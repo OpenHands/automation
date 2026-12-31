@@ -42,9 +42,14 @@ from openhands.automation.auth import (
     AuthenticatedUser,
     get_http_client,
 )
+from openhands.automation.concurrency import (
+    authorize_pool_change,
+    lock_pool_for_assignment,
+    reject_pool_conflict,
+)
 from openhands.automation.config import get_config
 from openhands.automation.constants import MODEL_PROFILE_PATTERN
-from openhands.automation.db import get_session
+from openhands.automation.db import get_session, rollback_tasks
 from openhands.automation.factory.router import (
     authorize_factory_for_create,
     lock_factory_for_assignment,
@@ -231,6 +236,14 @@ class CreatePromptAutomationRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=500)
     factory_id: uuid.UUID | None = Field(
         default=None, description=FACTORY_ID_DESCRIPTION
+    )
+    concurrency_pool_id: uuid.UUID | None = Field(
+        default=None,
+        description=(
+            "Concurrency pool whose slots this automation's runs share. "
+            "Null leaves it on the service-wide limit; setting it requires "
+            "manage_automations."
+        ),
     )
     description: str | None = Field(default=None, max_length=2000)
     prompt: str = Field(
@@ -575,6 +588,9 @@ async def regenerate_preset_tarball(
     files: Mapping[str, str | None],
     session: AsyncSession,
     background_tasks: BackgroundTasks,
+    *,
+    source_path: str | None = None,
+    name: str | None = None,
 ) -> str | None:
     """Rebuild a preset automation's tarball with updated files.
 
@@ -597,7 +613,7 @@ async def regenerate_preset_tarball(
     ``prompt.txt``. The file store is resolved lazily so that updates to non-preset
     automations never construct one.
     """
-    upload_id = parse_internal_upload_id(automation.tarball_path)
+    upload_id = parse_internal_upload_id(source_path or automation.tarball_path)
     if upload_id is None:
         return None
 
@@ -625,18 +641,16 @@ async def regenerate_preset_tarball(
     changed = " and ".join(
         _PRESET_FILE_LABELS.get(name, name) for name in sorted(files)
     )
+    label = name if name is not None else automation.name
     upload = TarballUpload(
         id=new_upload_id,
         user_id=automation.user_id,
         org_id=automation.org_id,
-        name=f"prompt-automation-{_safe_truncate(automation.name, 50)}-edit",
-        description=f"{changed} updated for: {_safe_truncate(automation.name, 100)}",
+        name=f"prompt-automation-{_safe_truncate(label, 50)}-edit",
+        description=f"{changed} updated for: {_safe_truncate(label, 100)}",
         status=UploadStatus.UPLOADING,
         storage_path=storage_path,
     )
-    session.add(upload)
-    await session.flush()
-
     try:
         size_bytes = await file_store.write_stream(
             path=storage_path,
@@ -656,6 +670,11 @@ async def regenerate_preset_tarball(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to upload regenerated tarball: {e!s}",
         )
+
+    session.add(upload)
+    rollback_tasks(session).add_task(
+        _delete_storage_object_best_effort, file_store, storage_path
+    )
 
     # The old tarball is now superseded. Soft-delete its record inside this
     # transaction, but remove its storage object only after the commit, via a
@@ -698,6 +717,7 @@ async def create_automation_from_prompt(
     body: CreatePromptAutomationRequest,
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     user: AuthenticatedUser = Depends(require_automation_creator),
     session: AsyncSession = Depends(get_session, scope="function"),
     file_store: FileStore = Depends(get_file_store),
@@ -730,9 +750,12 @@ async def create_automation_from_prompt(
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
+            reject_pool_conflict(existing, body.concurrency_pool_id)
             reject_template_install_conflict(existing, user, body)
             response.status_code = status.HTTP_200_OK
             return AutomationResponse.model_validate(existing)
+    if body.concurrency_pool_id is not None:
+        await authorize_pool_change(session, user, body.concurrency_pool_id)
 
     await require_compatible_trigger(user.org_id, body.trigger.model_dump(), session)
 
@@ -765,8 +788,6 @@ async def create_automation_from_prompt(
         status=UploadStatus.UPLOADING,
         storage_path=storage_path,
     )
-    session.add(upload)
-    await session.flush()
 
     # Upload to storage using async write_stream
     try:
@@ -781,13 +802,10 @@ async def create_automation_from_prompt(
         logger.exception("Failed to upload generated tarball: %s", e)
         upload.status = UploadStatus.FAILED
         upload.error_message = f"Upload failed: {e!s}"
-        await session.flush()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to upload tarball: {e!s}",
         )
-
-    await session.flush()
 
     # 3. Create the automation referencing the internal upload
     tarball_path = build_internal_url(upload_id)
@@ -802,6 +820,7 @@ async def create_automation_from_prompt(
         preset_metadata["template"] = body.template.model_dump(exclude_none=True)
 
     try:
+        await lock_pool_for_assignment(session, user.org_id, body.concurrency_pool_id)
         await lock_factory_for_assignment(session, user.org_id, body.factory_id)
         automation = Automation(
             user_id=run_as.user_id,
@@ -814,6 +833,7 @@ async def create_automation_from_prompt(
             description=body.description,
             prompt=body.prompt,
             factory_id=body.factory_id,
+            concurrency_pool_id=body.concurrency_pool_id,
             preset_metadata=preset_metadata,
             model=model,
             agent_profile_id=body.agent_profile_id,
@@ -834,14 +854,17 @@ async def create_automation_from_prompt(
                 request
             ).frontend_distinct_id,
         )
+        session.add(upload)
         session.add(automation)
         await session.flush()
         await session.refresh(automation)
         await mark_git_sync_dirty(session, automation)
     except HTTPException:
+        await session.rollback()
         _delete_storage_object_best_effort(file_store, storage_path)
         raise
     except Exception as e:
+        await session.rollback()
         _delete_storage_object_best_effort(file_store, storage_path)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -861,7 +884,8 @@ async def create_automation_from_prompt(
         creation_properties["template_id"] = body.template.id
         creation_properties["template_version"] = body.template.version
     creation_properties.update(await automation_created_properties(session, automation))
-    await capture_automation_event(
+    background_tasks.add_task(
+        capture_automation_event,
         automation_created_event(),
         request=request,
         user=user,
@@ -924,6 +948,14 @@ class CreatePluginAutomationRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=500)
     factory_id: uuid.UUID | None = Field(
         default=None, description=FACTORY_ID_DESCRIPTION
+    )
+    concurrency_pool_id: uuid.UUID | None = Field(
+        default=None,
+        description=(
+            "Concurrency pool whose slots this automation's runs share. "
+            "Null leaves it on the service-wide limit; setting it requires "
+            "manage_automations."
+        ),
     )
     description: str | None = Field(default=None, max_length=2000)
     plugins: list[PluginSource] | None = Field(
@@ -1256,6 +1288,7 @@ async def create_automation_from_plugin(
     body: CreatePluginAutomationRequest,
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     user: AuthenticatedUser = Depends(require_automation_creator),
     session: AsyncSession = Depends(get_session, scope="function"),
     file_store: FileStore = Depends(get_file_store),
@@ -1295,9 +1328,12 @@ async def create_automation_from_plugin(
         )
         if existing is not None:
             reject_factory_conflict(existing, body.factory_id)
+            reject_pool_conflict(existing, body.concurrency_pool_id)
             reject_template_install_conflict(existing, user, body)
             response.status_code = status.HTTP_200_OK
             return AutomationResponse.model_validate(existing)
+    if body.concurrency_pool_id is not None:
+        await authorize_pool_change(session, user, body.concurrency_pool_id)
 
     await require_compatible_trigger(user.org_id, body.trigger.model_dump(), session)
 
@@ -1356,8 +1392,6 @@ async def create_automation_from_plugin(
         status=UploadStatus.UPLOADING,
         storage_path=storage_path,
     )
-    session.add(upload)
-    await session.flush()
 
     # Upload to storage using async write_stream
     try:
@@ -1372,13 +1406,10 @@ async def create_automation_from_plugin(
         logger.exception("Failed to upload generated tarball: %s", e)
         upload.status = UploadStatus.FAILED
         upload.error_message = f"Upload failed: {e!s}"
-        await session.flush()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to upload tarball: {e!s}",
         )
-
-    await session.flush()
 
     # 3. Create the automation referencing the internal upload
     tarball_path = build_internal_url(upload_id)
@@ -1397,6 +1428,7 @@ async def create_automation_from_plugin(
         preset_metadata["template"] = body.template.model_dump(exclude_none=True)
 
     try:
+        await lock_pool_for_assignment(session, user.org_id, body.concurrency_pool_id)
         await lock_factory_for_assignment(session, user.org_id, body.factory_id)
         automation = Automation(
             user_id=run_as.user_id,
@@ -1409,6 +1441,7 @@ async def create_automation_from_plugin(
             description=body.description,
             prompt=body.prompt,
             factory_id=body.factory_id,
+            concurrency_pool_id=body.concurrency_pool_id,
             preset_metadata=preset_metadata,
             model=model,
             agent_profile_id=body.agent_profile_id,
@@ -1428,14 +1461,17 @@ async def create_automation_from_plugin(
                 request
             ).frontend_distinct_id,
         )
+        session.add(upload)
         session.add(automation)
         await session.flush()
         await session.refresh(automation)
         await mark_git_sync_dirty(session, automation)
     except HTTPException:
+        await session.rollback()
         _delete_storage_object_best_effort(file_store, storage_path)
         raise
     except Exception as e:
+        await session.rollback()
         _delete_storage_object_best_effort(file_store, storage_path)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -1462,7 +1498,8 @@ async def create_automation_from_plugin(
         creation_properties["template_id"] = body.template.id
         creation_properties["template_version"] = body.template.version
     creation_properties.update(await automation_created_properties(session, automation))
-    await capture_automation_event(
+    background_tasks.add_task(
+        capture_automation_event,
         automation_created_event(),
         request=request,
         user=user,

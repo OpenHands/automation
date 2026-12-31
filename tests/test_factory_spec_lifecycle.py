@@ -14,6 +14,7 @@ from openhands.automation.factory.specs import (
 from openhands.automation.models import (
     Automation,
     AutomationOutcomeValue,
+    ConcurrencyPool,
     Factory,
     FactoryPageCardOptions,
 )
@@ -969,3 +970,80 @@ async def test_removed_factory_automation_stays_attached_for_its_running_runs(
     await async_session.refresh(automations["gone"])
     assert automations["gone"].deleted_at is not None
     assert automations["gone"].factory_id == factory.id
+
+
+@pytest.mark.asyncio
+async def test_install_factory_spec_automations_start_without_a_concurrency_pool(
+    async_client, async_session, monkeypatch
+):
+    _install_fake_preflight(
+        monkeypatch,
+        _preflight_response([_factory_automation_preview("review")]),
+    )
+    _install_fake_runtime(monkeypatch)
+
+    response = await async_client.post(
+        FACTORY_SPEC,
+        json={
+            "name": "PR Review Factory",
+            "identifier": "pool-factory",
+            "plugin": {
+                "source": "github:OpenHands/extensions",
+                "repo_path": "factories/pr-review",
+            },
+            "inputs": {"repository": "OpenHands/automation"},
+        },
+        headers=AUTH_HEADERS,
+    )
+
+    assert response.status_code == 201, response.text
+    assert [
+        automation["concurrency_pool_id"]
+        for automation in response.json()["automations"]
+    ] == [None]
+    async_session.expire_all()
+    rows = list(await async_session.scalars(select(Automation)))
+    assert [row.concurrency_pool_id for row in rows] == [None]
+
+
+@pytest.mark.asyncio
+async def test_update_factory_spec_keeps_local_pool_on_kept_member_but_not_new_ones(
+    async_client, async_session, monkeypatch
+):
+    factory, automations = await _seed_factory(
+        async_session,
+        {"keep": {}, "replace": {"source": "github:old/source"}},
+    )
+    replaced_id = automations["replace"].id
+    pool = ConcurrencyPool(org_id=ORG_ID, name="agents", max_concurrent_runs=2)
+    async_session.add(pool)
+    await async_session.flush()
+    pool_id = pool.id
+    automations["keep"].concurrency_pool_id = pool_id
+    await async_session.commit()
+    _install_fake_preflight(
+        monkeypatch,
+        _preflight_response(
+            [
+                _factory_automation_preview("keep", resolved_ref="sha-old"),
+                _factory_automation_preview(
+                    "replace", source="github:new/source", resolved_ref="sha-new"
+                ),
+                _factory_automation_preview("add", resolved_ref="sha-add"),
+            ]
+        ),
+    )
+    _install_fake_runtime(monkeypatch)
+
+    response = await _update(async_client, factory.id, confirm_destructive=True)
+
+    assert response.status_code == 200, response.text
+    async_session.expire_all()
+    rows = list(await async_session.scalars(select(Automation)))
+    live = {
+        row.factory_spec_automation_key: row for row in rows if row.deleted_at is None
+    }
+    assert live["keep"].concurrency_pool_id == pool_id
+    assert live["replace"].id != replaced_id
+    assert live["replace"].concurrency_pool_id is None
+    assert live["add"].concurrency_pool_id is None

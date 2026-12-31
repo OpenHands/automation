@@ -5,9 +5,10 @@ from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import func, select
 
 from openhands.automation.config import clear_config_cache
-from openhands.automation.models import Automation
+from openhands.automation.models import Automation, ConcurrencyPool
 from openhands.automation.plugin_specs import AutomationPluginSource
 from openhands.automation.router import (
     _resolve_plugin_spec_update_fields_reusing_existing_profiles,
@@ -1483,3 +1484,246 @@ async def test_preflight_plugin_spec_422_on_invalid_source(async_client, tmp_pat
     )
 
     assert response.status_code == 422
+
+
+async def _seed_pool(
+    session, name: str = "agents", limit: int = 2, *, org_id=TEST_ORG_ID
+) -> ConcurrencyPool:
+    pool = ConcurrencyPool(org_id=org_id, name=name, max_concurrent_runs=limit)
+    session.add(pool)
+    await session.commit()
+    return pool
+
+
+def _write_profileless_plugin(root: Path) -> Path:
+    """A plugin whose runtime needs no agent or LLM profile."""
+    plugin = root / "profileless-plugin"
+    (plugin / ".plugin").mkdir(parents=True)
+    (plugin / "scripts").mkdir()
+    (plugin / "scripts" / "main.py").write_text("print('hello')\n")
+    automation = {
+        "schema_version": "openhands.automation.plugin.v1",
+        "entrypoint": {"command": "python3 scripts/main.py"},
+    }
+    (plugin / ".plugin" / "plugin.json").write_text(
+        json.dumps({"name": "profileless-automation", "automation": automation})
+    )
+    (plugin / "automation-plugin.json").write_text(
+        json.dumps({"name": "profileless-automation", **automation})
+    )
+    return plugin
+
+
+def _plugin_spec_body(plugin: Path, **extra) -> dict:
+    return {
+        "name": "Pooled plugin",
+        "plugin": {"source": str(plugin)},
+        "trigger": {"type": "cron", "schedule": "0 9 * * *"},
+        **extra,
+    }
+
+
+@pytest.mark.asyncio
+async def test_create_plugin_spec_assigns_a_concurrency_pool(
+    async_client, async_session, tmp_path, agent_profiles_api
+):
+    pool = await _seed_pool(async_session, "agents")
+    pool_id = pool.id
+    plugin = write_plugin(tmp_path)
+
+    assigned = await async_client.post(
+        "/api/automation/v1/plugin-spec",
+        json=_plugin_spec_body(plugin, concurrency_pool_id=str(pool.id)),
+        headers=agent_profiles_api.caller_auth,
+    )
+    unpooled = await async_client.post(
+        "/api/automation/v1/plugin-spec",
+        json=_plugin_spec_body(plugin, name="Unpooled plugin"),
+        headers=agent_profiles_api.caller_auth,
+    )
+
+    assert assigned.status_code == 201, assigned.text
+    assert assigned.json()["concurrency_pool_id"] == str(pool_id)
+    assert unpooled.status_code == 201, unpooled.text
+    assert unpooled.json()["concurrency_pool_id"] is None
+    async_session.expire_all()
+    automation = await async_session.get(Automation, uuid.UUID(assigned.json()["id"]))
+    assert automation is not None
+    assert automation.concurrency_pool_id == pool_id
+
+
+@pytest.mark.asyncio
+async def test_create_plugin_spec_rejects_an_unknown_concurrency_pool(
+    async_client, async_session, tmp_path
+):
+    plugin = _write_profileless_plugin(tmp_path)
+
+    response = await async_client.post(
+        "/api/automation/v1/plugin-spec",
+        json=_plugin_spec_body(plugin, concurrency_pool_id=str(uuid.uuid4())),
+    )
+
+    assert response.status_code == 404, response.text
+    assert response.json()["detail"] == "Concurrency pool not found"
+    assert await async_session.scalar(select(func.count(Automation.id))) == 0
+
+
+@pytest.mark.asyncio
+async def test_create_plugin_spec_with_pool_requires_manage_automations(
+    readonly_client, async_session, tmp_path
+):
+    pool = await _seed_pool(async_session, "agents")
+    plugin = _write_profileless_plugin(tmp_path)
+
+    response = await readonly_client.post(
+        "/api/automation/v1/plugin-spec",
+        json=_plugin_spec_body(plugin, concurrency_pool_id=str(pool.id)),
+    )
+
+    assert response.status_code == 403, response.text
+
+
+@pytest.mark.asyncio
+async def test_patch_plugin_spec_assigns_moves_and_clears_concurrency_pool(
+    async_client, async_session, tmp_path, agent_profiles_api
+):
+    first = await _seed_pool(async_session, "first")
+    second = await _seed_pool(async_session, "second")
+    plugin = write_plugin(tmp_path)
+    created = await async_client.post(
+        "/api/automation/v1/plugin-spec",
+        json=_plugin_spec_body(plugin),
+        headers=agent_profiles_api.caller_auth,
+    )
+    assert created.status_code == 201, created.text
+    url = f"/api/automation/v1/{created.json()['id']}"
+
+    assigned = await async_client.patch(
+        url, json={"concurrency_pool_id": str(first.id)}
+    )
+    moved = await async_client.patch(url, json={"concurrency_pool_id": str(second.id)})
+    unknown = await async_client.patch(
+        url, json={"concurrency_pool_id": str(uuid.uuid4())}
+    )
+    cleared = await async_client.patch(url, json={"concurrency_pool_id": None})
+
+    assert assigned.status_code == 200, assigned.text
+    assert assigned.json()["concurrency_pool_id"] == str(first.id)
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["concurrency_pool_id"] == str(second.id)
+    assert unknown.status_code == 404, unknown.text
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["concurrency_pool_id"] is None
+    async_session.expire_all()
+    automation = await async_session.get(Automation, uuid.UUID(created.json()["id"]))
+    assert automation is not None
+    assert automation.concurrency_pool_id is None
+
+
+@pytest.mark.asyncio
+async def test_resending_the_stored_pool_needs_no_manage_permissions(
+    readonly_client, async_session
+):
+    pool = await _seed_pool(async_session, "agents")
+    pool_id = pool.id
+    other = await _seed_pool(async_session, "other")
+    automation = Automation(
+        user_id=uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        created_by_user_id=uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        org_id=TEST_ORG_ID,
+        name="Pooled plugin",
+        trigger={"type": "cron", "schedule": "0 9 * * *"},
+        tarball_path="plugin-spec://runtime",
+        entrypoint="python main.py",
+        plugin_spec={"plugin": {"source": "github:example/plugin"}, "config": {}},
+        concurrency_pool_id=pool.id,
+    )
+    async_session.add(automation)
+    await async_session.commit()
+    url = f"/api/automation/v1/{automation.id}"
+    automation_id = automation.id
+
+    resent = await readonly_client.patch(
+        url, json={"concurrency_pool_id": str(pool.id)}
+    )
+    changed = await readonly_client.patch(
+        url, json={"concurrency_pool_id": str(other.id)}
+    )
+
+    assert resent.status_code == 200, resent.text
+    assert changed.status_code == 403, changed.text
+    async_session.expire_all()
+    stored = await async_session.get(Automation, automation_id)
+    assert stored is not None
+    assert stored.concurrency_pool_id == pool_id
+
+
+@pytest.mark.asyncio
+async def test_plugin_spec_template_reenable_conflicts_on_a_different_pool(
+    async_client, async_session, tmp_path, agent_profiles_api
+):
+    first = await _seed_pool(async_session, "first")
+    first_id = first.id
+    second = await _seed_pool(async_session, "second")
+    plugin = write_plugin(tmp_path)
+    template = {"id": "pool-template", "version": "1.0.0"}
+    created = await async_client.post(
+        "/api/automation/v1/plugin-spec",
+        json=_plugin_spec_body(
+            plugin, template=template, concurrency_pool_id=str(first.id)
+        ),
+        headers=agent_profiles_api.caller_auth,
+    )
+    assert created.status_code == 201, created.text
+    existing_id = created.json()["id"]
+
+    same = await async_client.post(
+        "/api/automation/v1/plugin-spec",
+        json=_plugin_spec_body(
+            plugin, template=template, concurrency_pool_id=str(first.id)
+        ),
+        headers=agent_profiles_api.caller_auth,
+    )
+    omitted = await async_client.post(
+        "/api/automation/v1/plugin-spec",
+        json=_plugin_spec_body(plugin, template=template),
+        headers=agent_profiles_api.caller_auth,
+    )
+    conflict = await async_client.post(
+        "/api/automation/v1/plugin-spec",
+        json=_plugin_spec_body(
+            plugin, template=template, concurrency_pool_id=str(second.id)
+        ),
+        headers=agent_profiles_api.caller_auth,
+    )
+
+    assert same.status_code == 200, same.text
+    assert same.json()["id"] == existing_id
+    assert omitted.status_code == 200, omitted.text
+    assert omitted.json()["id"] == existing_id
+    assert conflict.status_code == 409, conflict.text
+    assert "different concurrency pool" in conflict.json()["detail"]
+    async_session.expire_all()
+    stored = await async_session.get(Automation, uuid.UUID(existing_id))
+    assert stored is not None
+    assert stored.concurrency_pool_id == first_id
+
+    other_plugin = _write_profileless_plugin(tmp_path / "other")
+    no_pool_template = {"id": "no-pool-template", "version": "1.0.0"}
+    installed = await async_client.post(
+        "/api/automation/v1/plugin-spec",
+        json=_plugin_spec_body(other_plugin, template=no_pool_template),
+        headers=agent_profiles_api.caller_auth,
+    )
+    assert installed.status_code == 201, installed.text
+    asking = await async_client.post(
+        "/api/automation/v1/plugin-spec",
+        json=_plugin_spec_body(
+            other_plugin,
+            template=no_pool_template,
+            concurrency_pool_id=str(first_id),
+        ),
+        headers=agent_profiles_api.caller_auth,
+    )
+    assert asking.status_code == 409, asking.text
+    assert "different concurrency pool" in asking.json()["detail"]
