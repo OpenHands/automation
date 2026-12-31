@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -15,8 +16,13 @@ from uuid import UUID
 import httpx
 
 from openhands.automation.backends.base import ExecutionBackend, ExecutionContext
+from openhands.automation.plugin_secrets import (
+    PluginSourceSecrets,
+    local_plugin_source_secrets,
+)
 from openhands.automation.utils.agent_server import (
     VerificationResult,
+    stop_bash_command,
     verify_run_on_agent_server,
 )
 from openhands.automation.utils.workspace import DeleteOutcome, delete_workspace
@@ -114,6 +120,8 @@ class LocalAgentServerBackend(ExecutionBackend):
     async def get_execution_context(
         self,
         client: httpx.AsyncClient,  # noqa: ARG002
+        agent_profile_id: str | None = None,  # noqa: ARG002
+        allow_shared_sandbox: bool = False,  # noqa: ARG002
     ) -> ExecutionContext:
         """Return the pre-configured agent server context.
 
@@ -141,14 +149,30 @@ class LocalAgentServerBackend(ExecutionBackend):
         """Return the pre-configured API key."""
         return self.api_key
 
+    async def plugin_source_secrets(
+        self,
+        client: httpx.AsyncClient,  # noqa: ARG002
+        names: Collection[str],
+    ) -> PluginSourceSecrets:
+        """References into the agent server's secret store."""
+        return local_plugin_source_secrets(
+            names,
+            agent_server_url=self.agent_server_url,
+            api_key=self.api_key,
+            sandbox_agent_server_url=self.sandbox_agent_server_url,
+        )
+
     def build_env_vars(self) -> dict[str, str]:
         """Build local mode environment variables.
 
         Provides the env vars needed for local mode:
+        - AUTOMATION_RUN_MODE: ``local``; the presets pick their workspace from
+          this
         - AGENT_SERVER_URL: URL of the local agent server — from the
-          *sandbox's* point of view. Defaults to ``agent_server_url`` (the
-          URL the backend uses) but can be overridden via
-          ``sandbox_agent_server_url`` for container-split setups.
+          *sandbox's* point of view; cloud runs never get it. Defaults to
+          ``agent_server_url`` (the URL the backend uses) but can be
+          overridden via ``sandbox_agent_server_url`` for container-split
+          setups.
         - SESSION_API_KEY: API key for authenticating with the agent server
         - WORKSPACE_BASE: Run-isolated workspace directory for SDK operations
         - AUTOMATION_CALLBACK_API_KEY: API key for callback auth to automation service
@@ -162,6 +186,7 @@ class LocalAgentServerBackend(ExecutionBackend):
         # Use run-specific workspace directory for isolation
         run_workspace = self.get_work_dir(str(self._run.id))
         env_vars = {
+            "AUTOMATION_RUN_MODE": "local",
             "AGENT_SERVER_URL": self.sandbox_agent_server_url or self.agent_server_url,
             "SESSION_API_KEY": self.api_key,
             "WORKSPACE_BASE": run_workspace,
@@ -198,6 +223,14 @@ class LocalAgentServerBackend(ExecutionBackend):
             bash_command_id=self._run.bash_command_id,
         )
 
+    async def stop_command(self, command_id: str) -> None:
+        """Stop only this command; other commands on the shared server keep running."""
+        await stop_bash_command(
+            agent_url=self.agent_server_url,
+            session_key=self.api_key,
+            command_id=command_id,
+        )
+
     async def cleanup_after_verification(self, run_id: str) -> None:
         """Remove this run's isolated workspace directory.
 
@@ -223,7 +256,7 @@ class LocalAgentServerBackend(ExecutionBackend):
                 result.bytes_freed,
             )
 
-    def get_work_dir(self, run_id: str) -> str:
+    def get_work_dir(self, run_id: str, shared: bool = False) -> str:  # noqa: ARG002
         """Get an isolated working directory for this run.
 
         In local mode, each run gets its own directory under workspace_base

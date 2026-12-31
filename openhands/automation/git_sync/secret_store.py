@@ -54,6 +54,16 @@ def _key_file_path() -> Path:
     return Path(config.service.workspace_base) / SECRET_KEY_FILENAME
 
 
+def _previous_keys() -> tuple[str, ...]:
+    # Keep the key source in sync with _load_or_create_key to isolate KV secrets.
+    config = get_config()
+    if config.git_sync.git_sync_secret:
+        return config.git_sync.git_sync_secret_fallback_keys
+    if config.kv.kv_secret:
+        return config.kv.kv_secret_fallback_keys
+    return ()
+
+
 def _load_or_create_key() -> str:
     config = get_config()
     if config.git_sync.git_sync_secret:
@@ -138,7 +148,7 @@ def decrypt_secret_fields(overrides: dict[str, Any]) -> dict[str, Any]:
             continue
         if cipher is None:
             try:
-                cipher = Cipher(_load_or_create_key())
+                cipher = Cipher(_load_or_create_key(), previous_keys=_previous_keys())
             except GitSyncSecretStoreError:
                 # Reading config must not fail because the key is unreachable;
                 # drop the secrets and use the env defaults, as above.

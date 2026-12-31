@@ -1,18 +1,22 @@
 """Pydantic request/response schemas for the API."""
 
 import json
+import logging
 import re
 import uuid
 import warnings
 from enum import StrEnum
-from typing import Annotated, Any, Final, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, get_args
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Discriminator,
     Field,
+    StringConstraints,
     Tag,
+    TypeAdapter,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -20,16 +24,48 @@ from pydantic import (
 from pydantic.alias_generators import to_camel
 from pydantic_core import PydanticCustomError
 
+from openhands.automation.acknowledgements import DEFAULT_ACKNOWLEDGEMENT
 from openhands.automation.constants import MODEL_PROFILE_PATTERN
-from openhands.automation.models import AutomationState
+from openhands.automation.models import (
+    AutomationRunAsKind,
+    AutomationState,
+    AutomationVisibility,
+)
 from openhands.automation.observability_associations import (
     validate_observability_associations as validate_observability_association_exprs,
+)
+from openhands.automation.outcome_parsers import (
+    OutcomeParserDefinition,
+    validate_outcome_parsers,
+)
+from openhands.automation.outcome_shapes import (
+    MAX_TABLE_ROWS,
+    TableColumn,
+    check_href,
+    check_table_columns,
+)
+from openhands.automation.outcome_values import (
+    MAX_OUTCOME_KEYS,
+    OutcomeAggregation,
+    OutcomeGrain,
+    OutcomeKind,
+    OutcomeReporting,
+    OutcomeShape,
+    OutcomeValueType,
+    validate_outcome_key,
+    validate_outcome_stream_name,
 )
 from openhands.automation.providers import (
     DEFAULT_VERIFIER,
     is_builtin_source,
     reserved_sources,
     verifier_schemes,
+)
+from openhands.automation.tags import normalize_tags
+from openhands.automation.utils.conversation_budget import (
+    MAX_BUDGET_PER_RUN_DESCRIPTION,
+    max_budget_per_run_conflict,
+    max_budget_per_run_field,
 )
 from openhands.automation.utils.cron import (
     min_interval_seconds,
@@ -48,6 +84,12 @@ from openhands.automation.utils.timeout import (
 from openhands.sdk.event.conversation_error import ConversationErrorEvent
 from openhands.workspace import RepoSource
 
+
+if TYPE_CHECKING:
+    from openhands.automation.models import Factory as FactoryRow
+
+
+logger = logging.getLogger("automation.schemas")
 
 # Allowed URI schemes for tarball_path (includes internal upload scheme)
 _TARBALL_SCHEME_RE = re.compile(r"^(s3|gs|https?|oh-internal)://")
@@ -410,6 +452,20 @@ def reject_public_draft_state(state: Any) -> Any:
     return state
 
 
+def reject_explicit_null(value: Any, info: ValidationInfo) -> Any:
+    """Refuse an explicit ``null`` for a PATCH field backed by a NOT NULL column.
+
+    Field validators run only for fields the client sent, so omitting the
+    field still means "leave it unchanged"; sending ``null`` is a 422 instead
+    of a constraint failure at commit.
+    """
+    if value is None:
+        raise ValueError(
+            f"{info.field_name} cannot be null; omit it to leave it unchanged"
+        )
+    return value
+
+
 def validate_command_string(
     v: str | None, field_name: str, *, allow_none: bool = True
 ) -> str | None:
@@ -465,8 +521,13 @@ class TemplateProvenance(BaseModel):
     id: str = Field(
         ...,
         min_length=1,
-        max_length=100,
-        description="Identifier of the extension template (catalog entry id).",
+        max_length=255,
+        description=(
+            "Identifier of the extension template (catalog entry id). "
+            "Plugin-spec installs use a composite id "
+            "``plugin-spec:<source>/<repo_path>/<ref>`` which can exceed 100 "
+            "chars for deeply nested plugin paths or long branch names."
+        ),
     )
     version: str = Field(
         ...,
@@ -494,14 +555,144 @@ class TemplateProvenance(BaseModel):
 
 # --- Requests ---
 
+TAGS_DESCRIPTION: Final[str] = (
+    "Labels for grouping and filtering automations, e.g. 'software-factory'. "
+    "Each is trimmed, lowercased, and has whitespace replaced by '-'; at most "
+    "10 tags of up to 50 characters."
+)
+
+
+RUN_AS_USER_ID_DESCRIPTION = (
+    "Run the automation as this service account of the organization instead "
+    "of as the caller. Requires manage_automations. Its runs use the service "
+    "account's API key, and its upload moves to the service account. "
+    "Omitted: it runs as the caller."
+)
+
+
+VISIBILITY_DESCRIPTION = (
+    "Who in the organization can see the automation: 'organization' (every "
+    "member) or 'private' (the person it runs as, and holders of "
+    "manage_automations). An automation that runs as a service account is "
+    "always 'organization'."
+)
+
+PRIVATE_SERVICE_ACCOUNT_ERROR = (
+    "An automation that runs as a service account cannot be private"
+)
+
+
+def reject_private_service_account(
+    value: AutomationVisibility, info: ValidationInfo
+) -> AutomationVisibility:
+    """Refuse ``private`` for an automation created to run as a service account.
+
+    ``run_as_user_id`` is read from the fields validated so far, so each create
+    schema declares it before ``visibility``.
+    """
+    if value == AutomationVisibility.PRIVATE and info.data.get("run_as_user_id"):
+        raise ValueError(PRIVATE_SERVICE_ACCOUNT_ERROR)
+    return value
+
+
+ALL_HANDS_MODE_DESCRIPTION = (
+    "All Hands Mode: every member of the organization can send follow-up "
+    "messages to the conversations this automation's runs start. Only an "
+    "automation that runs as a service account can turn it on, and it then "
+    "keeps the sandbox of each run (keep_alive)."
+)
+
+ALL_HANDS_NEEDS_SERVICE_ACCOUNT_ERROR = (
+    "Only an automation that runs as a service account can turn on All Hands Mode"
+)
+
+
+def require_service_account_for_all_hands(value: bool, info: ValidationInfo) -> bool:
+    """Refuse All Hands Mode for an automation created to run as its creator.
+
+    ``run_as_user_id`` is read from the fields validated so far, so each create
+    schema declares it before ``all_hands_mode``.
+    """
+    if value and not info.data.get("run_as_user_id"):
+        raise ValueError(ALL_HANDS_NEEDS_SERVICE_ACCOUNT_ERROR)
+    return value
+
+
+FACTORY_ID_DESCRIPTION = (
+    "Factory to create the automation in. Requires manage_automations "
+    "(members get 403); an unknown or other-org factory returns 404."
+)
+
+
+CONTINUE_CONVERSATION_KEEP_ALIVE_ERROR = (
+    "keep_alive cannot be false when destination is "
+    "'continue_conversation': deleting the sandbox would destroy "
+    "the conversation the next event continues"
+)
+
+
+def continue_conversation_keep_alive(
+    trigger: Trigger | dict[str, Any] | None, keep_alive: bool | None
+) -> bool | None:
+    """Return the `keep_alive` an automation with `trigger` must store.
+
+    A continued conversation outlives its run, so its sandbox must too: an
+    event trigger with `destination: continue_conversation` forces `keep_alive`
+    to true and refuses false with `ValueError`. Every other trigger keeps the
+    requested value. Every create and update path applies this one rule, so the
+    cleanup paths can check `keep_alive` alone. `trigger` is a parsed trigger
+    or its stored dict form.
+    """
+    if isinstance(trigger, EventTrigger):
+        destination: Any = trigger.destination
+    elif isinstance(trigger, dict):
+        destination = trigger.get("destination")
+    else:
+        destination = None
+    if destination != "continue_conversation":
+        return keep_alive
+    if keep_alive is False:
+        raise ValueError(CONTINUE_CONVERSATION_KEEP_ALIVE_ERROR)
+    return True
+
+
+ALL_HANDS_KEEP_ALIVE_ERROR = (
+    "keep_alive cannot be false while All Hands Mode is on: deleting the "
+    "sandbox would end the conversation members follow up on"
+)
+
+
+def all_hands_keep_alive(all_hands_mode: bool, keep_alive: bool | None) -> bool | None:
+    """Return the `keep_alive` an automation with `all_hands_mode` must store.
+
+    Members follow up on a conversation after its run ended, so its sandbox
+    must outlive the run: All Hands Mode forces `keep_alive` to true and
+    refuses false with `ValueError`. Applied on every create and update path
+    after `continue_conversation_keep_alive`, for the same reason.
+    """
+    if not all_hands_mode:
+        return keep_alive
+    if keep_alive is False:
+        raise ValueError(ALL_HANDS_KEEP_ALIVE_ERROR)
+    return True
+
 
 class CreateAutomationRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    run_as_user_id: uuid.UUID | None = Field(
+        default=None, description=RUN_AS_USER_ID_DESCRIPTION
+    )
+    visibility: AutomationVisibility = Field(
+        default=AutomationVisibility.ORGANIZATION, description=VISIBILITY_DESCRIPTION
+    )
+    all_hands_mode: bool = Field(default=False, description=ALL_HANDS_MODE_DESCRIPTION)
 
     agent_profile_id: uuid.UUID | None = Field(
         default=None,
         description="Agent profile selected for this automation.",
     )
+    max_budget_per_run: float | None = max_budget_per_run_field()
 
     name: str = Field(..., min_length=1, max_length=500)
     description: str | None = Field(default=None, max_length=2000)
@@ -527,12 +718,22 @@ class CreateAutomationRequest(BaseModel):
             "evaluated against the incoming event payload."
         ),
     )
+    outcome_parsers: list[OutcomeParserDefinition] | None = None
+    tags: list[str] = Field(default_factory=list, description=TAGS_DESCRIPTION)
+    factory_id: uuid.UUID | None = Field(
+        default=None, description=FACTORY_ID_DESCRIPTION
+    )
     tarball_path: str = Field(
         ..., description="Path to SDK code tarball (e.g., S3 or GCS URL)"
     )
     setup_script_path: str | None = Field(
         default=None,
-        description="Relative path inside tarball to setup script (e.g., setup.sh)",
+        description=(
+            "Relative path inside the tarball to a setup script, run with bash "
+            "from the tarball root before the entrypoint. Defaults to setup.sh, "
+            "which is skipped when absent; any other path must exist or the "
+            "run fails."
+        ),
     )
     entrypoint: str = Field(
         ..., description='Command to execute the automation (e.g., "uv run script.py")'
@@ -583,12 +784,24 @@ class CreateAutomationRequest(BaseModel):
     def validate_public_state(cls, v: Any) -> Any:
         return reject_public_draft_state(v)
 
+    @field_validator("visibility")
+    @classmethod
+    def validate_visibility(
+        cls, v: AutomationVisibility, info: ValidationInfo
+    ) -> AutomationVisibility:
+        return reject_private_service_account(v, info)
+
+    @field_validator("all_hands_mode")
+    @classmethod
+    def validate_all_hands_mode(cls, v: bool, info: ValidationInfo) -> bool:
+        return require_service_account_for_all_hands(v, info)
+
     @field_validator("tarball_path")
     @classmethod
     def validate_tarball_path(cls, v: str) -> str:
         if not _TARBALL_SCHEME_RE.match(v):
             raise ValueError(
-                "tarball_path must start with s3://, gs://, http://, or https://"
+                "tarball_path must start with oh-internal://, s3://, gs://, or https://"
             )
         return v
 
@@ -611,6 +824,18 @@ class CreateAutomationRequest(BaseModel):
     ) -> dict[str, str] | None:
         return validate_observability_association_exprs(v)
 
+    @field_validator("outcome_parsers")
+    @classmethod
+    def validate_parser_definitions(
+        cls, value: list[OutcomeParserDefinition] | None
+    ) -> list[OutcomeParserDefinition] | None:
+        return validate_outcome_parsers(value)
+
+    @field_validator("tags")
+    @classmethod
+    def validate_tags(cls, v: list[str]) -> list[str]:
+        return normalize_tags(v)
+
     @field_validator("timeout")
     @classmethod
     def validate_timeout(cls, v: int | None) -> int | None:
@@ -624,18 +849,14 @@ class CreateAutomationRequest(BaseModel):
         alone, rather than every deletion site re-deriving that a run holding a
         subject is implicitly kept.
         """
-        trigger = self.trigger
-        if not isinstance(trigger, EventTrigger):
-            return self
-        if trigger.destination != "continue_conversation":
-            return self
-        if self.keep_alive is False:
-            raise ValueError(
-                "keep_alive cannot be false when destination is "
-                "'continue_conversation': deleting the sandbox would destroy "
-                "the conversation the next event continues"
-            )
-        self.keep_alive = True
+        self.keep_alive = all_hands_keep_alive(
+            self.all_hands_mode,
+            continue_conversation_keep_alive(self.trigger, self.keep_alive),
+        )
+        if conflict := max_budget_per_run_conflict(
+            self.max_budget_per_run, trigger=self.trigger
+        ):
+            raise ValueError(conflict)
         return self
 
 
@@ -665,6 +886,15 @@ class UpdateAutomationRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    config: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Replace a plugin-spec automation's configuration, validated against "
+            "its manifest. Omit to preserve it; {} applies schema defaults. "
+            "Null is not allowed. The trigger is unchanged unless also supplied."
+        ),
+    )
+
     plugin: UpdateAutomationPluginSource | None = Field(
         default=None,
         description=(
@@ -676,6 +906,21 @@ class UpdateAutomationRequest(BaseModel):
     agent_profile_id: uuid.UUID | None = Field(
         default=None,
         description="Agent profile selected for this automation.",
+    )
+    max_budget_per_run: float | None = Field(
+        default=None,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            f"{MAX_BUDGET_PER_RUN_DESCRIPTION} Omit to leave it unchanged; null "
+            "removes it. Runs already created keep the cap they were created with."
+        ),
+    )
+    visibility: AutomationVisibility | None = Field(
+        default=None, description=VISIBILITY_DESCRIPTION
+    )
+    all_hands_mode: bool | None = Field(
+        default=None, description=ALL_HANDS_MODE_DESCRIPTION
     )
 
     name: str | None = Field(default=None, min_length=1, max_length=500)
@@ -711,6 +956,20 @@ class UpdateAutomationRequest(BaseModel):
             "evaluated against the incoming event payload."
         ),
     )
+    outcome_parsers: list[OutcomeParserDefinition] | None = None
+    tags: list[str] | None = Field(
+        default=None,
+        description=f"{TAGS_DESCRIPTION} Replaces the whole list; [] clears it.",
+    )
+    factory_id: uuid.UUID | None = Field(
+        default=None,
+        description=(
+            "Factory this automation belongs to. Null removes it from its "
+            "factory; omit to leave it unchanged. Changing it requires "
+            "manage_automations, even for the automation's creator; resending "
+            "the current value is not a change."
+        ),
+    )
     tarball_path: str | None = Field(default=None)
     setup_script_path: str | None = Field(default=None)
     entrypoint: str | None = Field(default=None)
@@ -738,12 +997,27 @@ class UpdateAutomationRequest(BaseModel):
     def validate_public_state(cls, v: Any) -> Any:
         return reject_public_draft_state(v)
 
+    # state is NOT NULL too, but an explicit null there has always been a
+    # no-op (the handler skips it), so it is left out on purpose.
+    @field_validator(
+        "name",
+        "trigger",
+        "tarball_path",
+        "entrypoint",
+        "enabled",
+        "visibility",
+        "all_hands_mode",
+    )
+    @classmethod
+    def validate_not_null(cls, v: Any, info: ValidationInfo) -> Any:
+        return reject_explicit_null(v, info)
+
     @field_validator("tarball_path")
     @classmethod
     def validate_tarball_path(cls, v: str | None) -> str | None:
         if v is not None and not _TARBALL_SCHEME_RE.match(v):
             raise ValueError(
-                "tarball_path must start with s3://, gs://, http://, or https://"
+                "tarball_path must start with oh-internal://, s3://, gs://, or https://"
             )
         return v
 
@@ -770,6 +1044,22 @@ class UpdateAutomationRequest(BaseModel):
     ) -> dict[str, str] | None:
         return validate_observability_association_exprs(v)
 
+    @field_validator("outcome_parsers")
+    @classmethod
+    def validate_parser_definitions(
+        cls, value: list[OutcomeParserDefinition] | None
+    ) -> list[OutcomeParserDefinition] | None:
+        return validate_outcome_parsers(value)
+
+    @field_validator("tags")
+    @classmethod
+    def validate_tags(cls, v: list[str] | None) -> list[str]:
+        # Runs only when the field is sent; an explicit null would hit the
+        # NOT NULL column, so clearing is spelled [].
+        if v is None:
+            raise ValueError("tags cannot be null; send [] to clear them")
+        return normalize_tags(v)
+
     @field_validator("timeout")
     @classmethod
     def validate_timeout(cls, v: int | None) -> int | None:
@@ -784,7 +1074,7 @@ class WebhookConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    secret: str
+    secret: str = Field(repr=False)
     is_builtin: bool = False  # True for built-in OpenHands-forwarded sources
     event_key_expr: str = "type"  # JMESPath expression for extracting event key
     signature_header: str = "X-Hub-Signature-256"  # HTTP header for signature
@@ -793,6 +1083,9 @@ class WebhookConfig(BaseModel):
     # source does not identify its deliveries. Built-in providers take it from
     # their descriptor; a custom webhook takes it from its row.
     event_id_header: str | None = None
+    event_id_expr: str | None = None
+    admission_expr: str | None = None
+    acknowledgement: str = DEFAULT_ACKNOWLEDGEMENT
 
 
 class EventResponse(BaseModel):
@@ -803,6 +1096,13 @@ class EventResponse(BaseModel):
     runs_created: list[str]  # List of run IDs created
     # Conversations continued instead of starting a run.
     conversations_continued: list[str] = Field(default_factory=list)
+
+
+class TeamsMessageResponse(BaseModel):
+    """Fixed acknowledgement shown in the invoking Teams channel."""
+
+    type: Literal["message"] = "message"
+    text: str
 
 
 class EventDetectionRule(BaseModel):
@@ -818,6 +1118,9 @@ class RequestedEventTypesResponse(BaseModel):
     source: str
     event_types: list[str]
     event_detection_rules: list[EventDetectionRule] = Field(default_factory=list)
+    # Organizations with an enabled automation on the source, for forwarders
+    # that fan an event out to them. None for sources routed to a single org.
+    org_ids: list[str] | None = None
 
 
 # Valid source name pattern: lowercase alphanumeric with hyphens, 1-50 chars
@@ -900,7 +1203,13 @@ class CustomWebhookCreate(BaseModel):
             "reads the webhook-id and webhook-timestamp headers. 'slack_v0' is "
             "the Slack Events API scheme and also reads "
             "X-Slack-Request-Timestamp. The timestamped schemes reject "
-            "deliveries outside a 5-minute replay window."
+            "deliveries outside a 5-minute replay window. A slack_v0 webhook "
+            "answers Slack's URL verification handshake automatically. "
+            "'teams_hmac_sha256' "
+            "verifies a Teams-issued base64 token over the raw activity body; "
+            "it requires Authorization, teams_message acknowledgement, "
+            "admission_expr and event_id_expr. Teams replay protection is "
+            "retention-bound deduplication, without a timestamp freshness check."
         ),
     )
     event_id_header: str | None = Field(
@@ -909,17 +1218,41 @@ class CustomWebhookCreate(BaseModel):
         description=(
             "Optional HTTP header name carrying the provider's own delivery id, "
             "used to drop redelivered events (e.g. 'X-GitHub-Delivery'). "
-            "Omit it for a source that does not identify its deliveries: its "
+            "Use either this header or event_id_expr. With neither configured, "
             "events are recorded and routed, but never deduplicated."
         ),
+    )
+    event_id_expr: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=500,
+        description=(
+            "JMESPath delivery ID from the verified body; excludes event_id_header"
+        ),
+    )
+    admission_expr: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=2000,
+        description=(
+            "Source admission policy evaluated before storing or routing an event"
+        ),
+    )
+    acknowledgement: str | None = Field(
+        default=None,
+        max_length=50,
+        description="Named fixed response profile; unset preserves EventResponse",
     )
     webhook_secret: str | None = Field(
         default=None,
         min_length=8,
         max_length=255,
+        repr=False,
+        json_schema_extra={"writeOnly": True},
         description=(
-            "Optional signing secret. If not provided, one will be generated. "
-            "Use this when the external service provides a fixed secret."
+            "Signing secret; required for Teams and write-only when supplied. "
+            "Other schemes generate one if omitted. Use this when the "
+            "external service provides a fixed secret."
         ),
     )
 
@@ -973,6 +1306,17 @@ class CustomWebhookCreate(BaseModel):
             return v
         return _validate_header_name(v)
 
+    @field_validator("event_id_expr", "admission_expr")
+    @classmethod
+    def validate_payload_expression(cls, v: str | None) -> str | None:
+        if v is not None:
+            from openhands.automation.filter_eval import validate_payload_expression
+
+            valid, _ = validate_payload_expression(v)
+            if not valid or not v.strip():
+                raise ValueError("Invalid JMESPath expression")
+        return v
+
 
 class CustomWebhookUpdate(BaseModel):
     """Request schema for updating a custom webhook."""
@@ -984,7 +1328,28 @@ class CustomWebhookUpdate(BaseModel):
     signature_header: str | None = Field(default=None, max_length=100)
     signature_scheme: str | None = Field(default=None, max_length=50)
     event_id_header: str | None = Field(default=None, max_length=100)
+    event_id_expr: str | None = Field(default=None, min_length=1, max_length=500)
+    admission_expr: str | None = Field(default=None, min_length=1, max_length=2000)
+    acknowledgement: str | None = Field(default=None, max_length=50)
+    webhook_secret: str | None = Field(
+        default=None,
+        min_length=8,
+        max_length=255,
+        repr=False,
+        json_schema_extra={"writeOnly": True},
+        description="Write-only replacement for a Teams-issued token",
+    )
     enabled: bool | None = None
+
+    @field_validator("event_id_expr", "admission_expr")
+    @classmethod
+    def validate_payload_expression(cls, v: str | None) -> str | None:
+        return CustomWebhookCreate.validate_payload_expression(v)
+
+    @field_validator("name", "event_key_expr", "signature_header", "enabled")
+    @classmethod
+    def validate_not_null(cls, v: Any, info: ValidationInfo) -> Any:
+        return reject_explicit_null(v, info)
 
     @field_validator("signature_scheme")
     @classmethod
@@ -1038,6 +1403,9 @@ class CustomWebhookResponse(BaseModel):
     signature_header: str
     signature_scheme: str
     event_id_header: str | None = None
+    event_id_expr: str | None = None
+    admission_expr: str | None = None
+    acknowledgement: str = DEFAULT_ACKNOWLEDGEMENT
     enabled: bool
     created_at: UtcDatetime
     updated_at: UtcDatetime
@@ -1097,8 +1465,13 @@ class TelemetryConsentResponse(BaseModel):
 
 class AutomationResponse(BaseModel):
     agent_profile_id: uuid.UUID | None = None
+    max_budget_per_run: float | None = None
     id: uuid.UUID
     user_id: uuid.UUID
+    run_as_kind: AutomationRunAsKind = AutomationRunAsKind.USER
+    created_by_user_id: uuid.UUID
+    visibility: AutomationVisibility = AutomationVisibility.ORGANIZATION
+    all_hands_mode: bool = False
     org_id: uuid.UUID
     model: str | None
 
@@ -1107,8 +1480,14 @@ class AutomationResponse(BaseModel):
     prompt: str | None
     preset_metadata: dict | None = None
     plugin_spec: dict | None = None
+    factory_spec_automation_key: str | None = None
+    factory_spec_metadata: dict[str, Any] | None = None
     trigger: dict
     observability_associations: dict[str, str] | None = None
+    outcome_parsers: list[OutcomeParserDefinition] | None = None
+    outcome_stream_name: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    factory_id: uuid.UUID | None = None
     tarball_path: str
     setup_script_path: str | None
     entrypoint: str
@@ -1135,6 +1514,782 @@ class AutomationResponse(BaseModel):
 class AutomationListResponse(BaseModel):
     automations: list[AutomationResponse]
     total: int
+
+
+class OutcomeKeyDefinition(BaseModel):
+    """A registered outcome key.
+
+    To change this model, add an optional field with a default, or bump
+    ``contract``. A reshape needs a contract number, a fixture of the old shape
+    in ``tests/test_outcome_key_contract.py``, and a rule for keys of the old
+    contract. The schema snapshot test fails until you do one of them.
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    value_type: OutcomeValueType = Field(alias="type")
+    # Keys are stored with exclude_defaults=True, so contract 0 is stored as no
+    # field at all. The default must stay 0: changing it would change the
+    # contract of every stored key.
+    contract: int = Field(
+        default=0,
+        strict=True,
+        description=(
+            "The contract version of this key. 0 is the alpha shape, and a stored "
+            "key with no contract is contract 0. The service writes contract 1. A "
+            "request may send 0 or 1."
+        ),
+    )
+    reporting: OutcomeReporting = Field(
+        default="events",
+        description=(
+            "How the plugin reports the number. events: one fact for each event, "
+            "and every fact counts. periods: one number for each period, and the "
+            "latest report for a period replaces earlier ones."
+        ),
+    )
+    kind: OutcomeKind = Field(
+        default="flow",
+        description=(
+            "What the number means. flow: an amount that happened, so amounts add "
+            "up over time. level: a reading of how much exists at a time, so "
+            "readings do not add up over time."
+        ),
+    )
+    grain: OutcomeGrain | None = Field(
+        default=None,
+        description=(
+            "The period size of a key reported by period. Required then, and only then."
+        ),
+    )
+    shape: OutcomeShape | None = Field(
+        default=None,
+        description=(
+            "A named contract for the value of a json key. table.v1: a table "
+            "whose columns the key declares. Every write is checked against it."
+        ),
+    )
+    columns: list[TableColumn] | None = Field(
+        default=None,
+        description="The columns of a table.v1 key. Required for it, and only then.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def refuse_semantics(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "semantics" in data:
+            raise ValueError(
+                "semantics was replaced by reporting and kind. "
+                "A total is reporting: periods"
+            )
+        return data
+
+    @field_validator("contract")
+    @classmethod
+    def check_contract(cls, value: int) -> int:
+        if value not in (0, 1):
+            raise ValueError(f"This release does not support contract {value}")
+        return value
+
+    @model_validator(mode="after")
+    def check_reporting_and_kind(self) -> "OutcomeKeyDefinition":
+        self._check_shape()
+        if self.kind == "level" and self.value_type != "number":
+            raise ValueError("A level must be a number")
+        if self.reporting == "periods":
+            if self.grain is None:
+                raise ValueError(
+                    "A key reported by period needs a grain: hour, day, week or month"
+                )
+            if self.value_type != "number":
+                raise ValueError("A key reported by period must be a number")
+        elif self.grain is not None:
+            raise ValueError("grain applies only to a key reported by period")
+        return self
+
+    def _check_shape(self) -> None:
+        if self.shape is None:
+            if self.columns is not None:
+                raise ValueError("columns apply only to a key with a shape")
+            return
+        if self.value_type != "json":
+            raise ValueError("A shape applies only to a json key")
+        if self.reporting != "events" or self.kind != "flow":
+            raise ValueError(
+                "A key with a shape must be a flow reported for each event"
+            )
+        if self.columns is None:
+            raise ValueError("A table.v1 key needs columns")
+        check_table_columns(self.columns)
+
+
+class UnsupportedOutcomeKey(BaseModel):
+    """A stored outcome key this release cannot read."""
+
+    key: str
+    contract: int | None = Field(
+        default=None,
+        description=(
+            "The contract the stored key declares: 0 when it declares none. "
+            "None when the stored value is not an integer."
+        ),
+    )
+    reason: str
+
+
+class FactoryCreate(BaseModel):
+    """Request to create a factory."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=255)
+    outcome_keys: dict[str, OutcomeKeyDefinition] = Field(default_factory=dict)
+
+    @field_validator("outcome_keys")
+    @classmethod
+    def validate_outcome_keys(
+        cls, value: dict[str, OutcomeKeyDefinition]
+    ) -> dict[str, OutcomeKeyDefinition]:
+        if len(value) > MAX_OUTCOME_KEYS:
+            raise ValueError(f"At most {MAX_OUTCOME_KEYS} outcome keys are allowed")
+        for key in value:
+            validate_outcome_key(key)
+        return value
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("name must not be blank")
+        return stripped
+
+
+class FactoryUpdate(BaseModel):
+    """Request to rename a factory."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(..., min_length=1, max_length=255)
+
+    @field_validator("name")
+    @classmethod
+    def strip_name(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("name must not be blank")
+        return stripped
+
+
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+CARD_ID_PATTERN: Final[str] = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
+
+
+FactoryCardSize = Literal["small", "tall", "large", "full"]
+FactoryCardChart = Literal["none", "sparkline", "bars"]
+FactoryCardHeadline = Literal["window_total", "rate", "last", "last_full_bucket"]
+
+
+class FactoryMetricCardLink(BaseModel):
+    """Makes the whole card a link. An https URL or a path starting `/`."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        check_href(value, "link.url")
+        return value
+
+
+class FactoryMetricCardDisplay(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    format: Literal["number", "currency", "percent", "duration"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    unit: str | None = Field(
+        default=None, min_length=1, max_length=40, exclude_if=_is_none
+    )
+    precision: int | None = Field(default=None, ge=0, le=6, exclude_if=_is_none)
+    currency: str | None = Field(
+        default=None, min_length=3, max_length=3, exclude_if=_is_none
+    )
+    footnote: str | None = Field(
+        default=None, min_length=1, max_length=120, exclude_if=_is_none
+    )
+    count_unit: str | None = Field(
+        default=None, min_length=1, max_length=40, exclude_if=_is_none
+    )
+
+
+class FactoryMetricCardDefaultView(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    size: FactoryCardSize | None = Field(default=None, exclude_if=_is_none)
+    chart: FactoryCardChart | None = Field(default=None, exclude_if=_is_none)
+    window: Literal["24h", "7d", "30d", "all"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    group_by: Literal["none", "hour", "day", "week"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    headline: FactoryCardHeadline | None = Field(default=None, exclude_if=_is_none)
+    per: Literal["hour", "day", "week"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    rate_of: OutcomeAggregation | None = Field(default=None, exclude_if=_is_none)
+    compare: Literal["previous_window"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    max_rows: int | None = Field(
+        default=None, ge=1, le=MAX_TABLE_ROWS, exclude_if=_is_none
+    )
+
+    def bucket_error(self) -> str | None:
+        """Why a chart or last-full-bucket headline has no buckets, if it has none.
+
+        Both are drawn from the points of a time series, which only `group_by`
+        asks for. Only meaningful on a whole view (a declaration's, or one
+        layered over it): a saved option alone does not say which `group_by`
+        it will meet.
+        """
+        if self.group_by not in (None, "none"):
+            return None
+        if self.chart not in (None, "none"):
+            return f"A {self.chart} chart needs group_by to have buckets to draw"
+        if self.headline == "last_full_bucket":
+            return "A last_full_bucket headline needs group_by to have buckets to read"
+        return None
+
+
+class FactorySpecPluginMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: str
+    repo_path: str | None = None
+    requested_ref: str | None = None
+    resolved_ref: str | None = None
+
+
+class FactorySpecAutomationPluginMetadata(FactorySpecPluginMetadata):
+    same_repository: bool = False
+
+
+class FactorySpecAutomationMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    factory_automation_key: str
+    automation_id: uuid.UUID
+    plugin: FactorySpecAutomationPluginMetadata
+    config_template: dict[str, Any] = Field(default_factory=dict)
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class AggregateMetricCardQuery(BaseModel):
+    """One aggregation of one outcome key: a plain metric, or a ratio operand."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = Field(..., min_length=1, max_length=100)
+    stream_name: str | None = Field(
+        default=None, min_length=1, max_length=50, exclude_if=_is_none
+    )
+    operation: OutcomeAggregation
+
+    @field_validator("key")
+    @classmethod
+    def validate_key(cls, value: str) -> str:
+        return validate_outcome_key(value)
+
+    @field_validator("stream_name")
+    @classmethod
+    def validate_stream_name(cls, value: str | None) -> str | None:
+        return validate_outcome_stream_name(value) if value is not None else None
+
+
+class RatioMetricCardQuery(BaseModel):
+    """`numerator / denominator`, each read as its own aggregation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operation: Literal["ratio"]
+    numerator: AggregateMetricCardQuery
+    denominator: AggregateMetricCardQuery
+
+
+MetricCardQuery = Annotated[
+    AggregateMetricCardQuery | RatioMetricCardQuery,
+    Field(discriminator="operation"),
+]
+
+
+class TableMetricCardQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str = Field(..., min_length=1, max_length=100)
+    stream_name: str | None = Field(
+        default=None, min_length=1, max_length=50, exclude_if=_is_none
+    )
+    headline_key: str | None = Field(
+        default=None, min_length=1, max_length=100, exclude_if=_is_none
+    )
+
+    @field_validator("key", "headline_key")
+    @classmethod
+    def validate_key(cls, value: str | None) -> str | None:
+        return validate_outcome_key(value) if value is not None else None
+
+    @field_validator("stream_name")
+    @classmethod
+    def validate_stream_name(cls, value: str | None) -> str | None:
+        return validate_outcome_stream_name(value) if value is not None else None
+
+
+class BaseMetricCard(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(..., min_length=1, max_length=64, pattern=CARD_ID_PATTERN)
+    title: str = Field(..., min_length=1, max_length=120)
+    description: str | None = Field(default=None, max_length=500, exclude_if=_is_none)
+    display: FactoryMetricCardDisplay | None = Field(default=None, exclude_if=_is_none)
+    default_view: FactoryMetricCardDefaultView | None = Field(
+        default=None, exclude_if=_is_none
+    )
+
+    @field_validator("title")
+    @classmethod
+    def strip_title(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("title must not be blank")
+        return stripped
+
+
+class ScalarMetricCard(BaseMetricCard):
+    type: Literal["metric"]
+    query: MetricCardQuery
+    link: FactoryMetricCardLink | None = Field(default=None, exclude_if=_is_none)
+    sizes: list[FactoryCardSize] | None = Field(
+        default=None, min_length=1, max_length=4, exclude_if=_is_none
+    )
+
+    @model_validator(mode="after")
+    def check_sizes(self) -> Self:
+        if self.sizes is None:
+            return self
+        if len(set(self.sizes)) != len(self.sizes):
+            raise ValueError("sizes must not repeat a size")
+        size = self.default_view.size if self.default_view else None
+        if size is not None and size not in self.sizes:
+            raise ValueError(
+                f"default_view.size {size!r} is not one of the card's sizes"
+            )
+        return self
+
+
+class TableMetricCard(BaseMetricCard):
+    type: Literal["table"]
+    query: TableMetricCardQuery
+
+
+MetricCard = Annotated[
+    ScalarMetricCard | TableMetricCard,
+    Field(discriminator="type"),
+]
+
+
+class FactoryMetrics(BaseModel):
+    """The cards a factory declares, as written in its manifest and as stored."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cards: list[MetricCard] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_card_ids(self) -> Self:
+        seen: set[str] = set()
+        duplicates: list[str] = []
+        for card in self.cards:
+            if card.id in seen:
+                duplicates.append(card.id)
+            seen.add(card.id)
+        if duplicates:
+            raise ValueError(
+                "Duplicate metric card id(s): " + ", ".join(sorted(set(duplicates)))
+            )
+        return self
+
+
+class FactorySpecMetadata(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["factory_spec"]
+    identifier: str
+    factory_plugin: FactorySpecPluginMetadata
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    manifest: dict[str, Any]
+    automations: list[FactorySpecAutomationMetadata] = Field(default_factory=list)
+    metrics: FactoryMetrics | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class FactoryUnreadableMetricCard(BaseModel):
+    """A stored card this release cannot read.
+
+    It keeps the card's place: its id, type and title, so a client draws the
+    card where it was placed, and its reads answer `metrics_declaration_invalid`
+    with `error`. The card's other declared fields are left out.
+    """
+
+    id: str
+    type: Literal["metric", "table"]
+    title: str
+    error: str = Field(..., description="Why the stored card does not load.")
+
+
+StoredMetricCard = MetricCard | FactoryUnreadableMetricCard
+
+_METRIC_CARD_ADAPTER: TypeAdapter[ScalarMetricCard | TableMetricCard] = TypeAdapter(
+    MetricCard
+)
+# Union tags pydantic puts in an error's location: the card type and the query
+# operation. They name no field, so a message leaves them out.
+_CARD_UNION_TAGS: Final[frozenset[str]] = frozenset(
+    {"metric", "table", "ratio", *get_args(OutcomeAggregation)}
+)
+
+
+def _card_error(exc: ValidationError) -> str:
+    parts = []
+    for error in exc.errors():
+        location = ".".join(
+            str(part) for part in error["loc"] if part not in _CARD_UNION_TAGS
+        )
+        parts.append(f"{location}: {error['msg']}" if location else error["msg"])
+    return "; ".join(parts)
+
+
+def _unreadable_card(
+    raw: object, exc: ValidationError
+) -> FactoryUnreadableMetricCard | None:
+    card_id = raw.get("id") if isinstance(raw, dict) else None
+    if not isinstance(raw, dict) or not isinstance(card_id, str) or not card_id:
+        # Without an id no placement can name the card.
+        return None
+    title = raw.get("title")
+    card_type = raw.get("type")
+    return FactoryUnreadableMetricCard(
+        id=card_id,
+        type=card_type if card_type in ("metric", "table") else "metric",
+        title=title.strip() if isinstance(title, str) and title.strip() else card_id,
+        error=_card_error(exc),
+    )
+
+
+def stored_metric_cards(spec_metadata: dict[str, Any] | None) -> list[StoredMetricCard]:
+    """The cards a factory declared, as stored, one by one.
+
+    Rows come from validated manifests, so every card loads unless the row was
+    edited by hand or a limit was tightened after it was written. A card that
+    does not load comes back as a `FactoryUnreadableMetricCard` in its place,
+    so the other cards still read, the factory still lists, and a client keeps
+    the card's placement. A repeated id keeps its first card.
+    """
+    if not spec_metadata:
+        return []
+    raw = spec_metadata.get("metrics")
+    if raw is None:
+        manifest = spec_metadata.get("manifest")
+        raw = manifest.get("metrics") if isinstance(manifest, dict) else None
+    if raw is None:
+        return []
+    try:
+        return list(FactoryMetrics.model_validate(raw).cards)
+    except ValidationError:
+        pass
+    raw_cards = raw.get("cards") if isinstance(raw, dict) else None
+    if not isinstance(raw_cards, list):
+        return []
+    cards: list[StoredMetricCard] = []
+    seen: set[str] = set()
+    for raw_card in raw_cards:
+        try:
+            card: StoredMetricCard | None = _METRIC_CARD_ADAPTER.validate_python(
+                raw_card
+            )
+        except ValidationError as exc:
+            card = _unreadable_card(raw_card, exc)
+        if card is None or card.id in seen:
+            continue
+        seen.add(card.id)
+        cards.append(card)
+    return cards
+
+
+def _read_spec_metadata(factory: "FactoryRow") -> FactorySpecMetadata | None:
+    """The factory's stored spec metadata, without metrics that do not load.
+
+    The metrics are left out only when one of their cards does not load;
+    `Factory.metric_cards` then carries each card, readable or not. Anything
+    else that is wrong in the row is still an error.
+    """
+    raw = factory.spec_metadata
+    if raw is None:
+        return None
+    try:
+        return FactorySpecMetadata.model_validate(raw)
+    except ValidationError:
+        if "metrics" not in raw:
+            raise
+        without_metrics = {key: value for key, value in raw.items() if key != "metrics"}
+        return FactorySpecMetadata.model_validate(without_metrics)
+
+
+class Factory(BaseModel):
+    id: uuid.UUID
+    name: str
+    description: str | None = None
+    spec_identifier: str | None = None
+    spec_metadata: FactorySpecMetadata | None = None
+    spec_managed: bool = False
+    outcome_keys: dict[str, OutcomeKeyDefinition] = Field(default_factory=dict)
+    unsupported_outcome_keys: list[UnsupportedOutcomeKey] = Field(
+        default_factory=list,
+        description=(
+            "Stored keys this release cannot read. Their facts stay listable. "
+            "Submits and aggregate reads on them are refused."
+        ),
+    )
+    metric_cards: list[StoredMetricCard] = Field(
+        default_factory=list,
+        description=(
+            "Installed factory metric card descriptors ordered by manifest order. "
+            "A stored card this release cannot read is listed in its place with "
+            "only its id, type, title and error."
+        ),
+    )
+    automation_count: int = Field(
+        ..., description="Live (not soft-deleted) automations in this factory"
+    )
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+
+    @classmethod
+    def from_factory(cls, factory: "FactoryRow", automation_count: int) -> Self:
+        from openhands.automation.outcome_key_registry import OutcomeKeys
+
+        outcome_keys = OutcomeKeys.read(factory.outcome_keys)
+        spec_metadata = _read_spec_metadata(factory)
+        metric_cards: list[StoredMetricCard] = []
+        if spec_metadata and spec_metadata.metrics:
+            metric_cards = list(spec_metadata.metrics.cards)
+        elif spec_metadata and "metrics" in (factory.spec_metadata or {}):
+            # The stored metrics did not load: list each card, readable or not.
+            metric_cards = stored_metric_cards(factory.spec_metadata)
+            logger.warning(
+                "Factory %s has stored metric cards this release cannot read: %s",
+                factory.id,
+                "; ".join(
+                    f"{card.id} ({card.error})"
+                    for card in metric_cards
+                    if isinstance(card, FactoryUnreadableMetricCard)
+                )
+                or "the metrics block does not load",
+            )
+        return cls(
+            id=factory.id,
+            name=factory.name,
+            description=factory.description,
+            spec_identifier=factory.spec_identifier,
+            spec_metadata=spec_metadata,
+            spec_managed=spec_metadata is not None,
+            outcome_keys=outcome_keys.supported,
+            unsupported_outcome_keys=outcome_keys.unsupported,
+            metric_cards=metric_cards,
+            automation_count=automation_count,
+            created_at=factory.created_at,
+            updated_at=factory.updated_at,
+        )
+
+
+FactoryResponse = Factory
+
+
+# A card the factory declares ("merged-prs"), a platform card ("platform:runs"),
+# or a Canvas sample card ("sample:merged-prs-per-day"). A declared id has no
+# colon, so they cannot clash.
+PLACED_CARD_ID_PATTERN: Final[str] = (
+    r"^(?:(?:platform|sample):)?[a-z0-9]+(?:-[a-z0-9]+)*$"
+)
+MAX_PAGE_CARDS: Final[int] = 100
+MAX_PAGE_CARD_TITLE_LENGTH: Final[int] = 80
+# The version column is a 32-bit integer, and a save stores the sent version plus one.
+MAX_PAGE_VERSION: Final[int] = 2_147_483_646
+
+
+class FactoryPagePlacementView(FactoryMetricCardDefaultView):
+    """A placed card's view: a declaration's fields, and the title and footer
+    someone chose for it."""
+
+    title: (
+        Annotated[
+            str,
+            StringConstraints(
+                strip_whitespace=True,
+                min_length=1,
+                max_length=MAX_PAGE_CARD_TITLE_LENGTH,
+            ),
+        ]
+        | None
+    ) = Field(default=None, exclude_if=lambda value: value is None)
+    footer: Literal["count", "total", "as_of", "none"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+# What a placement's view holds that is not layout. They are saved per placement
+# in ``factory_page_card_options``; the layout keeps only ``size``.
+PLACEMENT_OPTION_FIELDS: Final[frozenset[str]] = frozenset(
+    FactoryPagePlacementView.model_fields
+) - {"size"}
+
+
+class FactoryPagePlacement(BaseModel):
+    """One card on a page. ``view`` holds only the settings someone changed.
+
+    It has the fields of a declaration's ``default_view``, plus display fields
+    such as ``title`` and ``footer``. ``placement_id`` tells two placements of one
+    card apart. It has the shape of a card id, so a placement saved without one
+    is known by its ``card_id``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    # 64 for a declared id, 9 more for the longest prefix (`platform:`).
+    card_id: str = Field(..., max_length=73, pattern=PLACED_CARD_ID_PATTERN)
+    placement_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=73,
+        pattern=PLACED_CARD_ID_PATTERN,
+        exclude_if=lambda value: value is None,
+    )
+    view: FactoryPagePlacementView = Field(
+        default_factory=FactoryPagePlacementView,
+        description=(
+            "`size` is the layout's. Every other field is deprecated here: it is "
+            "a card option, saved per placement through `PATCH .../card-options/"
+            "{placement_id}`. A layout save still accepts them, for older "
+            "clients: one sent with a value is saved as the placement's option, "
+            "one sent as null clears it, and one left out keeps the saved option. "
+            "A read returns the saved options in `view`."
+        ),
+    )
+
+    @property
+    def key(self) -> str:
+        return self.placement_id or self.card_id
+
+
+class FactoryPageUpdate(BaseModel):
+    """The whole layout, in order. ``cards: null`` goes back to the default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cards: list[FactoryPagePlacement] | None = Field(..., max_length=MAX_PAGE_CARDS)
+    version: int = Field(
+        ...,
+        ge=0,
+        le=MAX_PAGE_VERSION,
+        description="The version this edit started from",
+    )
+
+    @field_validator("cards")
+    @classmethod
+    def each_placement_once(
+        cls, value: list[FactoryPagePlacement] | None
+    ) -> list[FactoryPagePlacement] | None:
+        ids = [card.key for card in value or []]
+        if len(ids) != len(set(ids)):
+            raise ValueError("a placement id can be used only once on a page")
+        return value
+
+
+class FactoryPage(BaseModel):
+    """The factory's page. ``cards`` is null until someone saves a layout.
+
+    The placements are returned as stored, so a setting this release no longer
+    knows does not fail the read. The caller skips what it cannot draw.
+    """
+
+    id: str = "default"
+    name: str = "Default"
+    cards: list[dict[str, Any]] | None
+    version: int = Field(..., description="0 until the first save")
+
+
+class FactoryListResponse(BaseModel):
+    factories: list[Factory]
+    total: int
+
+
+class FactoryLookupItem(BaseModel):
+    id: uuid.UUID
+    org_id: uuid.UUID
+
+
+class FactoryLookupResponse(BaseModel):
+    """The factory ids that exist, for Enterprise's service-key lookup."""
+
+    factories: list[FactoryLookupItem]
+
+
+class AllHandsLookupResponse(BaseModel):
+    """Whether members may follow up on a run's conversation, for Enterprise."""
+
+    enabled: bool = Field(
+        description=(
+            "The run belongs to a live automation of the org that runs as a "
+            "service account and has All Hands Mode on."
+        )
+    )
+    run_as_user_id: uuid.UUID | None = Field(
+        default=None,
+        description="The service account the automation runs as, when enabled.",
+    )
+    run_active: bool = Field(
+        default=False,
+        description=(
+            "The run is still pending or running, so its runner still drives "
+            "the conversation."
+        ),
+    )
+
+
+class AutomationTagCount(BaseModel):
+    tag: str
+    count: int = Field(..., description="Live automations carrying this tag")
+
+
+class AutomationTagsResponse(BaseModel):
+    """The org's tags, most-used first, for a list filter."""
+
+    tags: list[AutomationTagCount]
+
+
+class UsageResponse(BaseModel):
+    """Totals across every organization, for the OpenHands server's usage report."""
+
+    automations: int = Field(
+        ..., description="Live (not soft-deleted) automations in every org"
+    )
 
 
 class CreateAutomationDraftRequest(BaseModel):
@@ -1246,11 +2401,16 @@ class AutomationRunResponse(BaseModel):
     automation_id: uuid.UUID
     status: RunStatus
     trigger_source: str | None = None
+    triggered_by_user_id: uuid.UUID | None = None
     error_detail: str | None
     status_detail: dict[str, Any] | None = None
     current_phase: str | None = None
+    # Set only while a run blocked by a transient limit waits to be retried.
+    deferred_until: UtcDatetime | None = None
     conversation_id: str | None
     cost: float | None = None
+    # The cap the run was created with; null for an uncapped run.
+    max_budget_per_run: float | None = None
     timeout_at: UtcDatetime | None
     sandbox_id: str | None
     bash_command_id: str | None = None
@@ -1272,6 +2432,47 @@ class AutomationRunListResponse(BaseModel):
     # Lifetime run counts by status, unaffected by pagination. Sparse: only
     # statuses with at least one run appear, so a missing key means zero.
     status_counts: dict[RunStatus, int] = Field(default_factory=dict)
+
+
+class ChangeRunAsRequest(BaseModel):
+    """Make an automation run as a service account, or as the caller."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    to: Literal["service", "self"]
+    service_account_id: uuid.UUID | None = Field(
+        default=None,
+        description="Required when `to` is `service`; not allowed otherwise.",
+    )
+
+    @model_validator(mode="after")
+    def _service_account_matches_target(self) -> "ChangeRunAsRequest":
+        if (self.to == "service") != (self.service_account_id is not None):
+            raise ValueError(
+                "service_account_id is required when to is 'service' and "
+                "not allowed when to is 'self'"
+            )
+        return self
+
+
+class AutomationChangeResponse(BaseModel):
+    """One audited change to an automation (field names only, no values)."""
+
+    id: uuid.UUID
+    actor_user_id: uuid.UUID | None
+    actor_kind: Literal["user", "service", "git_sync", "system"]
+    action: str
+    changed_fields: list[str]
+    created_at: UtcDatetime
+
+    model_config = {"from_attributes": True}
+
+
+class AutomationChangeListResponse(BaseModel):
+    """Response for listing an automation's changes."""
+
+    changes: list[AutomationChangeResponse]
+    total: int
 
 
 # --- Capability and Preflight Schemas ---
@@ -1314,6 +2515,15 @@ class TriggerCapabilities(_SetupContractModel):
     event: EventCapabilities | None = None
 
 
+class EventOption(_SetupContractModel):
+    """Human-readable metadata for a key accepted by an event trigger."""
+
+    key: str
+    label: str
+    group: str
+    kind: Literal["event", "pattern"]
+
+
 class CapabilitiesResponse(_SetupContractModel):
     """What this deployment supports, discovered before a setup form renders."""
 
@@ -1330,8 +2540,20 @@ class CapabilitiesResponse(_SetupContractModel):
             "Event key patterns matched with the same wildcard syntax a "
             "trigger's 'on' field uses. Only sources publishing a known "
             "catalog contribute; a custom webhook's keys come from its own "
-            "event_key_expr."
+            "event_key_expr. Kept to GitHub's patterns for older clients; "
+            "eventTypesBySource covers every source."
         ),
+    )
+    event_types_by_source: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Event key patterns per offered event source, for each source "
+            "that publishes a catalog. A source missing here accepts any key."
+        ),
+    )
+    event_options_by_source: dict[str, list[EventOption]] = Field(
+        default_factory=dict,
+        description="Display metadata for known event keys, scoped to offered sources.",
     )
     triggers: TriggerCapabilities
     features: list[str]

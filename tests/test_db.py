@@ -5,10 +5,12 @@ import os
 import sqlite3
 import tempfile
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from openhands.automation import db as db_module
 from openhands.automation.config import ServiceSettings
@@ -17,6 +19,7 @@ from openhands.automation.db import (
     _build_pg8000_connect_args,
     _create_sqlite_engine,
     alembic_engine_args,
+    get_read_session,
     is_sqlite_url,
     normalize_url_for_alembic,
     set_sqlite_mode,
@@ -221,10 +224,76 @@ class TestPostgresSslMode:
         assert url.host == "db.example.com"
         assert url.port == 5433
         assert captured["kwargs"]["connect_args"] == {"ssl": "require"}
+        assert captured["kwargs"]["hide_parameters"] is True
         assert captured["kwargs"]["pool_size"] == settings.db_pool_size
         assert captured["kwargs"]["max_overflow"] == settings.db_max_overflow
         assert captured["kwargs"]["pool_recycle"] == settings.db_pool_recycle
         assert captured["kwargs"]["pool_pre_ping"] is True
+
+
+class TestReadDatabase:
+    @pytest.mark.asyncio
+    async def test_create_read_engine_returns_none_without_read_config(self):
+        settings = ServiceSettings(db_url="sqlite+aiosqlite:///:memory:")
+
+        assert await db_module.create_read_engine(settings) is None
+
+    @pytest.mark.asyncio
+    async def test_create_read_engine_uses_read_database_config(self, tmp_path):
+        settings = ServiceSettings(
+            db_url="sqlite+aiosqlite:///:memory:",
+            read_db_url=f"sqlite+aiosqlite:///{tmp_path / 'read.db'}",
+        )
+
+        result = await db_module.create_read_engine(settings)
+
+        assert result is not None
+        try:
+            assert result.is_sqlite is True
+            async with result.engine.connect() as connection:
+                assert await connection.scalar(text("SELECT 1")) == 1
+        finally:
+            await result.dispose()
+
+    @pytest.mark.asyncio
+    async def test_get_read_session_falls_back_to_primary_factory(self, tmp_path):
+        result = _create_sqlite_engine(f"sqlite+aiosqlite:///{tmp_path / 'primary.db'}")
+        try:
+            primary_factory = async_sessionmaker(
+                result.engine, class_=AsyncSession, expire_on_commit=False
+            )
+            request = SimpleNamespace(
+                app=SimpleNamespace(
+                    state=SimpleNamespace(session_factory=primary_factory)
+                )
+            )
+
+            async for session in get_read_session(cast(Any, request)):
+                assert isinstance(session, AsyncSession)
+                assert await session.scalar(text("SELECT 1")) == 1
+        finally:
+            await result.dispose()
+
+    @pytest.mark.asyncio
+    async def test_get_read_session_uses_configured_read_factory(self, tmp_path):
+        result = _create_sqlite_engine(f"sqlite+aiosqlite:///{tmp_path / 'read.db'}")
+        try:
+            read_factory = async_sessionmaker(
+                result.engine, class_=AsyncSession, expire_on_commit=False
+            )
+            request = SimpleNamespace(
+                app=SimpleNamespace(
+                    state=SimpleNamespace(
+                        session_factory=object(),
+                        read_session_factory=read_factory,
+                    )
+                )
+            )
+
+            async for session in get_read_session(cast(Any, request)):
+                assert await session.scalar(text("SELECT 1")) == 1
+        finally:
+            await result.dispose()
 
 
 class TestNormalizeUrlForAlembic:
@@ -476,3 +545,20 @@ class TestSqliteMigrations:
         )
         # The migration should fail (non-zero exit code)
         assert result.returncode != 0
+
+
+async def test_sql_bind_logging_hides_webhook_secrets(tmp_path, caplog):
+    """Even SQL INFO logging must not expose a provider-issued token."""
+    result = _create_sqlite_engine(f"sqlite+aiosqlite:///{tmp_path / 'secret-log.db'}")
+    try:
+        with caplog.at_level("INFO", logger="sqlalchemy.engine"):
+            async with result.engine.begin() as connection:
+                await connection.execute(text("CREATE TABLE secret_probe (value TEXT)"))
+                await connection.execute(
+                    text("INSERT INTO secret_probe VALUES (:value)"),
+                    {"value": "synthetic-provider-token-do-not-log"},
+                )
+        assert "synthetic-provider-token-do-not-log" not in caplog.text
+        assert "SQL parameters hidden" in caplog.text
+    finally:
+        await result.dispose()

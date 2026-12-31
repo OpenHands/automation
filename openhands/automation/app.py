@@ -6,14 +6,17 @@ from contextlib import asynccontextmanager
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
+from openhands.automation.audit_forwarder import audit_forward_loop
 from openhands.automation.auth import create_http_client
 from openhands.automation.capabilities_router import router as capabilities_router
 from openhands.automation.config import ServiceSettings, get_config, get_settings
 from openhands.automation.db import (
     create_engine,
+    create_read_engine,
     create_session_factory,
     is_sqlite_url,
     normalize_url_for_alembic,
@@ -22,6 +25,11 @@ from openhands.automation.db import (
 from openhands.automation.dispatcher import dispatcher_loop
 from openhands.automation.draft_router import router as draft_router
 from openhands.automation.event_router import router as event_router
+from openhands.automation.factory.card_options import (
+    router as factory_card_options_router,
+)
+from openhands.automation.factory.metrics import router as factory_metrics_router
+from openhands.automation.factory.router import router as factory_router
 from openhands.automation.git_sync import git_sync_loop
 from openhands.automation.git_sync.router import router as git_sync_router
 from openhands.automation.kv_router import router as kv_router
@@ -31,9 +39,12 @@ from openhands.automation.middleware import (
     TelemetryContextMiddleware,
 )
 from openhands.automation.observability import init_observability
+from openhands.automation.outcome_router import router as outcome_router
 from openhands.automation.preset_router import router as preset_router
 from openhands.automation.router import router
+from openhands.automation.runtime_policy import refresh_policy, runtime_policy_loop
 from openhands.automation.scheduler import scheduler_loop
+from openhands.automation.service_router import router as service_router
 from openhands.automation.streams import stream_supervisor_loop
 from openhands.automation.telemetry import (
     close_telemetry_http_client,
@@ -41,6 +52,11 @@ from openhands.automation.telemetry import (
 )
 from openhands.automation.telemetry_router import router as telemetry_router
 from openhands.automation.uploads import router as uploads_router
+from openhands.automation.usage_router import (
+    require_service_key,
+    router as usage_router,
+)
+from openhands.automation.utils.timeout import resolve_deployment_timeout_seconds
 from openhands.automation.utils.version import get_sdk_version, get_server_version_info
 from openhands.automation.watchdog import watchdog_loop
 from openhands.automation.webhook_router import router as webhook_router
@@ -126,6 +142,17 @@ async def lifespan(app: FastAPI):
     app.state.engine = engine_result.engine
     app.state.session_factory = create_session_factory(engine_result.engine)
 
+    read_engine_result = await create_read_engine(settings)
+    app.state.read_engine_result = read_engine_result
+    if read_engine_result is None:
+        app.state.read_session_factory = app.state.session_factory
+        logger.info("Read-only database not configured; using primary database")
+    else:
+        app.state.read_session_factory = create_session_factory(
+            read_engine_result.engine
+        )
+        logger.info("Read-only database configured; using separate read engine")
+
     # Set SQLite mode flag for scheduler/dispatcher to use
     set_sqlite_mode(engine_result.is_sqlite)
 
@@ -138,6 +165,12 @@ async def lifespan(app: FastAPI):
     # Start the background scheduler and dispatcher
     shutdown_event = asyncio.Event()
     app.state.shutdown_event = shutdown_event
+    runtime_policy_task = None
+    if settings.uses_runtime_timeout_policy:
+        await refresh_policy(app.state.http_client, settings)
+        runtime_policy_task = asyncio.create_task(
+            runtime_policy_loop(app.state.http_client, settings, shutdown_event)
+        )
 
     # Scheduler: polls automations and creates PENDING runs
     scheduler_task = asyncio.create_task(
@@ -210,6 +243,17 @@ async def lifespan(app: FastAPI):
     app.state.git_sync_task = git_sync_task
     logger.info("Background git sync started")
 
+    # Audit forwarder: sends each automation change to the enterprise Audit
+    # Log. It exits at once in local mode or without a service key.
+    audit_forward_task = asyncio.create_task(
+        audit_forward_loop(
+            app.state.session_factory,
+            app.state.http_client,
+            settings,
+            shutdown_event,
+        )
+    )
+
     # Stream sources: long-lived inbound connections (Slack Socket Mode),
     # one supervised task each. Starts only once an app is configured.
     streams_task = None
@@ -235,7 +279,10 @@ async def lifespan(app: FastAPI):
         ("dispatcher", dispatcher_task),
         ("watchdog", watchdog_task),
         ("git_sync", git_sync_task),
+        ("audit_forwarder", audit_forward_task),
     ]
+    if runtime_policy_task is not None:
+        shutdown_tasks.append(("runtime_policy", runtime_policy_task))
     if streams_task is not None:
         shutdown_tasks.append(("streams", streams_task))
 
@@ -252,6 +299,8 @@ async def lifespan(app: FastAPI):
 
     await app.state.http_client.aclose()
     await close_telemetry_http_client()
+    if app.state.read_engine_result is not None:
+        await app.state.read_engine_result.dispose()
     await app.state.engine_result.dispose()
     logger.info("Automations service shut down")
 
@@ -275,7 +324,7 @@ def _create_app() -> FastAPI:
         description=(
             "Scheduled and event-driven automation execution for OpenHands Cloud"
         ),
-        version="1.25.1",  # x-release-please-version
+        version="2.4.0",  # x-release-please-version
         lifespan=lifespan,
         docs_url=f"{base_path}/docs",
         openapi_url=f"{base_path}/openapi.json",
@@ -307,10 +356,16 @@ app.include_router(preset_router, prefix=_base_path)
 app.include_router(draft_router, prefix=_base_path)
 app.include_router(event_router, prefix=_base_path)
 app.include_router(webhook_router, prefix=_base_path)
+app.include_router(factory_card_options_router, prefix=_base_path)
+app.include_router(factory_metrics_router, prefix=_base_path)
+app.include_router(factory_router, prefix=_base_path)
+app.include_router(service_router, prefix=_base_path)
 app.include_router(telemetry_router, prefix=_base_path)
+app.include_router(usage_router, prefix=_base_path)
 app.include_router(git_sync_router, prefix=_base_path)
 
 app.include_router(kv_router, prefix=_base_path)
+app.include_router(outcome_router, prefix=_base_path)
 app.include_router(router, prefix=_base_path)
 
 
@@ -372,3 +427,21 @@ async def server_info():
             status_code=503,
             content={"error": "openhands-sdk package not found"},
         )
+
+
+class DeploymentTimeouts(BaseModel):
+    default_run_duration: int
+    max_run_duration: int
+
+
+@app.get(
+    f"{_base_path}/v1/service/deployment-timeouts",
+    tags=["Service"],
+    dependencies=[Depends(require_service_key)],
+)
+async def get_deployment_timeouts() -> DeploymentTimeouts:
+    """Report the inherited run times when no Super Admin overrides are set."""
+    return DeploymentTimeouts(
+        default_run_duration=resolve_deployment_timeout_seconds(None),
+        max_run_duration=get_config().sandbox.max_run_duration,
+    )

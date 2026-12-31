@@ -1,16 +1,36 @@
 """Automation timeout policy helpers."""
 
 from openhands.automation.config import get_config
+from openhands.automation.runtime_policy import runtime_policy_applies, runtime_setting
+from openhands.automation.utils.kv import KV_TOKEN_EXPIRATION_HOURS
 
 
 def get_default_automation_timeout_seconds() -> int:
     """Return the configured default run timeout in seconds."""
-    return get_config().sandbox.default_run_duration
+    config = get_config()
+    if not runtime_policy_applies():
+        return config.sandbox.default_run_duration
+    default = runtime_setting(
+        "default_run_duration", config.sandbox.default_run_duration
+    )
+    return min(default, get_max_automation_timeout_seconds())
 
 
 def get_max_automation_timeout_seconds() -> int:
     """Return the configured maximum user-provided run timeout in seconds."""
-    return get_config().sandbox.max_run_duration
+    config = get_config()
+    deployment_max = config.sandbox.max_run_duration
+    if not runtime_policy_applies():
+        return deployment_max
+
+    # The remote policy may tighten the deployment limit. The factory token
+    # also has a configurable lifetime and can expire sooner than the KV token.
+    return min(
+        runtime_setting("max_run_duration", deployment_max),
+        deployment_max,
+        KV_TOKEN_EXPIRATION_HOURS * 60 * 60,
+        config.service.factory_token_ttl_seconds,
+    )
 
 
 def build_automation_timeout_description(*, include_default: bool) -> str:
@@ -19,6 +39,16 @@ def build_automation_timeout_description(*, include_default: bool) -> str:
     Runtime validation and dispatch use the helper functions below so they keep
     reading current config even though Pydantic field descriptions are static.
     """
+    if get_config().service.uses_runtime_timeout_policy:
+        default_copy = (
+            "Omit this field to use the installation default. "
+            if include_default
+            else ""
+        )
+        return (
+            "Maximum execution time in seconds. "
+            f"{default_copy}See GET /v1/capabilities for the current maximum."
+        )
     max_timeout = get_max_automation_timeout_seconds()
     if include_default:
         default_timeout = get_default_automation_timeout_seconds()
@@ -53,12 +83,21 @@ def default_automation_timeout(timeout: int | None) -> int:
     return validated_timeout
 
 
+def resolve_deployment_timeout_seconds(timeout: int | None) -> int:
+    """Resolve a run budget using deployment settings."""
+    sandbox = get_config().sandbox
+    effective_timeout = timeout if timeout is not None else sandbox.default_run_duration
+    return min(effective_timeout, sandbox.max_run_duration)
+
+
 def resolve_automation_timeout_seconds(timeout: int | None) -> int:
     """Return the effective run timeout in seconds.
 
     ``None`` preserves the configured service default, while explicit user values
     are capped by the configured public API limit as a defense in depth.
     """
+    if not runtime_policy_applies():
+        return resolve_deployment_timeout_seconds(timeout)
     effective_timeout = (
         timeout if timeout is not None else get_default_automation_timeout_seconds()
     )

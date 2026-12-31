@@ -4,14 +4,16 @@ The probes and documents an agent or a sandbox script reads before it calls
 anything else: liveness and readiness (with and without the base path), the
 SDK version a preset's `setup.sh` installs, the service and SDK versions, the
 OpenAPI document, and the base path that `AUTOMATION_BASE_URL` sets for every
-other route. None of them needs a key.
+other route. These probes are public. Enterprise uses a separate endpoint
+protected by the service key to read deployment timeouts.
 
 Source: `openhands/automation/app.py`, `openhands/automation/utils/version.py`, `openhands/automation/config.py`
 
 Routes: `GET /health`, `GET /api/automation/health`, `GET /ready`,
 `GET /api/automation/ready`, `GET /sdk-version`, `GET /api/automation/sdk-version`,
 `GET /server_info`, `GET /api/automation/server_info`,
-`GET /api/automation/openapi.json`
+`GET /api/automation/openapi.json`,
+`GET /api/automation/v1/service/deployment-timeouts`
 
 ## Sub-features
 
@@ -19,6 +21,7 @@ Routes: `GET /health`, `GET /api/automation/health`, `GET /ready`,
 - `F01.ready`: `GET /ready` and its base-path twin answer 200 `{"status":"ready"}` once the database is reachable.
 - `F01.sdk-version`: `GET /sdk-version` (and its base-path twin) answers the installed `openhands-sdk` version without a key; preset runs install exactly this version.
 - `F01.server-info`: `GET /server_info` reports `package_version` and an `sdk_version` equal to `/sdk-version`.
+- `F01.deployment-timeouts`: Enterprise reads the configured default and maximum in seconds using `X-Service-API-Key`. The inherited default is capped at the deployment maximum.
 - `F01.openapi`: `GET /api/automation/openapi.json` serves the OpenAPI document (title `OpenHands Automations Service`); there is none at `/openapi.json`.
 - `F01.router-order`: fixed `/v1/<word>` routes (`capabilities`, `uploads`, `webhooks`, `kv`) reach their own routers instead of failing UUID validation on `/v1/{automation_id}`.
 - `F01.base-path`: a path in `AUTOMATION_BASE_URL` moves every API route under `<path>/api/automation`; the bare probes stay at the root.
@@ -62,6 +65,15 @@ Preconditions:
   ```sh
   control-automation api GET /server_info --auth none --expect 200 --check package_version matches '^[0-9]+\.' --check sdk_version eq "$SDK" --save F01.server-info/root
   control-automation api GET /api/automation/server_info --auth none --expect 200 --check sdk_version eq "$SDK"
+  ```
+- **Deployment timeouts (`F01.deployment-timeouts`).** Configure synthetic
+  deployment values and a service key, check the inherited values and restore
+  the baseline.
+  ```sh
+  control-automation restart --service automation --env AUTOMATION_SERVICE_KEY=qa-service-key --env AUTOMATION_DEFAULT_RUN_DURATION=1200 --env AUTOMATION_MAX_RUN_DURATION=1500
+  control-automation api GET /v1/service/deployment-timeouts --auth none --expect 401
+  control-automation api GET /v1/service/deployment-timeouts --auth none --header 'X-Service-API-Key: qa-service-key' --expect 200 --check default_run_duration eq 1200 --check max_run_duration eq 1500
+  control-automation restart --service automation --reset-env
   ```
 - **OpenAPI document (`F01.openapi`).** Served under the base path only.
   ```sh

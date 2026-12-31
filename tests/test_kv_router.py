@@ -188,6 +188,37 @@ class TestKVTokenAuth:
 
         result = verify_kv_token(TEST_KV_SECRET, token)
         assert result.automation_id == TEST_AUTOMATION_ID
+        assert result.run_id == TEST_RUN_ID
+        assert result.scope is None
+
+    def test_token_without_run_id_remains_valid(self):
+        """Legacy KV tokens without run scope can still access KV state."""
+        from openhands.automation.utils.kv import create_kv_token, verify_kv_token
+
+        token = create_kv_token(
+            secret=TEST_KV_SECRET,
+            automation_id=TEST_AUTOMATION_ID,
+        )
+
+        result = verify_kv_token(TEST_KV_SECRET, token)
+        assert result.automation_id == TEST_AUTOMATION_ID
+        assert result.run_id is None
+
+    def test_scoped_token_verifies_scope(self):
+        """Scoped tokens preserve their scope claim."""
+        from openhands.automation.utils.kv import create_kv_token, verify_kv_token
+
+        token = create_kv_token(
+            secret=TEST_KV_SECRET,
+            automation_id=TEST_AUTOMATION_ID,
+            run_id=TEST_RUN_ID,
+            scope="outcomes",
+        )
+
+        result = verify_kv_token(TEST_KV_SECRET, token)
+        assert result.automation_id == TEST_AUTOMATION_ID
+        assert result.run_id == TEST_RUN_ID
+        assert result.scope == "outcomes"
 
     def test_invalid_token_raises_error(self):
         """Invalid token raises KVTokenError."""
@@ -287,6 +318,16 @@ class TestGetValue:
         assert data["key"] == "config"
         assert data["path"] == "database.host"
         assert data["value"] == "localhost"
+
+    async def test_get_value_with_malformed_path_is_400(self, kv_client, async_session):
+        """An unclosed bracket is a client error, as on PATCH (not a 500)."""
+        await create_test_state(async_session, TEST_AUTOMATION_ID, {"cfg": {"a": 1}})
+        await async_session.commit()
+
+        response = await kv_client.get("/api/automation/v1/kv/cfg?path=a[b")
+
+        assert response.status_code == 400
+        assert response.json()["detail"].startswith("invalid_path: ")
 
     async def test_get_value_with_meta(self, kv_client, async_session):
         """Get with meta=true returns timestamps."""
@@ -407,6 +448,23 @@ class TestPatchValue:
         data = response.json()
         assert data["path"] == "database.host"
         assert data["value"] == "new"
+
+    @pytest.mark.parametrize("path", ["", ".", "a[b"])
+    async def test_patch_empty_or_malformed_path_is_400(
+        self, kv_client, async_session, path
+    ):
+        """A path naming no field or with bad syntax is 400 and changes nothing."""
+        await create_test_state(async_session, TEST_AUTOMATION_ID, {"cfg": {"a": 1}})
+        await async_session.commit()
+
+        response = await kv_client.patch(
+            "/api/automation/v1/kv/cfg", json={"path": path, "value": 2}
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"].startswith("invalid_path: ")
+        response = await kv_client.get("/api/automation/v1/kv/cfg")
+        assert response.json()["value"] == {"a": 1}
 
     async def test_patch_not_found(self, kv_client):
         """Patch returns 404 for non-existent key."""
@@ -936,3 +994,63 @@ class TestIfVersionOnIndividualEndpoints:
         resp = await kv_client.delete("/api/automation/v1/kv/foo?if_version=3")
         assert resp.status_code == 200
         assert resp.json()["deleted"] is True
+
+
+class TestKVSecretRotation:
+    OLD_SECRET = "previous-kv-secret-for-testing-only"
+
+    @pytest.fixture
+    def fallbacks(self, monkeypatch):
+        from openhands.automation.config import clear_config_cache
+
+        monkeypatch.setenv("AUTOMATION_KV_SECRET_FALLBACKS", self.OLD_SECRET)
+        clear_config_cache()
+        yield
+        clear_config_cache()
+
+    async def test_run_token_signed_before_rotation(
+        self, kv_client, fallbacks, monkeypatch
+    ):
+        from openhands.automation.kv_router import _try_resolve_user
+        from openhands.automation.utils.kv import create_kv_token
+
+        monkeypatch.setitem(app.dependency_overrides, _try_resolve_user, lambda: None)
+        monkeypatch.delitem(app.dependency_overrides, get_kv_auth_context)
+        token = create_kv_token(self.OLD_SECRET, TEST_AUTOMATION_ID, TEST_RUN_ID)
+        response = await kv_client.put(
+            "/api/automation/v1/kv/config",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"mode": "new"},
+        )
+        assert response.status_code == 201
+
+    async def test_row_under_old_secret_reads_with_fallback(
+        self, kv_client, async_session, fallbacks
+    ):
+        await create_test_state(
+            async_session,
+            TEST_AUTOMATION_ID,
+            {"config": {"mode": "old"}},
+            secret=self.OLD_SECRET,
+        )
+        await async_session.commit()
+
+        response = await kv_client.get("/api/automation/v1/kv/config")
+
+        assert response.status_code == 200
+        assert response.json()["value"] == {"mode": "old"}
+
+    async def test_row_under_old_secret_fails_without_fallback(
+        self, kv_client, async_session
+    ):
+        await create_test_state(
+            async_session,
+            TEST_AUTOMATION_ID,
+            {"config": {"mode": "old"}},
+            secret=self.OLD_SECRET,
+        )
+        await async_session.commit()
+
+        response = await kv_client.get("/api/automation/v1/kv/config")
+
+        assert response.status_code == 500

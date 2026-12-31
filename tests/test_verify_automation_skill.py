@@ -603,6 +603,14 @@ def test_map_check_rejects_unknown_flags(family, capsys):
     assert "--no-such-flag" in out
 
 
+def test_map_check_rejects_unknown_check_ops(family, capsys):
+    """A bad OP only fails when the bullet runs, so check catches it first."""
+    family(FAMILY.replace("--check status eq ok", "--check status type object"))
+    code, out = _run(capsys, "map", "check", "--file", "F98", "--no-routes")
+    assert code == 1
+    assert "--check status type: unknown OP" in out
+
+
 def test_committed_feature_map_is_structurally_valid(capsys):
     """Headings, IDs, index counts and every recipe command parse."""
     code, out = _run(capsys, "map", "check", "--no-routes")

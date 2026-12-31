@@ -11,6 +11,9 @@ Scheduled and event-driven automation execution for OpenHands Cloud. This servic
 - **API Key Management**: Per-user API keys for secure automation access
 - **Run History**: Track automation runs with status and results
 
+For a direct callback example, see [Teams outgoing webhooks](docs/teams-webhooks.md),
+including source admission, API setup and acknowledgement behavior.
+
 ## Repository boundaries
 
 The Automation Service owns automation definitions, cron scheduling, webhooks, run history, dispatch, and sandbox lifecycle orchestration. It manages when work runs; the Agent Server and [`OpenHands/software-agent-sdk`](https://github.com/OpenHands/software-agent-sdk) execute the agent conversations and own agent/tool behavior, workspaces, events, and API endpoints.
@@ -22,7 +25,8 @@ The Automation Service owns automation definitions, cron scheduling, webhooks, r
 ### Prerequisites
 
 - Python 3.12+
-- [uv](https://github.com/astral-sh/uv) for dependency management
+- [uv](https://github.com/astral-sh/uv) >= 0.9.25 for dependency management
+  (required for the seven-day cutoff and named first-party exemptions)
 - PostgreSQL (or use testcontainers for testing)
 
 ### Setup

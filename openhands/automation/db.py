@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from openhands.automation.config import ServiceSettings, get_config
+from openhands.automation.utils.change_events import bind_request, register_audit_hook
 
 
 logger = logging.getLogger("automation.db")
@@ -148,6 +149,7 @@ async def create_engine(settings: ServiceSettings | None = None) -> EngineResult
         # PostgreSQL URL provided directly
         engine = create_async_engine(
             settings.db_url,
+            hide_parameters=True,
             pool_size=settings.db_pool_size,
             max_overflow=settings.db_max_overflow,
             pool_recycle=settings.db_pool_recycle,
@@ -170,6 +172,7 @@ async def create_engine(settings: ServiceSettings | None = None) -> EngineResult
     )
     engine = create_async_engine(
         url,
+        hide_parameters=True,
         connect_args=_build_asyncpg_connect_args(settings.db_ssl_mode),
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
@@ -197,6 +200,7 @@ def _create_sqlite_engine(db_url: str) -> EngineResult:
 
     engine = create_async_engine(
         db_url,
+        hide_parameters=True,
         # SQLite-specific settings
         connect_args={
             "check_same_thread": False,
@@ -246,6 +250,7 @@ async def _create_gcp_engine(settings: ServiceSettings) -> EngineResult:
 
     engine = create_async_engine(
         "postgresql+asyncpg://",
+        hide_parameters=True,
         async_creator=getconn,
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_max_overflow,
@@ -257,10 +262,32 @@ async def _create_gcp_engine(settings: ServiceSettings) -> EngineResult:
     return EngineResult(engine=engine, connector=connector)
 
 
+async def create_read_engine(
+    settings: ServiceSettings | None = None,
+) -> EngineResult | None:
+    """Create the optional read-only database engine.
+
+    Returns None when no separate read database target is configured. Callers can
+    then use the primary session factory, preserving the current single-database
+    behavior for local/self-hosted deployments and environments that have not
+    opted into a read replica.
+    """
+    if settings is None:
+        settings = get_config().service
+
+    if not settings.read_database_configured:
+        return None
+
+    return await create_engine(settings.read_database_settings())
+
+
 def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
     """Create a session factory for the given engine."""
     return async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
+
+# Every ORM session records changes to automations (utils/change_events.py).
+register_audit_hook()
 
 # Module-level flag set after engine creation to indicate SQLite usage.
 # Used by scheduler/dispatcher to skip PostgreSQL-specific features like
@@ -299,9 +326,38 @@ async def get_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
         request.app.state.session_factory
     )
     async with session_factory() as session:
+        # The audit hook takes its actor from the request's authenticated user.
+        bind_request(session, request)
         try:
             yield session
             await session.commit()
         except Exception:
             await session.rollback()
             raise
+
+
+def get_read_session_factory(
+    request: Request,
+) -> async_sessionmaker[AsyncSession]:
+    """Return the read-replica session factory, falling back to primary."""
+    return getattr(
+        request.app.state,
+        "read_session_factory",
+        request.app.state.session_factory,
+    )
+
+
+async def get_read_session(request: Request) -> AsyncGenerator[AsyncSession, None]:
+    """Yield a session for heavy read-only queries.
+
+    Deployments can configure a separate read replica. When they do not, or when
+    tests construct app.state without the optional read factory, this falls back
+    to the original primary database session factory. The dependency never
+    commits; it rolls back to close the implicit transaction.
+    """
+    session_factory = get_read_session_factory(request)
+    async with session_factory() as session:
+        try:
+            yield session
+        finally:
+            await session.rollback()
