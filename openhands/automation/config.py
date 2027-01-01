@@ -618,8 +618,10 @@ class ServiceSettings(BaseSettings):
             for terminal runs older than this (default: 604800 — 7 days).
             A run the watchdog itself terminalizes has its workspace removed
             right then, so this is the backstop for the ones it never sees:
-            runs completed by callback, cancelled runs, and crashes. Set it to
-            0 to disable the sweep.
+            runs completed by callback, cancelled runs, and crashes. The sweep
+            also deletes the run's conversation from the agent server. A
+            conversation used within this period is kept with its workspace.
+            Set it to 0 to disable the sweep.
 
         # Sandbox cleanup (cloud mode only)
         AUTOMATION_SANDBOX_CLEANUP_DELAY_SECONDS: Seconds after a run ends before
