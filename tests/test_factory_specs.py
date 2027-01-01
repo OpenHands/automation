@@ -1219,6 +1219,82 @@ async def test_install_factory_spec_registers_ratio_metric_cards(
             },
             "display": {"format": "percent", "precision": 1},
         },
+        {
+            "id": "hits-per-lookup",
+            "type": "metric",
+            "title": "Hits per lookup",
+            "query": {
+                "operation": "ratio",
+                "numerator": {
+                    "key": "llm_cache_hits",
+                    "stream_name": "code-review",
+                    "operation": "sum",
+                },
+                "denominator": {
+                    "key": "llm_cache_lookups",
+                    "stream_name": "code-review",
+                    "operation": "sum",
+                },
+            },
+            "display": {"format": "number", "unit": "hits", "precision": 2},
+        },
+        {
+            "id": "cost-per-lookup",
+            "type": "metric",
+            "title": "Cost per lookup",
+            "query": {
+                "operation": "ratio",
+                "numerator": {
+                    "key": "llm_cache_hits",
+                    "stream_name": "code-review",
+                    "operation": "sum",
+                },
+                "denominator": {
+                    "key": "llm_cache_lookups",
+                    "stream_name": "code-review",
+                    "operation": "sum",
+                },
+            },
+            "display": {"format": "currency", "currency": "USD", "precision": 2},
+        },
+        {
+            "id": "seconds-per-lookup",
+            "type": "metric",
+            "title": "Time per lookup",
+            "query": {
+                "operation": "ratio",
+                "numerator": {
+                    "key": "llm_cache_hits",
+                    "stream_name": "code-review",
+                    "operation": "sum",
+                },
+                "denominator": {
+                    "key": "llm_cache_lookups",
+                    "stream_name": "code-review",
+                    "operation": "sum",
+                },
+            },
+            "display": {"format": "duration"},
+        },
+        {
+            "id": "default-format-ratio",
+            "type": "metric",
+            "title": "Default format ratio",
+            "query": {
+                "operation": "ratio",
+                "numerator": {
+                    "key": "llm_cache_hits",
+                    "stream_name": "code-review",
+                    "operation": "sum",
+                },
+                "denominator": {
+                    "key": "llm_cache_lookups",
+                    "stream_name": "code-review",
+                    "operation": "sum",
+                },
+            },
+            "display": {"precision": 1},
+        },
     ]
     factory = _write_factory_plugin(
         repo,
@@ -1379,9 +1455,9 @@ async def test_preflight_factory_spec_rejects_metric_unknown_stream(tmp_path):
         ),
         pytest.param(
             {
-                "id": "bad-display",
+                "id": "unknown-format",
                 "type": "metric",
-                "title": "Bad display",
+                "title": "Unknown format",
                 "query": {
                     "operation": "ratio",
                     "numerator": {
@@ -1395,10 +1471,10 @@ async def test_preflight_factory_spec_rejects_metric_unknown_stream(tmp_path):
                         "operation": "count",
                     },
                 },
-                "display": {"format": "number"},
+                "display": {"format": "ratio"},
             },
-            "metric_card_display_unsupported",
-            id="non-percent-display",
+            "factory_manifest_invalid",
+            id="unknown-display-format",
         ),
         pytest.param(
             {

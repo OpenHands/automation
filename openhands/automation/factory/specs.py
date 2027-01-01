@@ -1145,21 +1145,6 @@ def _factory_metrics_reference_errors(
                         ),
                     )
                 )
-            if card.display is not None and card.display.format not in (
-                None,
-                "percent",
-            ):
-                errors.append(
-                    FactorySpecPreflightError(
-                        code="metric_card_display_unsupported",
-                        location=f"factory.metrics.cards.{index}.display.format",
-                        message=(
-                            f"Metric card `{card.id}` is invalid: ratio "
-                            "queries must use percent display format."
-                        ),
-                        hint="Set display.format to `percent` or omit it.",
-                    )
-                )
             continue
         query = card.query
         definition = referenced_definition(card.id, query, location)
