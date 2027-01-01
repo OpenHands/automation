@@ -1697,7 +1697,13 @@ class FactoryMetricCardDisplay(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     format: Literal["number", "currency", "percent", "duration"] | None = Field(
-        default=None, exclude_if=_is_none
+        default=None,
+        exclude_if=_is_none,
+        description=(
+            "A ratio card shows `percent` when no format is set. Use `percent` "
+            "only when the numerator is part of the denominator; for an average "
+            "use `number`, `currency` or `duration`."
+        ),
     )
     unit: str | None = Field(
         default=None, min_length=1, max_length=40, exclude_if=_is_none
