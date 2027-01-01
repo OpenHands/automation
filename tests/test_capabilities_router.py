@@ -185,6 +185,7 @@ class TestGetCapabilities:
             "issues.*",
             "pull_request.*",
             "pull_request_review.*",
+            "pull_request_review_comment.*",
             "push",
             "release.*",
             "status",
@@ -255,6 +256,12 @@ class TestGetCapabilities:
         assert "pull_request.merged" not in github
         assert github["pull_request.*"]["kind"] == "pattern"
         assert github["pull_request.opened"]["kind"] == "event"
+        assert github["pull_request_review_comment.created"] == {
+            "key": "pull_request_review_comment.created",
+            "label": "Pull request inline comment added",
+            "group": "Comments",
+            "kind": "event",
+        }
 
     async def test_advertises_the_configured_timeout_ceiling(
         self, async_client, ready_deployment, monkeypatch
@@ -518,9 +525,12 @@ class TestValidateDraft:
         ("event_pattern", "expected_errors"),
         [
             pytest.param(
-                "pull_request_review_comment.created",
+                "pull_request_review_thread.resolved",
                 [("trigger.on", "event_type_not_delivered")],
                 id="type-the-deployment-cannot-parse",
+            ),
+            pytest.param(
+                "pull_request_review_comment.created", [], id="inline-pr-comment"
             ),
             pytest.param("pull_request.*", [], id="wildcard-over-supported-types"),
             pytest.param("workflow_run.completed", [], id="workflow-run-completed"),

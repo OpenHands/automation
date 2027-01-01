@@ -118,6 +118,25 @@ def _first(payload: dict[str, Any], paths: tuple[str, ...]) -> Any:
     return _first_hit(payload, paths)[0]
 
 
+def _comment_location(payload: dict[str, Any]) -> str | None:
+    """Where in the diff an inline comment sits, or None for any other comment."""
+    path = _first(payload, ("comment.path",))
+    if not isinstance(path, str):
+        return None
+    side = _first(payload, ("comment.side",))
+    suffix = " before the change" if side == "LEFT" else ""
+    # GitHub drops `line` once the thread is outdated; the original one remains.
+    for prefix, label in (("", ""), ("original_", "original ")):
+        end = _first(payload, (f"comment.{prefix}line",))
+        if not isinstance(end, int):
+            continue
+        start = _first(payload, (f"comment.{prefix}start_line",))
+        if isinstance(start, int) and start != end:
+            return f"`{path}`, {label}lines {start}-{end}{suffix}"
+        return f"`{path}`, {label}line {end}{suffix}"
+    return f"`{path}`"
+
+
 def _render_message(
     source: str,
     event_key: str,
@@ -144,6 +163,8 @@ def _render_message(
         header = f"{who} {what} {repo}"
     else:
         header = f"{who} sent a new `{source}` message (`{event_key}`)"
+    if body_path == "comment.body" and (location := _comment_location(payload)):
+        header += f" ({location})"
 
     parts = [f"{header}:", "", body]
     if url:

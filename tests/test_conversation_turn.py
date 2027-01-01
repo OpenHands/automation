@@ -354,3 +354,35 @@ def test_a_comment_still_reads_as_a_comment():
     assert "what about the tests?" in turn
     # The link survives now that the schema keeps html_url.
     assert "https://github.com/org/repo/issues/5#issuecomment-1" in turn
+
+
+@pytest.mark.parametrize(
+    ("position", "location"),
+    [
+        ({"line": 12, "side": "RIGHT"}, "`src/app.py`, line 12"),
+        ({"start_line": 10, "line": 12}, "`src/app.py`, lines 10-12"),
+        ({"line": 12, "side": "LEFT"}, "`src/app.py`, line 12 before the change"),
+        ({"line": None, "original_line": 9}, "`src/app.py`, original line 9"),
+        ({"line": None}, "`src/app.py`"),
+    ],
+)
+def test_an_inline_comment_says_where_it_is(position, location):
+    """The turn is all the agent sees, so it has to carry the file and line."""
+    turn = compose_turn(
+        "github",
+        "pull_request_review_comment.created",
+        {
+            "repository": {"full_name": "org/repo"},
+            "pull_request": {"number": 5},
+            "comment": {
+                "body": "handle the empty case",
+                "user": {"login": "alice"},
+                "path": "src/app.py",
+                **position,
+            },
+        },
+    )
+
+    assert turn == (
+        f"@alice commented on org/repo#5 ({location}):\n\nhandle the empty case"
+    )

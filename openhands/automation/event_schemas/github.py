@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from pydantic import BaseModel, computed_field
+from pydantic import BaseModel, computed_field, field_validator
 
 from openhands.automation.event_schemas import WebhookEvent
 
@@ -243,6 +243,64 @@ class Comment(BaseModel):
     html_url: str | None = None
 
     model_config = {"extra": "ignore"}
+
+
+# The parsed event reaches the run in one environment variable, which Linux
+# limits to 128 KB. GitHub sends the hunk from its header down to the commented
+# line, so a comment deep in a new file can exceed that on its own.
+MAX_DIFF_HUNK_CHARS = 10_000
+
+
+class ReviewComment(Comment):
+    """An inline comment on a pull request's diff."""
+
+    path: str
+    # The current position. GitHub sends null for a comment on a whole file and
+    # for a reply in an outdated thread, where only `original_line` is set.
+    line: int | None = None
+    start_line: int | None = None  # First line of a multi-line comment
+    side: str | None = None  # "LEFT" (before the change) or "RIGHT" (after it)
+    start_side: str | None = None
+    original_line: int | None = None
+    original_start_line: int | None = None
+    subject_type: str | None = None  # "line" or "file"
+    diff_hunk: str | None = None
+    commit_id: str | None = None
+    original_commit_id: str | None = None
+    pull_request_review_id: int | None = None
+    in_reply_to_id: int | None = None
+
+    @field_validator("diff_hunk")
+    @classmethod
+    def keep_end_of_diff_hunk(cls, value: str | None) -> str | None:
+        """Bound the hunk, keeping the end: the commented line is its last."""
+        return value[-MAX_DIFF_HUNK_CHARS:] if value else value
+
+
+class PullRequestReviewCommentPayload(GitHubEvent):
+    """
+    GitHub pull_request_review_comment event.
+
+    Triggered when an inline comment on a pull request's diff is created,
+    edited, or deleted. A comment in the pull request's conversation is an
+    issue_comment event instead.
+
+    Event keys:
+    - pull_request_review_comment.created
+    - pull_request_review_comment.edited
+    - pull_request_review_comment.deleted
+
+    Common JMESPath filters:
+    - icontains(comment.body, '@openhands-resolver')
+    - glob(comment.path, 'src/*')
+    - pull_request.base.ref == 'main'
+    """
+
+    _event_type: ClassVar[str] = "pull_request_review_comment"
+
+    action: str
+    comment: ReviewComment
+    pull_request: PullRequest
 
 
 class IssueCommentPayload(GitHubEvent):
@@ -545,6 +603,7 @@ class StatusPayload(GitHubEvent):
 GITHUB_PAYLOAD_CLASSES: dict[str, type[GitHubEvent]] = {
     "pull_request": PullRequestPayload,
     "pull_request_review": PullRequestReviewPayload,
+    "pull_request_review_comment": PullRequestReviewCommentPayload,
     "issues": IssuesPayload,
     "issue_comment": IssueCommentPayload,
     "push": PushPayload,
@@ -573,7 +632,12 @@ GITHUB_DETECTION_RULES: list[tuple[str, str]] = [
         "pull_request_review",
         "contains(keys(@), 'pull_request') && contains(keys(@), 'review')",
     ),
-    # PR: has pull_request (but not review, checked above)
+    # Inline PR comment: has both pull_request AND comment keys
+    (
+        "pull_request_review_comment",
+        "contains(keys(@), 'pull_request') && contains(keys(@), 'comment')",
+    ),
+    # PR: has pull_request (but not review or comment, checked above)
     ("pull_request", "contains(keys(@), 'pull_request')"),
     # Issue comment: has both issue AND comment keys
     ("issue_comment", "contains(keys(@), 'issue') && contains(keys(@), 'comment')"),
