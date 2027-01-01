@@ -1706,6 +1706,15 @@ class FactoryMetricCardDisplay(BaseModel):
     currency: str | None = Field(
         default=None, min_length=3, max_length=3, exclude_if=_is_none
     )
+    notation: Literal["compact", "standard"] | None = Field(
+        default=None,
+        exclude_if=_is_none,
+        description=(
+            "compact writes 12.9k or 787.5M, standard writes every digit. "
+            "Left out, the Canvas picks by the size of the number. On a table "
+            "card it is the default for a numeric cell."
+        ),
+    )
     footnote: str | None = Field(
         default=None, min_length=1, max_length=120, exclude_if=_is_none
     )

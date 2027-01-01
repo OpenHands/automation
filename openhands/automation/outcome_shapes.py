@@ -36,6 +36,10 @@ _CELL_KEYS = {"v", "f", "href"}
 _UNSAFE_HREF = re.compile(r"[\s\x00-\x1f\x7f\\]")
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
 class TableColumnConstraints(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -50,6 +54,23 @@ class TableColumnConstraints(BaseModel):
     )
 
 
+class TableColumnDisplay(BaseModel):
+    """How a numeric cell is written. A field left out falls back to the card."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    format: Literal["number", "currency", "percent", "duration"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+    precision: int | None = Field(default=None, ge=0, le=6, exclude_if=_is_none)
+    currency: str | None = Field(
+        default=None, min_length=3, max_length=3, exclude_if=_is_none
+    )
+    notation: Literal["compact", "standard"] | None = Field(
+        default=None, exclude_if=_is_none
+    )
+
+
 class TableColumn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -57,6 +78,15 @@ class TableColumn(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=100)
     type: TableColumnType
     constraints: TableColumnConstraints = Field(default_factory=TableColumnConstraints)
+    display: TableColumnDisplay | None = Field(default=None, exclude_if=_is_none)
+
+    @model_validator(mode="after")
+    def check_display(self) -> "TableColumn":
+        if self.display is not None and self.type not in ("number", "integer"):
+            raise ValueError(
+                f"Column {self.name!r}: display applies only to a number or integer"
+            )
+        return self
 
     @model_validator(mode="after")
     def check_enum(self) -> "TableColumn":

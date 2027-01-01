@@ -3237,6 +3237,7 @@ def test_a_declaration_keeps_the_card_fields_it_accepts(extra):
         pytest.param({"link": "/x"}, id="link-string"),
         pytest.param({"display": {"footnote": ""}}, id="empty-footnote"),
         pytest.param({"display": {"count_units": "ticks"}}, id="unknown-display"),
+        pytest.param({"display": {"notation": "short"}}, id="unknown-notation"),
         pytest.param({"default_view": {"chart": "area"}}, id="unknown-chart"),
         pytest.param({"default_view": {"headline": "latest"}}, id="unknown-headline"),
     ],
@@ -3252,6 +3253,13 @@ def test_a_card_display_takes_a_footnote_and_a_count_unit():
     assert display.model_dump() == {"footnote": "median", "count_unit": "ticks"}
     with pytest.raises(ValidationError):
         FactoryMetricCardDisplay(count_unit="")
+
+
+@pytest.mark.parametrize("notation", ["compact", "standard"])
+def test_a_card_display_takes_a_notation(notation):
+    display = FactoryMetricCardDisplay(notation=notation)
+
+    assert display.model_dump() == {"notation": notation}
 
 
 def test_a_card_view_takes_every_chart_and_headline_the_canvas_draws():
