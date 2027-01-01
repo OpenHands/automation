@@ -108,6 +108,11 @@ def column(**changes):
         key_with(columns=[column(constraints={"enum": ["a" * 101]})]),
         key_with(columns=[column(constraints={"unique": True})]),
         key_with(columns=[column(format="uri")]),
+        key_with(columns=[column(display={"notation": "compact"})]),
+        key_with(columns=[column(type="number", display={"notation": "short"})]),
+        key_with(columns=[column(type="number", display={"precision": 7})]),
+        key_with(columns=[column(type="number", display={"currency": "USDX"})]),
+        key_with(columns=[column(type="number", display={"unit": "tok"})]),
     ],
     ids=lambda definition: str(
         {k: v for k, v in definition.items() if k != "columns"}
@@ -145,6 +150,28 @@ async def test_the_key_route_returns_the_declared_contract(async_client, factory
         "required": True,
         "enum": ["open", "merged", "stale"],
     }
+
+
+async def test_a_numeric_column_declares_how_its_cells_are_written(
+    async_client, factory
+):
+    display = {"format": "currency", "currency": "USD", "notation": "standard"}
+    definition = key_with(
+        columns=[
+            column(name="tokens", type="integer", display={"notation": "compact"}),
+            column(name="cost", type="number", display=display),
+        ]
+    )
+    put = await async_client.put(
+        f"{FACTORIES}/{factory}/outcome-keys/usage", json=definition
+    )
+    assert put.status_code == 200, put.text
+
+    keys = (await async_client.get(f"{FACTORIES}/{factory}/outcome-keys")).json()
+    tokens, cost = keys["usage"]["columns"]
+    assert tokens["display"] == {"notation": "compact"}
+    assert cost["display"] == display
+    assert "display" not in keys["open_prs"]["columns"][0]
 
 
 async def test_a_valid_table_is_stored_and_listed(

@@ -6,6 +6,17 @@
         "constraints": {
           "$ref": "#/$defs/TableColumnConstraints"
         },
+        "display": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TableColumnDisplay"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "name": {
           "maxLength": 40,
           "minLength": 1,
@@ -51,6 +62,70 @@
         "required": {
           "default": false,
           "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "TableColumnDisplay": {
+      "additionalProperties": false,
+      "properties": {
+        "currency": {
+          "anyOf": [
+            {
+              "maxLength": 3,
+              "minLength": 3,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "format": {
+          "anyOf": [
+            {
+              "enum": [
+                "number",
+                "currency",
+                "percent",
+                "duration"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "notation": {
+          "anyOf": [
+            {
+              "enum": [
+                "compact",
+                "standard"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "precision": {
+          "anyOf": [
+            {
+              "maximum": 6,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "type": "object"
