@@ -112,7 +112,9 @@ def _log_rejection(source: str, org_id: uuid.UUID, reason: str) -> None:
 router = APIRouter(prefix="/v1/events", tags=["events"])
 
 # Sources whose forwarder cannot tell an event's organization from the event
-# itself, so it delivers to every org with an automation on the source.
+# itself, so it always delivers to every org with an automation on the source.
+# A forwarder can ask for the same list on any other built-in source with
+# `include_org_ids`.
 FAN_OUT_SOURCES = frozenset({"jira_dc"})
 
 
@@ -140,6 +142,7 @@ def _resolve_verifier(config: WebhookConfig, source: str) -> WebhookVerifier:
 async def requested_event_types(
     source: str,
     request: Request,
+    include_org_ids: bool = False,
     session: AsyncSession = Depends(get_session, scope="function"),
 ) -> RequestedEventTypesResponse:
     """Return event types currently requested by enabled automations.
@@ -147,6 +150,10 @@ async def requested_event_types(
     This endpoint is intended for trusted webhook forwarders. Built-in sources
     authenticate with the same shared webhook secret used for event delivery.
     The signature is computed over the UTF-8 source string.
+
+    `include_org_ids` also returns the organizations with an enabled automation
+    on the source, for a forwarder that delivers each event to all of them
+    instead of resolving one organization itself.
     """
     config = await get_webhook_config(source, uuid.UUID(int=0), session)
     if not config or not config.is_builtin:
@@ -189,7 +196,7 @@ async def requested_event_types(
         ],
         org_ids=(
             await get_event_automation_org_ids(source, session)
-            if source in FAN_OUT_SOURCES
+            if include_org_ids or source in FAN_OUT_SOURCES
             else None
         ),
     )

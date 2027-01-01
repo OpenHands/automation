@@ -1105,7 +1105,8 @@ class RequestedEventTypesResponse(BaseModel):
     event_types: list[str]
     event_detection_rules: list[EventDetectionRule] = Field(default_factory=list)
     # Organizations with an enabled automation on the source, for forwarders
-    # that fan an event out to them. None for sources routed to a single org.
+    # that fan an event out to them. None unless the source always fans out or
+    # the forwarder asked for them.
     org_ids: list[str] | None = None
 
 

@@ -378,6 +378,56 @@ async def test_requested_azure_devops_event_types_are_the_installed_hooks(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["github", "bitbucket_data_center", "azure_devops"])
+async def test_requested_event_types_name_orgs_when_the_forwarder_asks(
+    source: str,
+    async_client: AsyncClient,
+    async_session,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_authenticated_user,
+):
+    """A forwarder that fans a Git source out can ask which orgs to deliver to."""
+    monkeypatch.setenv("AUTOMATION_WEBHOOK_SECRET", "test-secret")
+    org, other_org, jira_org, disabled_org = (uuid.uuid4() for _ in range(4))
+
+    def automation(org_id: uuid.UUID, on: str, enabled: bool = True) -> Automation:
+        return Automation(
+            id=uuid.uuid4(),
+            user_id=mock_authenticated_user.user_id,
+            org_id=org_id,
+            name=f"{on} automation",
+            tarball_path="oh-internal://uploads/test.tar.gz",
+            entrypoint="python main.py",
+            enabled=enabled,
+            trigger={"type": "event", "source": on, "on": "*"},
+        )
+
+    async_session.add_all(
+        [
+            automation(org, source),
+            automation(org, source),
+            automation(other_org, source),
+            automation(jira_org, "jira_dc"),
+            automation(disabled_org, source, enabled=False),
+        ]
+    )
+    await async_session.commit()
+    url = f"/api/automation/v1/events/{source}/requested-types"
+    headers = {"X-Hub-Signature-256": sign_text(source, "test-secret")}
+
+    asked = await async_client.get(
+        url, params={"include_org_ids": "true"}, headers=headers
+    )
+    not_asked = await async_client.get(url, headers=headers)
+
+    assert asked.status_code == 200
+    assert asked.json()["org_ids"] == sorted([str(org), str(other_org)])
+    assert not_asked.status_code == 200
+    assert not_asked.json()["org_ids"] is None
+    assert asked.json()["event_types"] == not_asked.json()["event_types"]
+
+
+@pytest.mark.asyncio
 async def test_requested_jira_dc_event_types_name_orgs_with_automations(
     async_client: AsyncClient,
     async_session,
