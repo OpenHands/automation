@@ -1,7 +1,7 @@
 """Schemas for automation outcome submissions."""
 
 import uuid
-from typing import Any
+from typing import Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
@@ -15,24 +15,11 @@ from openhands.automation.outcome_values import (
 from openhands.automation.utils.time import UtcDatetime
 
 
-class TypedOutcomeValue(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    key: str = Field(..., min_length=1, max_length=100)
-    value_type: OutcomeValueType = Field(alias="type")
-    value: Any
-
-
-class SubmitOutcomeRequest(BaseModel):
-    """Exactly one of a flat payload or pre-typed facts."""
+class OutcomeMetadata(BaseModel):
+    """Fields that can apply to the whole submission or to individual facts."""
 
     model_config = ConfigDict(extra="forbid")
 
-    payload: dict[str, Any] | None = None
-    values: list[TypedOutcomeValue] | None = None
-    run_id: uuid.UUID | None = None
-    # These four apply to every fact in the submission. Each key accepts the
-    # ones that fit how it is reported.
     period: str | None = Field(
         default=None,
         description=(
@@ -66,16 +53,56 @@ class SubmitOutcomeRequest(BaseModel):
     )
 
     @model_validator(mode="after")
+    def validate_dimensions(self) -> Self:
+        if self.dimensions is not None:
+            self.dimensions = normalize_outcome_dimensions(self.dimensions) or None
+        return self
+
+
+class TypedOutcomeValue(OutcomeMetadata):
+    # Keep non-finite values visible to the strict JSON check in JSON mode.
+    model_config = ConfigDict(ser_json_inf_nan="constants")
+
+    key: str = Field(..., min_length=1, max_length=100)
+    value_type: OutcomeValueType = Field(alias="type")
+    value: Any
+
+
+class SubmitOutcomeRequest(OutcomeMetadata):
+    """Submit a flat payload or typed values.
+
+    Each of period, effective_at, dedupe_key and dimensions can be supplied
+    once for every fact or on individual values, never at both levels.
+    """
+
+    payload: dict[str, Any] | None = None
+    values: list[TypedOutcomeValue] | None = None
+    run_id: uuid.UUID | None = None
+
+    @model_validator(mode="after")
     def validate_shape(self) -> "SubmitOutcomeRequest":
         if (self.payload is None) == (self.values is None):
             raise ValueError("Provide exactly one of payload or values")
-        if self.dimensions is not None:
-            self.dimensions = normalize_outcome_dimensions(self.dimensions) or None
         if self.payload is not None:
             if not self.payload:
                 raise ValueError("payload must not be empty")
             validate_outcome_payload_size(self.payload)
+        for index, item in enumerate(self.values or []):
+            # An explicit null cannot opt out of a shared field.
+            if overlap := self.model_fields_set & item.model_fields_set:
+                raise ValueError(
+                    f"values[{index}] ({item.key!r}): {', '.join(sorted(overlap))} "
+                    "also supplied at the top level"
+                )
         return self
+
+    def metadata_for(self, index: int) -> OutcomeMetadata:
+        if self.values is None:
+            return self
+        shared = self.model_dump(
+            include=set(OutcomeMetadata.model_fields), exclude_unset=True
+        )
+        return self.values[index].model_copy(update=shared)
 
 
 class SubmitOutcomeResponse(BaseModel):

@@ -28,6 +28,7 @@ Routes: `POST /api/automation/v1/outcomes`,
 
 - Create a factory with `outcome_keys` and attach an automation before submitting.
 - POST a flat `{"payload":{"score":1}}` or typed `{"values":[{"key":"score","type":"number","value":1}]}`. Use a run token or normal user auth with `automation_id`.
+- To report a period and an event together, use `values`. Set each of `period`, `effective_at`, `dedupe_key` and `dimensions` either at the top level for all facts or on individual items. Supplying the same field at both levels, even with `null`, returns 422. Each key may appear only once. An invalid item rejects the entire submission.
 - Keys starting with `platform.` (any case) are reserved for metrics the platform computes. Registering one, putting one in `outcome_keys`, or submitting one answers 422; an invalid key on `PUT` or `DELETE /outcome-keys/{key}` answers 422 too.
 - Read the authenticated factory routes to fetch raw, aggregate or installed metric-card facts across automations. The stored factory id is a snapshot, even if the automation later moves.
 
@@ -77,6 +78,9 @@ Preconditions:
   control-automation api POST "/v1/outcomes?automation_id=$OID" --json '{"payload":{"merged":1}}' --expect 422
   control-automation api POST "/v1/outcomes?automation_id=$OID" --json '{"payload":{"lines":4},"effective_at":"2025-11-20T10:00:00Z","dedupe_key":"pr-1"}' --expect 201 --check stored eq 1 --save F20.increments/first
   control-automation api POST "/v1/outcomes?automation_id=$OID" --json '{"payload":{"lines":4},"effective_at":"2025-11-20T10:00:00Z","dedupe_key":"pr-1"}' --expect 201 --check duplicates eq 1 --save F20.increments/repeat
+  control-automation api POST "/v1/outcomes?automation_id=$OID" --json '{"values":[{"key":"merged","type":"number","value":3,"period":"2025-W49"},{"key":"lines","type":"number","value":412,"dedupe_key":"pr-2"}]}' --expect 201 --check stored eq 2
+  control-automation api POST "/v1/outcomes?automation_id=$OID" --json '{"values":[{"key":"lines","type":"number","value":412,"dedupe_key":"pr-2"}]}' --expect 201 --check duplicates eq 1
+  control-automation api POST "/v1/outcomes?automation_id=$OID" --json '{"period":"2025-W49","values":[{"key":"merged","type":"number","value":3,"period":"2025-W49"}]}' --expect 422
   ```
 - **Table shape (`F20.shapes`).** A write that breaks the declared columns answers 422 and names the cell.
   Requires: `F20.submit-typed`

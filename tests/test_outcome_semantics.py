@@ -55,6 +55,134 @@ async def aggregate(client, factory, key, operation="sum", **params):
     return response.json()
 
 
+async def test_one_submission_reports_a_period_and_an_event(async_client, world):
+    factory, automation, _ = world
+    weekly = {
+        "key": "merged",
+        "type": "number",
+        "value": 3,
+        "period": "2025-W48",
+        "dimensions": {"repo": "api"},
+    }
+    event = {
+        "key": "lines",
+        "type": "number",
+        "value": 412,
+        "effective_at": "2025-11-26T10:00:00+02:00",
+        "dedupe_key": "pr-1",
+        "dimensions": {"repo": "web"},
+    }
+    sent = await submit(async_client, automation, values=[weekly, event])
+    assert sent.status_code == 201, sent.text
+    assert sent.json() == {"stored": 2, "duplicates": 0}
+    again = await submit(async_client, automation, values=[event])
+    assert again.status_code == 201, again.text
+    assert again.json() == {"stored": 0, "duplicates": 1}
+
+    listed = await async_client.get(f"{FACTORIES}/{factory.id}/outcomes/values")
+    assert listed.json()["total"] == 2
+    facts = {v["key"]: v for v in listed.json()["values"]}
+    assert facts["merged"]["effective_at"] == "2025-11-24T00:00:00Z"
+    assert facts["merged"]["dedupe_key"] is None
+    assert facts["merged"]["dimensions"] == {"repo": "api"}
+    assert facts["lines"]["effective_at"] == "2025-11-26T08:00:00Z"
+    assert facts["lines"]["dedupe_key"] == "pr-1"
+    assert facts["lines"]["dimensions"] == {"repo": "web"}
+    for key, value in [("merged", 3), ("lines", 412)]:
+        result = await aggregate(async_client, factory, key)
+        assert (result["value"], result["count"]) == (value, 1)
+
+    # Repeating the event must not suppress a new report for the period.
+    correction = await submit(
+        async_client, automation, values=[event, {**weekly, "value": 7}]
+    )
+    assert correction.json() == {"stored": 1, "duplicates": 1}
+    assert (await aggregate(async_client, factory, "merged"))["value"] == 7
+
+
+async def test_each_field_is_supplied_at_only_one_level(async_client, world):
+    factory, automation, _ = world
+    for field, value in [
+        ("period", "2025-W48"),
+        ("effective_at", "2025-11-24T10:00:00Z"),
+        ("dedupe_key", "pr-1"),
+        ("dimensions", {"repo": "web"}),
+    ]:
+        key = "merged" if field == "period" else "lines"
+        for item_value in (value, None):
+            item = {"key": key, "type": "number", "value": 1, field: item_value}
+            response = await submit(
+                async_client, automation, values=[item], **{field: value}
+            )
+            assert response.status_code == 422, response.text
+            assert "values[0]" in response.text and key in response.text
+            assert field in response.text
+    listed = await async_client.get(f"{FACTORIES}/{factory.id}/outcomes/values")
+    assert listed.json()["total"] == 0
+
+
+async def test_invalid_item_names_its_position_and_key_and_stores_nothing(
+    async_client, world
+):
+    factory, automation, _ = world
+    period = {"period": "2025-W48"}
+    happened = "2025-11-24T00:00:00Z"
+    for key, fields, shared, reason in [
+        ("merged", {}, {}, "Send period"),
+        ("merged", {"period": "2025-11-24"}, {}, "YYYY-Www"),
+        ("merged", {"period": "2999-W01"}, {}, "future"),
+        ("merged", {**period, "dedupe_key": "x"}, {}, "do not apply"),
+        ("merged", {**period, "effective_at": happened}, {}, "do not apply"),
+        ("lines", period, {}, "period applies only"),
+        ("lines", {}, {"period": "2025-11-24"}, "period applies only"),
+    ]:
+        first = {"key": "deploys", "type": "number", "value": 1}
+        if not shared:
+            first["period"] = "2025-11-24"
+        invalid = {"key": key, "type": "number", "value": 2, **fields}
+        response = await submit(
+            async_client, automation, values=[first, invalid], **shared
+        )
+        assert response.status_code == 422, response.text
+        detail = response.json()["detail"]
+        assert "values[1]" in detail and key in detail and reason in detail, detail
+    listed = await async_client.get(f"{FACTORIES}/{factory.id}/outcomes/values")
+    assert listed.json()["total"] == 0
+
+
+async def test_typed_items_keep_metadata_limits_and_unique_keys(async_client, world):
+    factory, automation, _ = world
+    event = {"key": "lines", "type": "number", "value": 1}
+    for values in [
+        [{**event, "dedupe_key": "x" * 201}],
+        [{**event, "dimensions": {"repo": "x" * 65}}],
+        [{**event, "dimensions": {"repo": name}} for name in ("api", "web")],
+    ]:
+        response = await submit(async_client, automation, values=values)
+        assert response.status_code == 422, response.text
+    assert (await aggregate(async_client, factory, "lines"))["count"] == 0
+
+
+async def test_typed_items_share_only_the_fields_sent_at_the_top_level(
+    async_client, world
+):
+    factory, automation, _ = world
+    response = await submit(
+        async_client,
+        automation,
+        dimensions={"repo": "api"},
+        values=[
+            {"key": "merged", "type": "number", "value": 3, "period": "2025-W48"},
+            {"key": "lines", "type": "number", "value": 4},
+        ],
+    )
+    assert response.status_code == 201, response.text
+    listed = await async_client.get(f"{FACTORIES}/{factory.id}/outcomes/values")
+    assert listed.json()["total"] == 2
+    for fact in listed.json()["values"]:
+        assert fact["dimensions"] == {"repo": "api"}
+
+
 async def test_a_later_total_replaces_an_earlier_one_for_the_same_period(
     async_client, world
 ):
