@@ -1108,6 +1108,15 @@ class RequestedEventTypesResponse(BaseModel):
     # that fan an event out to them. None unless the source always fans out or
     # the forwarder asked for them.
     org_ids: list[str] | None = None
+    # Of those, the organizations where such an automation accepts broadcast
+    # events. None unless the forwarder asked for organizations.
+    broadcast_org_ids: list[str] | None = None
+
+
+class AcceptBroadcastResponse(BaseModel):
+    """How many automations began to accept broadcast events."""
+
+    updated: int
 
 
 # Valid source name pattern: lowercase alphanumeric with hyphens, 1-50 chars
@@ -1459,6 +1468,16 @@ class AutomationResponse(BaseModel):
     created_by_user_id: uuid.UUID
     visibility: AutomationVisibility = AutomationVisibility.ORGANIZATION
     all_hands_mode: bool = False
+    accepts_broadcast_events: bool = Field(
+        default=True,
+        description=(
+            "Whether an event sent to every organization, because its forwarder "
+            "could not tell which one owns it, reaches this automation. False "
+            "only for an automation older than such events that nobody has "
+            "changed since; any change to it, turning it off and on included, "
+            "sets it to true."
+        ),
+    )
     org_id: uuid.UUID
     model: str | None
 

@@ -60,6 +60,9 @@ class AcceptedEvent:
     occurred_at: datetime | None = None
     # When set, persisted as the run's event_payload in place of `payload`.
     parsed_event: BaseModel | None = None
+    # The forwarder could not tell which organization owns the event and sent
+    # it to every one. Only automations that accept broadcast events match it.
+    broadcast: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,7 +158,9 @@ async def accept_event(
     # change between the check and this function's routing query.
     automations = None
     if not allow_conversation_continuation:
-        automations = await get_event_automations(org_id, source, session)
+        automations = await get_event_automations(
+            org_id, source, session, broadcast=event.broadcast
+        )
         if any(
             trigger.destination == CONTINUE_CONVERSATION for _, trigger in automations
         ):
@@ -212,7 +217,9 @@ async def accept_event(
         return AcceptResult(matched=0, run_ids=[], duplicate=True)
 
     if automations is None:
-        automations = await get_event_automations(org_id, source, session)
+        automations = await get_event_automations(
+            org_id, source, session, broadcast=event.broadcast
+        )
     matched: list[tuple[Automation, EventTrigger]] = []
     for automation, trigger in automations:
         matched_trigger = False
@@ -263,7 +270,8 @@ async def accept_event(
     )
 
     logger.info(
-        "Event matched %d/%d automations for org=%s",
+        "%s matched %d/%d automations for org=%s",
+        "Broadcast event" if event.broadcast else "Event",
         len(matched),
         len(automations),
         org_id,

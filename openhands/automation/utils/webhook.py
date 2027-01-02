@@ -10,7 +10,8 @@ import logging
 import uuid
 from typing import Any
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openhands.automation.acknowledgements import DEFAULT_ACKNOWLEDGEMENT
@@ -39,6 +40,7 @@ logger = logging.getLogger("automation.utils.webhook")
 # `is_builtin_source` and `verify_signature` now live in `providers`; re-exported
 # here for callers that predate the registry.
 __all__ = [
+    "accept_broadcast_events",
     "create_automation_run",
     "get_event_automations",
     "get_requested_event_types",
@@ -117,6 +119,8 @@ async def get_event_automations(
     org_id: uuid.UUID,
     source: str,
     session: AsyncSession,
+    *,
+    broadcast: bool = False,
 ) -> list[tuple[Automation, EventTrigger]]:
     """
     Get all enabled event-triggered automations for an org and source.
@@ -128,6 +132,8 @@ async def get_event_automations(
         org_id: The organization ID
         source: Event source (e.g., "github")
         session: Database session
+        broadcast: The event was sent to every organization, so only the
+            automations that accept broadcast events may match it
 
     Returns:
         List of (Automation, EventTrigger) tuples
@@ -146,6 +152,8 @@ async def get_event_automations(
         Automation.state == AutomationState.ACTIVE,
         Automation.deleted_at.is_(None),
     ]
+    if broadcast:
+        base_filters.append(Automation.accepts_broadcast_events.is_(True))
 
     if using_sqlite():
         # SQLite: Use json_extract for type and source matching
@@ -186,36 +194,65 @@ async def get_event_automations(
     return result_pairs
 
 
-def _enabled_event_automation_filters(source: str) -> list[Any]:
-    """Filters selecting enabled, active event automations on a source."""
+def _event_source_filter(source: str) -> Any:
+    """Filter selecting the automations with an event trigger on a source."""
     from sqlalchemy import func, literal
 
     if using_sqlite():
-        trigger_filter = and_(
+        return and_(
             func.json_extract(Automation.trigger, "$.type") == literal("event"),
             func.json_extract(Automation.trigger, "$.source") == literal(source),
         )
-    else:
-        trigger_filter = and_(
-            Automation.trigger.op("->>")("type") == literal("event"),
-            Automation.trigger.op("->>")("source") == literal(source),
-        )
+    return and_(
+        Automation.trigger.op("->>")("type") == literal("event"),
+        Automation.trigger.op("->>")("source") == literal(source),
+    )
+
+
+def _enabled_event_automation_filters(source: str) -> list[Any]:
+    """Filters selecting enabled, active event automations on a source."""
     return [
         Automation.enabled == True,  # noqa: E712
         Automation.state == AutomationState.ACTIVE,
         Automation.deleted_at.is_(None),
-        trigger_filter,
+        _event_source_filter(source),
     ]
 
 
-async def get_event_automation_org_ids(source: str, session: AsyncSession) -> list[str]:
-    """Organizations with an enabled event automation on a source."""
-    result = await session.execute(
-        select(Automation.org_id)
-        .where(*_enabled_event_automation_filters(source))
-        .distinct()
-    )
+async def get_event_automation_org_ids(
+    source: str, session: AsyncSession, *, broadcast: bool = False
+) -> list[str]:
+    """Organizations with an enabled event automation on a source.
+
+    With `broadcast`, only those where such an automation accepts broadcast
+    events.
+    """
+    filters = _enabled_event_automation_filters(source)
+    if broadcast:
+        filters.append(Automation.accepts_broadcast_events.is_(True))
+    result = await session.execute(select(Automation.org_id).where(*filters).distinct())
     return sorted(str(org_id) for org_id in result.scalars().all())
+
+
+async def accept_broadcast_events(
+    org_id: uuid.UUID, source: str, session: AsyncSession
+) -> int:
+    """Let every event automation of an org on a source receive broadcast events.
+
+    Returns how many automations changed, disabled ones included.
+    """
+    result: CursorResult = await session.execute(  # type: ignore[assignment]
+        update(Automation)
+        .where(
+            Automation.org_id == org_id,
+            Automation.deleted_at.is_(None),
+            Automation.accepts_broadcast_events.is_(False),
+            _event_source_filter(source),
+        )
+        .values(accepts_broadcast_events=True)
+        .execution_options(synchronize_session=False)
+    )
+    return result.rowcount
 
 
 def _event_type_from_pattern(pattern: str) -> str:

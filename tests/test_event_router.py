@@ -20,6 +20,7 @@ from openhands.automation.models import (
     CustomWebhook,
     IntegrationEvent,
 )
+from openhands.automation.utils import utcnow
 
 
 @pytest.fixture
@@ -388,9 +389,11 @@ async def test_requested_event_types_name_orgs_when_the_forwarder_asks(
 ):
     """A forwarder that fans a Git source out can ask which orgs to deliver to."""
     monkeypatch.setenv("AUTOMATION_WEBHOOK_SECRET", "test-secret")
-    org, other_org, jira_org, disabled_org = (uuid.uuid4() for _ in range(4))
+    org, other_org, jira_org, disabled_org, existing_org = (
+        uuid.uuid4() for _ in range(5)
+    )
 
-    def automation(org_id: uuid.UUID, on: str, enabled: bool = True) -> Automation:
+    def automation(org_id: uuid.UUID, on: str, **values) -> Automation:
         return Automation(
             id=uuid.uuid4(),
             user_id=mock_authenticated_user.user_id,
@@ -398,17 +401,19 @@ async def test_requested_event_types_name_orgs_when_the_forwarder_asks(
             name=f"{on} automation",
             tarball_path="oh-internal://uploads/test.tar.gz",
             entrypoint="python main.py",
-            enabled=enabled,
             trigger={"type": "event", "source": on, "on": "*"},
+            **values,
         )
 
     async_session.add_all(
         [
             automation(org, source),
-            automation(org, source),
+            # One automation that accepts broadcast events is enough.
+            automation(org, source, accepts_broadcast_events=False),
             automation(other_org, source),
             automation(jira_org, "jira_dc"),
             automation(disabled_org, source, enabled=False),
+            automation(existing_org, source, accepts_broadcast_events=False),
         ]
     )
     await async_session.commit()
@@ -421,9 +426,13 @@ async def test_requested_event_types_name_orgs_when_the_forwarder_asks(
     not_asked = await async_client.get(url, headers=headers)
 
     assert asked.status_code == 200
-    assert asked.json()["org_ids"] == sorted([str(org), str(other_org)])
+    assert asked.json()["org_ids"] == sorted(
+        [str(org), str(other_org), str(existing_org)]
+    )
+    assert asked.json()["broadcast_org_ids"] == sorted([str(org), str(other_org)])
     assert not_asked.status_code == 200
     assert not_asked.json()["org_ids"] is None
+    assert not_asked.json()["broadcast_org_ids"] is None
     assert asked.json()["event_types"] == not_asked.json()["event_types"]
 
 
@@ -1288,6 +1297,212 @@ async def test_jira_dc_delivery_fanned_out_to_two_orgs_runs_in_each(
     events = (await async_session.execute(select(IntegrationEvent))).scalars().all()
     assert {event.org_id for event in events} == {org_id, other_org}
     assert {event.provider_event_id for event in events} == {"same-delivery"}
+
+
+def _github_push_automation(
+    user_id: uuid.UUID, org_id: uuid.UUID, name: str, **values
+) -> Automation:
+    return Automation(
+        id=uuid.uuid4(),
+        user_id=user_id,
+        org_id=org_id,
+        name=name,
+        tarball_path="oh-internal://uploads/test.tar.gz",
+        entrypoint="python main.py",
+        trigger={"type": "event", "source": "github", "on": "push"},
+        **values,
+    )
+
+
+@pytest.mark.asyncio
+async def test_broadcast_event_reaches_only_automations_that_accept_it(
+    async_client: AsyncClient,
+    org_id: uuid.UUID,
+    github_push_payload: dict,
+    async_session,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_authenticated_user,
+):
+    """An automation older than broadcast events keeps receiving only the
+    events sent to its own organization."""
+    monkeypatch.setenv("AUTOMATION_WEBHOOK_SECRET", "test-secret")
+    user_id = mock_authenticated_user.user_id
+    existing = _github_push_automation(
+        user_id, org_id, "existing", accepts_broadcast_events=False
+    )
+    created = _github_push_automation(user_id, org_id, "created since")
+    async_session.add_all([existing, created])
+    await async_session.commit()
+    url = f"/api/automation/v1/events/{org_id}/github"
+
+    async def deliver(payload: dict, delivery_id: str) -> dict:
+        signature, body = sign_payload(payload, "test-secret")
+        response = await async_client.post(
+            url,
+            content=body,
+            headers={
+                "X-Hub-Signature-256": signature,
+                "X-GitHub-Delivery": delivery_id,
+                "Content-Type": "application/json",
+            },
+        )
+        assert response.status_code == 200
+        return response.json()
+
+    broadcast = await deliver({**github_push_payload, "broadcast": True}, "one")
+    direct = await deliver(github_push_payload, "two")
+    # Only the forwarder's own `true` marks a delivery.
+    unmarked = await deliver({**github_push_payload, "broadcast": "true"}, "three")
+
+    assert broadcast["matched"] == 1
+    assert direct["matched"] == 2
+    assert unmarked["matched"] == 2
+    runs = (await async_session.execute(select(AutomationRun))).scalars().all()
+    broadcast_runs = [run for run in runs if str(run.id) in broadcast["runs_created"]]
+    assert [run.automation_id for run in broadcast_runs] == [created.id]
+
+
+@pytest.mark.asyncio
+async def test_custom_webhook_payload_cannot_mark_itself_broadcast(
+    async_client: AsyncClient,
+    org_id: uuid.UUID,
+    async_session,
+    mock_authenticated_user,
+):
+    """`broadcast` is the built-in forwarder's; in a provider's own payload it
+    is only data."""
+    await _add_custom_webhook(async_session, org_id, "orders")
+    async_session.add(
+        Automation(
+            id=uuid.uuid4(),
+            user_id=mock_authenticated_user.user_id,
+            org_id=org_id,
+            name="existing",
+            tarball_path="oh-internal://uploads/test.tar.gz",
+            entrypoint="python main.py",
+            trigger={"type": "event", "source": "orders", "on": "order.created"},
+            accepts_broadcast_events=False,
+        )
+    )
+    await async_session.commit()
+
+    signature, body = sign_payload(
+        {"type": "order.created", "broadcast": True}, "s3cret-value"
+    )
+    response = await async_client.post(
+        f"/api/automation/v1/events/{org_id}/orders",
+        content=body,
+        headers={"X-Signature-256": signature, "Content-Type": "application/json"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["matched"] == 1
+
+
+@pytest.mark.asyncio
+async def test_accept_broadcast_turns_on_an_orgs_automations_on_the_source(
+    async_client: AsyncClient,
+    org_id: uuid.UUID,
+    github_push_payload: dict,
+    async_session,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_authenticated_user,
+):
+    """A forwarder that stops delivering an org's events to it directly keeps
+    its existing automations receiving them."""
+    monkeypatch.setenv("AUTOMATION_WEBHOOK_SECRET", "test-secret")
+    user_id = mock_authenticated_user.user_id
+    other_org = uuid.uuid4()
+
+    def existing(target: uuid.UUID, name: str, **values) -> Automation:
+        return _github_push_automation(
+            user_id, target, name, accepts_broadcast_events=False, **values
+        )
+
+    enabled = existing(org_id, "enabled")
+    disabled = existing(org_id, "disabled", enabled=False)
+    deleted = existing(org_id, "deleted", deleted_at=utcnow())
+    other_source = existing(org_id, "other source")
+    other_source.trigger = {"type": "event", "source": "azure_devops", "on": "*"}
+    elsewhere = existing(other_org, "another org")
+    async_session.add_all([enabled, disabled, deleted, other_source, elsewhere])
+    await async_session.commit()
+    url = f"/api/automation/v1/events/{org_id}/github/accept-broadcast"
+    headers = {
+        "X-Hub-Signature-256": sign_text(
+            f"{org_id}/github/accept-broadcast", "test-secret"
+        )
+    }
+
+    first = await async_client.post(url, headers=headers)
+    second = await async_client.post(url, headers=headers)
+
+    assert first.status_code == 200
+    assert first.json() == {"updated": 2}
+    assert second.json() == {"updated": 0}
+    async_session.expire_all()
+    accepting = {
+        automation.name
+        for automation in (await async_session.execute(select(Automation))).scalars()
+        if automation.accepts_broadcast_events
+    }
+    assert accepting == {"enabled", "disabled"}
+
+    signature, body = sign_payload(
+        {**github_push_payload, "broadcast": True}, "test-secret"
+    )
+    delivered = await async_client.post(
+        f"/api/automation/v1/events/{org_id}/github",
+        content=body,
+        headers={"X-Hub-Signature-256": signature, "Content-Type": "application/json"},
+    )
+    assert delivered.json()["matched"] == 1
+
+
+@pytest.mark.asyncio
+async def test_accept_broadcast_requires_the_forwarders_signature_for_that_org(
+    async_client: AsyncClient,
+    org_id: uuid.UUID,
+    async_session,
+    monkeypatch: pytest.MonkeyPatch,
+    mock_authenticated_user,
+):
+    monkeypatch.setenv("AUTOMATION_WEBHOOK_SECRET", "test-secret")
+    existing = _github_push_automation(
+        mock_authenticated_user.user_id,
+        org_id,
+        "existing",
+        accepts_broadcast_events=False,
+    )
+    async_session.add(existing)
+    await async_session.commit()
+    url = f"/api/automation/v1/events/{org_id}/github/accept-broadcast"
+
+    def signed(text: str, secret: str = "test-secret") -> dict[str, str]:
+        return {"X-Hub-Signature-256": sign_text(text, secret)}
+
+    unsigned = await async_client.post(url)
+    wrong_secret = await async_client.post(
+        url, headers=signed(f"{org_id}/github/accept-broadcast", "another-secret")
+    )
+    # A signature made for another organization, or for reading the source's
+    # event types, does not open this one.
+    another_org = await async_client.post(
+        url, headers=signed(f"{uuid.uuid4()}/github/accept-broadcast")
+    )
+    read_signature = await async_client.post(url, headers=signed("github"))
+    custom_source = await async_client.post(
+        f"/api/automation/v1/events/{org_id}/orders/accept-broadcast",
+        headers=signed(f"{org_id}/orders/accept-broadcast"),
+    )
+
+    assert unsigned.status_code == 401
+    assert wrong_secret.status_code == 401
+    assert another_org.status_code == 401
+    assert read_signature.status_code == 401
+    assert custom_source.status_code == 404
+    await async_session.refresh(existing)
+    assert existing.accepts_broadcast_events is False
 
 
 async def _add_custom_webhook(

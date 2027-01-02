@@ -16,13 +16,20 @@ that run instead. Built-in forwarders also read
 `/v1/events/{source}/requested-types` to learn which event types to forward
 (each built-in's whole catalog) and which orgs to fan out to: always for
 `jira_dc`, and for any other built-in when asked with `?include_org_ids=true`.
+A built-in delivery whose wrapper says `"broadcast": true` (its forwarder could
+not tell which org owns the event, so it sent it to all of them) matches only
+the automations with `accepts_broadcast_events`: true for every automation
+created since migration 055, false for the ones that existed before it until a
+person or Git sync changes them, or until the forwarder calls
+`/v1/events/{org_id}/{source}/accept-broadcast` for their org.
 
 Source: `openhands/automation/event_router.py`, `openhands/automation/ingest.py`, `openhands/automation/providers.py`, `openhands/automation/trigger_matcher.py`, `openhands/automation/filter_eval.py`, `openhands/automation/conversations.py`, `openhands/automation/subjects.py`, `openhands/automation/utils/webhook.py`, `openhands/automation/event_schemas/`, `openhands/automation/dispatcher.py`
 
 Launch: `--env AUTOMATION_WEBHOOK_SECRET=qa-builtin-secret`
 
 Routes: `POST /api/automation/v1/events/{org_id}/{source}`,
-`GET /api/automation/v1/events/{source}/requested-types`
+`GET /api/automation/v1/events/{source}/requested-types`,
+`POST /api/automation/v1/events/{org_id}/{source}/accept-broadcast`
 
 ## Sub-features
 
@@ -43,7 +50,8 @@ Routes: `POST /api/automation/v1/events/{org_id}/{source}`,
 - `F11.disabled-automation`: a disabled automation is not matched; re-enabled, it is.
 - `F11.builtin-github`: with `AUTOMATION_WEBHOOK_SECRET`, a signed `{payload: <pull_request opened>}` matches `on: pull_request.opened` with a filter, a redelivery with the same `X-GitHub-Delivery` matches nothing, a body without `payload` answers 400, an unsupported GitHub event (`workflow_job`) answers 200 `matched:0`, and the run's `event` is the parsed model with `event_key`.
 - `F11.builtin-jira-bitbucket`: `jira_dc` keys on `payload.webhookEvent` and `bitbucket_data_center` on `payload.eventKey`; a jira payload without `webhookEvent` answers 200 `matched:0`.
-- `F11.requested-types`: every built-in answers its full event catalog (#653, #687): `github` its 10 parseable event types and 10 detection rules, `bitbucket_data_center` 16 types with 16 `eventKey == '...'` rules, `azure_devops` 5 with `eventType` rules, `jira_dc` 6 with `webhookEvent` rules plus `org_ids` (the orgs with an enabled `jira_dc` automation); `?include_org_ids=true` adds `org_ids` for any other built-in; automations' `on` patterns do not change the list; a custom source answers 404, and a tampered or missing signature 401.
+- `F11.requested-types`: every built-in answers its full event catalog (#653, #687): `github` its 10 parseable event types and 10 detection rules, `bitbucket_data_center` 16 types with 16 `eventKey == '...'` rules, `azure_devops` 5 with `eventType` rules, `jira_dc` 6 with `webhookEvent` rules plus `org_ids` (the orgs with an enabled `jira_dc` automation); `?include_org_ids=true` adds `org_ids` for any other built-in, and `broadcast_org_ids` (the orgs where such an automation accepts broadcast events) for all of them; automations' `on` patterns do not change the list; a custom source answers 404, and a tampered or missing signature 401.
+- `F11.broadcast`: a built-in delivery marked `"broadcast": true` beside `payload` matches only automations whose `accepts_broadcast_events` is true (a field of every automation response); the same delivery unmarked matches them all, and a custom webhook's payload cannot mark itself. `POST .../accept-broadcast`, signed over `{org_id}/{source}/accept-broadcast`, turns the flag on for that org's automations on the source and answers `{updated: <count>}`; a missing or wrong signature (one made for another org included) answers 401 and a custom source 404. `requested-types?include_org_ids=true` lists the orgs with an accepting automation as `broadcast_org_ids`.
 - `F11.builtin-unconfigured`: without `AUTOMATION_WEBHOOK_SECRET` the built-ins answer 404 on both routes, even correctly signed; with it back, they answer 200.
 - `F11.continue-conversation`: with `destination: continue_conversation`, the first event on a subject creates a run, a second event on the same subject while that run is still queued answers `runs_created:[]` and `conversations_continued:[<uuid5>]`, an event without a subject creates an ordinary run, and the run starts with `AUTOMATION_CONVERSATION_ID` set to that id and the second event in `follow_up_turns`.
 
@@ -57,7 +65,14 @@ Routes: `POST /api/automation/v1/events/{org_id}/{source}`,
   `--unsigned`, `--age`, `--drop-header`, `--delivery-id`).
 - `GET /api/automation/v1/events/{source}/requested-types` is read by trusted
   forwarders, signed over the source name; recipes use the
-  `event requested-types` verb.
+  `event requested-types` verb (`--include-org-ids` for `org_ids` and
+  `broadcast_org_ids` on any built-in).
+- `POST /api/automation/v1/events/{org_id}/{source}/accept-broadcast` is
+  called by a built-in forwarder before it stops delivering an org's events
+  directly, signed over `{org_id}/{source}/accept-broadcast`; recipes use the
+  `event accept-broadcast` verb (`--org`, `--sign-org`, `--tamper`,
+  `--unsigned`). `event send --builtin --broadcast` marks a delivery as a
+  broadcast.
 - Event automations: a `trigger` of `{"type":"event","source":...,"on":...,"filter":...,"destination":...,"subject_key_expr":...}`
   on `POST /v1` (here through `fixture automation --event-source`) or on the
   preset routes. Creation does not check that the source is configured; the
@@ -281,6 +296,31 @@ decode to the same key).
   `jira_dc` event automation; the other sources answer `null`. Disabling the
   test automation does not drop the org from `org_ids` here, because
   `F11.builtin-jira-bitbucket` leaves `qa jira` enabled in the same org.
+- **Broadcast deliveries (`F11.broadcast`).** A new automation accepts them; the forwarder's calls are signed per org.
+  ```sh
+  control-automation event requested-types azure_devops --include-org-ids --expect 200 --check org_ids len-eq 0 --check broadcast_org_ids len-eq 0
+  control-automation event requested-types azure_devops --expect 200 --check broadcast_org_ids eq null
+  BC_AID=$(control-automation fixture automation --kind callback --name 'qa broadcast' --event-source azure_devops --on 'git.pullrequest.created' --field id)
+  BC_ORG=$(control-automation api GET "/v1/$BC_AID" --expect 200 --check accepts_broadcast_events eq true --field org_id)
+  control-automation event requested-types azure_devops --include-org-ids --expect 200 --check org_ids contains "$BC_ORG" --check broadcast_org_ids contains "$BC_ORG" --save F11.broadcast/requested-types
+  control-automation event send azure_devops --builtin --broadcast --json '{"eventType":"git.pullrequest.created"}' --expect 200 --check matched eq 1 --save F11.broadcast/delivery
+  control-automation event accept-broadcast azure_devops --expect 200 --check updated eq 0 --save F11.broadcast/accept
+  control-automation event accept-broadcast azure_devops --tamper --expect 401 --check detail eq 'Invalid signature'
+  control-automation event accept-broadcast azure_devops --unsigned --expect 401 --check detail eq 'Missing signature header: X-Hub-Signature-256'
+  control-automation event accept-broadcast azure_devops --sign-org 11111111-1111-1111-1111-111111111111 --expect 401 --check detail eq 'Invalid signature'
+  control-automation event accept-broadcast qa-orders --expect 404 --check detail eq 'Unknown builtin webhook source: qa-orders'
+  ```
+  `accept-broadcast` answers `updated:0` because every automation a run
+  creates already accepts broadcasts. The other half, an automation that
+  existed before migration 055, cannot be made through the API. To see it,
+  put the run's database back one migration and let the service upgrade it
+  again (`AUTOMATION_DB_URL=sqlite:///$AUTOMATION_VERIFY_RUN/private/automations.db uv run alembic downgrade 054`,
+  then `control-automation restart --service automation`): `qa broadcast`
+  then reports `accepts_broadcast_events:false`, the org drops out of
+  `broadcast_org_ids` but stays in `org_ids`, the broadcast delivery answers
+  `matched:0` while the same delivery without `--broadcast` answers
+  `matched:1`, and either a `PATCH` (`{"enabled":false}` is enough) or
+  `accept-broadcast` (`updated:1`) brings the broadcast back to `matched:1`.
 - **Built-ins without the shared secret (`F11.builtin-unconfigured`).** Restart with an empty secret, probe, then restore it.
   ```sh
   control-automation restart --service automation --env AUTOMATION_WEBHOOK_SECRET=
@@ -354,5 +394,9 @@ decode to the same key).
 - `requested-types` is not scoped to an org: it lists a built-in's whole
   catalog, and `jira_dc`'s `org_ids` covers every org's enabled `jira_dc`
   event automations.
+- `accept-broadcast` is scoped to one org and one source and is not in the
+  change history: it flips `accepts_broadcast_events` on disabled automations
+  too, and leaves `updated_at` alone. The service's own changes (an automatic
+  disable) never set the flag; a person's or Git sync's change always does.
 - Event routes have no rate limit and no API key; a wrong key or no key makes
   no difference to them.

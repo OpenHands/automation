@@ -114,7 +114,8 @@ control-automation stop                       # stops only this run; evidence st
   chain values into shell variables; `--data-file` with `--content-type` for
   raw uploads; `--until-ok` to poll; `--save FEATURE/NAME` for evidence),
   `run wait` (follow a run through PENDING, RUNNING and a terminal status,
-  with its phase history), `event send` and `event requested-types` (signed
+  with its phase history), `event send`, `event requested-types` and
+  `event accept-broadcast` (signed
   deliveries: `hmac_sha256_hex`, `standard_webhooks`, `slack_v0`, built-in
   sources with `--builtin`; `--tamper`, `--age`, `--unsigned`,
   `--delivery-id` for the refusal and dedupe cases), `kv token` (the JWT a run

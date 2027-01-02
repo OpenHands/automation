@@ -252,6 +252,14 @@ class Automation(Base):
     all_hands_mode: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=false()
     )
+    # Whether a broadcast event reaches this automation: one its forwarder sent
+    # to every organization because it could not tell which one owns it. True
+    # from creation. The migration left it False on every automation that
+    # existed before, so that an upgrade starts none of them; a later change by
+    # a person or Git sync turns it on (utils/change_events.py).
+    accepts_broadcast_events: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=false()
+    )
     org_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
     name: Mapped[str] = mapped_column(String(500), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -10,7 +10,7 @@ recipe.
 
 Maintenance baseline: `6fd57ca10fe086892049482fae0b6aa7701e18d3` (1.39.0, pass of 2026-12-06).
 
-The map has **298 sub-features**.
+The map has **299 sub-features**.
 
 ## Baseline preconditions
 
@@ -86,7 +86,7 @@ them honest: [../maintenance.md](../maintenance.md).
 | F08 | [Cron scheduling](F08-cron-scheduling.md) | scheduler fires, run environment, timezones, no catch-up, poll floor, disabled automations | the scheduler loop (no route) | baseline; `map run --timeout 400` | 7 |
 | F09 | [Drafts](F09-drafts.md) | draft create from prompt, raw or plugin, validation, patch, test dispatch, delete | `/v1/drafts` | baseline | 20 |
 | F10 | [Custom webhooks](F10-custom-webhooks.md) | webhook create, secrets and rotation, list, patch, disable, delete, signed delivery | `/v1/webhooks` | baseline | 12 |
-| F11 | [Event ingestion and triggers](F11-event-triggers.md) | signature schemes, matching, filters, dedupe, built-in GitHub, Jira and Bitbucket sources, conversation coalescing, requested types | `/v1/events/{org_id}/{source}`, `/v1/events/{source}/requested-types` | `Launch:` webhook secret | 20 |
+| F11 | [Event ingestion and triggers](F11-event-triggers.md) | signature schemes, matching, filters, dedupe, built-in GitHub, Jira and Bitbucket sources, conversation coalescing, requested types | `/v1/events/{org_id}/{source}`, `/v1/events/{source}/requested-types` | `Launch:` webhook secret | 21 |
 | F12 | [Per-automation KV store](F12-kv-store.md) | user and run-token auth, get, put, patch, delete, counters, lists, versions, batches, isolation, encryption | `/v1/kv` | baseline | 30 |
 | F13 | [Git sync](F13-git-sync.md) | config, remote check, export and import, conflicts, deletes, encryption, errors, lease, loop interval | `/v1/git-sync/...` | `Launch:` git timeout | 29 |
 | F14 | [Watchdog, timeouts and auto-disable](F14-watchdog-and-auto-disable.md) | watchdog verdicts, timeouts, late callbacks, auth-failure and consecutive-failure disable, workspace purge | the watchdog loop (no route) | baseline | 13 |

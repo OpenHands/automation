@@ -9,6 +9,8 @@ service or an Agent Server.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import importlib.util
 import io
 import json
@@ -61,6 +63,7 @@ class _Handler(BaseHTTPRequestHandler):
             "encrypted": "gAAAAA" + "A" * 64,
             "received": raw.decode(errors="replace"),
             "signature": self.headers.get("X-Signature-256"),
+            "hub_signature": self.headers.get("X-Hub-Signature-256"),
         }
         status = (
             404 if "/missing" in self.path else 503 if "/refused" in self.path else 200
@@ -247,6 +250,67 @@ def test_event_send_signs_the_exact_body_it_posts(run_dir, capsys):
         secret="qa-plain-secret",
         signature_header="X-Signature-256",
     )
+
+
+def _hub_signature(signed: str, secret: str = "qa-builtin-secret") -> str:
+    digest = hmac.new(secret.encode(), signed.encode(), hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+def test_event_send_marks_a_built_in_delivery_as_a_broadcast(run_dir, capsys):
+    argv = ["event", "send", "github", "--builtin", "--secret", "qa-builtin-secret"]
+    argv += ["--json", '{"zen":"qa"}', "--field", "received"]
+    assert json.loads(_printed(capsys, *argv)) == {"payload": {"zen": "qa"}}
+    assert json.loads(_printed(capsys, *argv, "--broadcast")) == {
+        "payload": {"zen": "qa"},
+        "broadcast": True,
+    }
+    # Only a built-in forwarder's wrapper carries the mark.
+    code, _ = _run(
+        capsys, "event", "send", "qa-src", "--json", '{"type":"x"}', "--broadcast"
+    )
+    assert code == 2
+
+
+def test_event_requested_types_can_ask_for_the_orgs(run_dir, capsys):
+    argv = ["event", "requested-types", "github", "--secret", "qa-builtin-secret"]
+    base = "/api/automation/v1/events/github/requested-types"
+    assert _printed(capsys, *argv, "--field", "path") == base
+    echoed = json.loads(_printed(capsys, *argv, "--include-org-ids", "--field", "."))
+    assert echoed["path"] == f"{base}?include_org_ids=true"
+    # The query is not part of what is signed.
+    assert echoed["hub_signature"] == _hub_signature("github")
+
+
+def test_event_accept_broadcast_signs_the_org_and_source_it_posts_to(run_dir, capsys):
+    argv = ["event", "accept-broadcast", "github", "--secret", "qa-builtin-secret"]
+    echoed = json.loads(_printed(capsys, *argv, "--field", "."))
+    tail = f"{ca.LOCAL_ORG_ID}/github/accept-broadcast"
+    assert echoed["method"] == "POST"
+    assert echoed["path"] == f"/api/automation/v1/events/{tail}"
+    assert echoed["received"] == ""
+    assert echoed["echo_key"] is None  # the signature is the auth
+    assert echoed["hub_signature"] == _hub_signature(tail)
+
+    other_org = str(uuid.uuid4())
+    echoed = json.loads(_printed(capsys, *argv, "--org", other_org, "--field", "."))
+    assert echoed["path"].endswith(f"/{other_org}/github/accept-broadcast")
+    assert echoed["hub_signature"] == _hub_signature(
+        f"{other_org}/github/accept-broadcast"
+    )
+    # The refusal cases: a signature for another org, a corrupt one, none.
+    signed_for = str(uuid.uuid4())
+    echoed = json.loads(
+        _printed(capsys, *argv, "--sign-org", signed_for, "--field", ".")
+    )
+    assert echoed["path"].endswith(f"/{ca.LOCAL_ORG_ID}/github/accept-broadcast")
+    assert echoed["hub_signature"] == _hub_signature(
+        f"{signed_for}/github/accept-broadcast"
+    )
+    echoed = json.loads(_printed(capsys, *argv, "--tamper", "--field", "."))
+    assert echoed["hub_signature"] == "sha256=" + "0" * 64
+    echoed = json.loads(_printed(capsys, *argv, "--unsigned", "--field", "."))
+    assert echoed["hub_signature"] is None
 
 
 def test_kv_tokens_are_the_ones_the_service_accepts(run_dir, capsys):

@@ -2486,6 +2486,33 @@ class TestUpdateAutomation:
         assert data["name"] == "Updated Name"
         assert data["entrypoint"] == "uv run script.py"
 
+    @pytest.mark.parametrize("change", [{"name": "Renamed"}, {"enabled": False}])
+    async def test_update_turns_broadcast_events_on(
+        self, async_client, async_session, change
+    ):
+        """An automation older than broadcast events says so, and accepts them
+        once someone changes it, if only to turn it off."""
+        automation = Automation(
+            user_id=TEST_USER_ID,
+            org_id=TEST_ORG_ID,
+            name="Existing",
+            trigger={"type": "event", "source": "github", "on": "push"},
+            tarball_path="s3://bucket/path/to/code.tar.gz",
+            entrypoint="uv run script.py",
+            accepts_broadcast_events=False,
+        )
+        async_session.add(automation)
+        await async_session.commit()
+        url = f"/api/automation/v1/{automation.id}"
+
+        before = await async_client.get(url)
+        after = await async_client.patch(url, json=change)
+
+        assert before.json()["accepts_broadcast_events"] is False
+        assert after.status_code == 200
+        assert after.json()["accepts_broadcast_events"] is True
+        assert (await async_client.get(url)).json()["accepts_broadcast_events"] is True
+
     async def test_update_automation_description_clear(
         self, async_client, async_session
     ):
