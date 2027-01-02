@@ -315,6 +315,7 @@ async def execute_in_context(
     sandbox_id: str | None = None,
     setup_script_path: str | None = None,
     remove_work_dir_on_exit: bool = False,
+    agent_workspace_dir: str | None = None,
     *,
     timeout_is_resolved: bool = False,
 ) -> DispatchResult:
@@ -346,7 +347,12 @@ async def execute_in_context(
             the extracted tarball. Validated at the request layer (relative,
             no traversal, no shell metacharacters); quoted here regardless.
         remove_work_dir_on_exit: Remove *work_dir* when the command exits. For
-            a run in a sandbox that outlives it (not on a Windows agent server).
+            a run whose runner directory should not outlive the command (not on
+            a Windows agent server).
+        agent_workspace_dir: Separate per-run directory to create before the
+            entrypoint runs (local mode exports this as ``WORKSPACE_BASE`` so
+            it exists even when the service and agent server do not share a
+            filesystem).
 
     Returns:
         DispatchResult with success status
@@ -406,6 +412,8 @@ async def execute_in_context(
                 "entrypoint": entrypoint,
                 "env": env_vars,
             }
+            if agent_workspace_dir:
+                spec["agent_workspace_dir"] = agent_workspace_dir
             await _upload(workspace, json.dumps(spec).encode(), env_path)
             runner_path = str(PureWindowsPath(work_dir, ".automation-run.py"))
             await _upload(workspace, _WINDOWS_RUNNER_SOURCE.read_bytes(), runner_path)
@@ -431,8 +439,13 @@ async def execute_in_context(
                 if remove_work_dir_on_exit
                 else ""
             )
+            workspace_mkdir = (
+                f"mkdir -p -- {_shell_quote(agent_workspace_dir)} && "
+                if agent_workspace_dir
+                else ""
+            )
             cmd = (
-                f"{env_prefix}{cleanup_prefix}mkdir -p {work_dir}"
+                f"{env_prefix}{cleanup_prefix}{workspace_mkdir}mkdir -p {work_dir}"
                 f" && tar xzf {tarball_path} -C {work_dir}"
                 f" && rm -f {tarball_path}"
                 f" && cd {work_dir}"

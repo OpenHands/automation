@@ -1302,12 +1302,13 @@ class TestLocalRunsReachTerminalCleanup:
             is True
         )
 
-    def test_keep_alive_still_holds_a_local_workspace(self):
+    def test_keep_alive_still_cleans_up_local_runner(self):
+        """#948: local cleanup removes only runner/, never the agent's workspace/."""
         assert (
             _should_cleanup_after_terminal(
                 _sandboxless_run(), keep_alive=True, backend=_local_backend()
             )
-            is False
+            is True
         )
 
     @staticmethod
@@ -1378,6 +1379,30 @@ class TestLocalRunsReachTerminalCleanup:
             )
             is False
         )
+
+    @pytest.mark.asyncio
+    async def test_keep_alive_local_run_still_cleans_up_runner(
+        self, async_session_factory, automation_with_run, mock_settings
+    ):
+        """Local cleanup deletes only runner/, so keep_alive runs can reclaim it."""
+        run_id = automation_with_run["run_id"]
+        async with async_session_factory() as session:
+            automation = await session.get(
+                Automation, automation_with_run["automation"].id
+            )
+            automation.keep_alive = True
+            await session.commit()
+
+        backend = await self._run_local(
+            async_session_factory,
+            run_id,
+            mock_settings,
+            VerificationResult(
+                verified=True, success=True, exit_code=0, stdout="ok", stderr=""
+            ),
+        )
+
+        backend.cleanup_after_verification.assert_called_once()
 
 
 @pytest.mark.asyncio

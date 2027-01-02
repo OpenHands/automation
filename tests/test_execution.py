@@ -441,6 +441,48 @@ class TestWorkDirRemoval:
         assert result.stdout == "RAN"
         assert not work_dir.exists()
 
+    @patch("openhands.automation.execution._start_bash", new_callable=AsyncMock)
+    @patch("openhands.automation.execution._upload", new_callable=AsyncMock)
+    async def test_agent_workspace_dir_is_created_and_survives_runner_cleanup(
+        self, mock_upload, mock_start_bash, tmp_path, monkeypatch
+    ):
+        from pathlib import Path
+
+        tarball = tmp_path / "run.tar.gz"
+        tarball_bytes = build_tarball(
+            {"main.sh": 'test -d "$WORKSPACE_BASE" && printf OK'}
+        )
+        monkeypatch.setattr("openhands.automation.execution.TARBALL_PATH", str(tarball))
+        runner_dir = tmp_path / "runs" / "run-1" / "runner"
+        workspace_dir = tmp_path / "runs" / "run-1" / "workspace"
+        mock_start_bash.return_value = "cmd-1"
+
+        async def write_uploaded(_workspace, data: bytes, dest: str) -> None:
+            Path(dest).write_bytes(data)
+
+        mock_upload.side_effect = write_uploaded
+
+        await execute_in_context(
+            agent_url="https://agent.example.com",
+            session_key="key",
+            entrypoint="bash main.sh",
+            tarball_source=tarball_bytes,
+            work_dir=str(runner_dir),
+            env_vars={"WORKSPACE_BASE": str(workspace_dir)},
+            remove_work_dir_on_exit=True,
+            agent_workspace_dir=str(workspace_dir),
+        )
+        result = subprocess.run(
+            ["bash", "-c", mock_start_bash.await_args.args[1]],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        assert result.stdout == "OK"
+        assert not runner_dir.exists()
+        assert workspace_dir.is_dir()
+
 
 @pytest.mark.skipif(
     os.name == "nt",

@@ -211,11 +211,23 @@ class ExecutionBackend(ABC):
         For Cloud mode: Deletes the sandbox when called by policy-aware callers.
         A shared sandbox is kept; the run's command and conversation are
         stopped in it instead.
-        For Local mode: Deletes the run workspace (the agent server persists).
+        For Local mode: Deletes the run's ``runner/`` folder while keeping its
+        agent ``workspace/`` folder for the retention purge.
 
         Args:
             run_id: Run ID string for logging
         """
+
+    async def cleanup_runner(self, run_id: str) -> None:  # noqa: ARG002
+        """Delete a run's temporary runner folder while keeping its workspace.
+
+        For Cloud mode: a no-op; dedicated sandboxes are deleted as a whole and
+        shared sandboxes remove their runner directory on command exit.
+        For Local mode: deletes ``automation-runs/<run_id>/runner/`` so the
+        runner bundle and ``.venv`` are reclaimed immediately at terminal state
+        without discarding the agent's ``workspace/`` folder.
+        """
+        return None
 
     async def stop_command(self, command_id: str) -> None:  # noqa: ARG002
         """Stop a run's entrypoint command when the run is cancelled.
@@ -239,7 +251,8 @@ class ExecutionBackend(ABC):
 
         For Cloud mode: Returns /workspace/project (container filesystem), or
         a directory of the run's own in a ``shared`` sandbox.
-        For Local mode: Returns {workspace_base}/automation-runs/{run_id}/
+        For Local mode: Returns ``{workspace_base}/automation-runs/{run_id}/runner``
+        (separate from the agent's ``.../workspace`` directory).
 
         Args:
             run_id: The automation run ID (used for isolation in local mode)

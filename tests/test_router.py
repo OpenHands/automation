@@ -4188,6 +4188,57 @@ class TestCompleteRun:
         assert run.conversation_id == "conv-completed-123"
         assert run.status == AutomationRunStatus.COMPLETED
 
+    async def test_complete_local_run_removes_runner_and_keeps_workspace(
+        self, async_client, async_session, monkeypatch, tmp_path
+    ):
+        """Completing a local run deletes runner/ while keeping workspace/."""
+        from openhands.automation.config import clear_config_cache
+        from openhands.automation.models import AutomationRun, AutomationRunStatus
+
+        monkeypatch.setenv("AUTOMATION_AGENT_SERVER_URL", "http://127.0.0.1:3000")
+        monkeypatch.setenv("AUTOMATION_AGENT_SERVER_API_KEY", "dummy-agent-key")
+        monkeypatch.setenv("AUTOMATION_WORKSPACE_BASE", str(tmp_path))
+        clear_config_cache()
+        try:
+            automation = Automation(
+                user_id=TEST_USER_ID,
+                org_id=TEST_ORG_ID,
+                name="Local Complete Automation",
+                trigger={"type": "cron", "schedule": "0 9 * * *", "timezone": "UTC"},
+                tarball_path="s3://bucket/code.tar.gz",
+                entrypoint="uv run script.py",
+                keep_alive=True,
+            )
+            async_session.add(automation)
+            await async_session.commit()
+
+            run = AutomationRun(
+                automation_id=automation.id,
+                status=AutomationRunStatus.RUNNING,
+            )
+            async_session.add(run)
+            await async_session.commit()
+
+            run_dir = tmp_path / "automation-runs" / str(run.id)
+            (run_dir / "runner").mkdir(parents=True)
+            (run_dir / "workspace").mkdir(parents=True)
+            (run_dir / "runner" / "venv.bin").write_bytes(b"v" * 16)
+            (run_dir / "workspace" / "work.txt").write_text("keep", encoding="utf-8")
+
+            response = await async_client.post(
+                f"/api/automation/v1/runs/{run.id}/complete",
+                json={"status": "COMPLETED", "conversation_id": "conv-local-1"},
+            )
+        finally:
+            clear_config_cache()
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "COMPLETED"
+        assert not (run_dir / "runner").exists()
+        assert (run_dir / "workspace" / "work.txt").read_text(encoding="utf-8") == (
+            "keep"
+        )
+
     async def test_complete_run_uses_propagated_parent_span_context(
         self, async_client, async_session
     ):

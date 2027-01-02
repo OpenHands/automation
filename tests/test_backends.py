@@ -142,11 +142,15 @@ class TestLocalAgentServerBackend:
         # WORKSPACE_BASE should be run-isolated (includes run_id)
         assert env_vars["AGENT_SERVER_URL"] == "http://localhost:3000"
         assert env_vars["SESSION_API_KEY"] == "agent-server-key"
-        # Workspace should be isolated per-run and have ~ expanded
+        # Workspace should be isolated per-run under workspace/ and have ~ expanded
         assert "test-run-123" in env_vars["WORKSPACE_BASE"]
-        assert Path(env_vars["WORKSPACE_BASE"]).parts[-2:] == (
+        assert Path(env_vars["WORKSPACE_BASE"]).parts[-3:] == (
             "automation-runs",
             "test-run-123",
+            "workspace",
+        )
+        assert Path(env_vars["WORKSPACE_BASE"]) != Path(
+            backend.get_work_dir("test-run-123")
         )
         assert "~" not in env_vars["WORKSPACE_BASE"]  # ~ should be expanded
         # Callback API key should be the automation service's key (NOT agent server key)
@@ -167,7 +171,10 @@ class TestLocalAgentServerBackend:
         assert env_vars["SESSION_API_KEY"] == "agent-key"
         assert (
             Path(env_vars["WORKSPACE_BASE"])
-            == Path("/custom/workspace") / "automation-runs" / "test-run-123"
+            == Path("/custom/workspace")
+            / "automation-runs"
+            / "test-run-123"
+            / "workspace"
         )
         assert env_vars["AUTOMATION_CALLBACK_API_KEY"] == "callback-key"
 
@@ -214,15 +221,15 @@ class TestLocalAgentServerBackend:
         assert env_vars["AGENT_SERVER_URL"] == "http://localhost:3000"
 
     def test_get_work_dir_default_workspace(self, mock_run):
-        """get_work_dir() returns isolated directory with ~ expanded."""
+        """get_work_dir() returns isolated runner directory with ~ expanded."""
         backend = LocalAgentServerBackend(
             agent_server_url="http://localhost:3000",
             api_key="test-key",
             run=mock_run,
         )
         work_dir = backend.get_work_dir("my-run-id")
-        # Should expand ~ and include run_id in isolation path
-        assert Path(work_dir).parts[-2:] == ("automation-runs", "my-run-id")
+        # Should expand ~ and isolate runner/ separately from workspace/
+        assert Path(work_dir).parts[-3:] == ("automation-runs", "my-run-id", "runner")
         assert "~" not in work_dir  # ~ should be expanded
 
     def test_get_work_dir_custom_workspace(self, mock_run):
@@ -234,7 +241,40 @@ class TestLocalAgentServerBackend:
             workspace_base="/my/custom/base",
         )
         work_dir = backend.get_work_dir("run-456")
-        assert Path(work_dir) == Path("/my/custom/base") / "automation-runs" / "run-456"
+        assert (
+            Path(work_dir)
+            == Path("/my/custom/base") / "automation-runs" / "run-456" / "runner"
+        )
+
+    def test_runner_and_workspace_are_distinct_siblings_per_run(self, mock_run):
+        """Runner and agent folders are siblings inside the workspace root (#469)."""
+        root = Path("/my/custom/base")
+        run_a = MagicMock(id="run-a", bash_command_id=None)
+        run_b = MagicMock(id="run-b", bash_command_id=None)
+        backend_a = LocalAgentServerBackend(
+            agent_server_url="http://localhost:3000",
+            api_key="test-key",
+            run=run_a,
+            workspace_base=str(root),
+        )
+        backend_b = LocalAgentServerBackend(
+            agent_server_url="http://localhost:3000",
+            api_key="test-key",
+            run=run_b,
+            workspace_base=str(root),
+        )
+        runner_a = Path(backend_a.get_work_dir("run-a"))
+        workspace_a = Path(backend_a.build_env_vars()["WORKSPACE_BASE"])
+        runner_b = Path(backend_b.get_work_dir("run-b"))
+        workspace_b = Path(backend_b.build_env_vars()["WORKSPACE_BASE"])
+
+        assert runner_a != workspace_a
+        assert (
+            runner_a.parent == workspace_a.parent == root / "automation-runs" / "run-a"
+        )
+        assert runner_a.is_relative_to(root)
+        assert workspace_a.is_relative_to(root)
+        assert len({runner_a, workspace_a, runner_b, workspace_b}) == 4
 
     def test_workspace_base_resolution_contract(self, mock_run, tmp_path, monkeypatch):
         monkeypatch.setenv("HOME", str(tmp_path))
@@ -257,7 +297,7 @@ class TestLocalAgentServerBackend:
                 workspace_base=configured,
             )
             assert Path(backend.get_work_dir("run-id")) == (
-                expected / "automation-runs" / "run-id"
+                expected / "automation-runs" / "run-id" / "runner"
             )
 
     @pytest.mark.asyncio
@@ -298,20 +338,28 @@ class TestLocalAgentServerBackend:
         )
 
     @pytest.mark.asyncio
-    async def test_cleanup_removes_only_this_runs_workspace(self, mock_run, tmp_path):
-        """#422: a finished run must not leave its uv environment behind."""
+    async def test_cleanup_removes_only_this_runs_runner_and_keeps_workspace(
+        self, mock_run, tmp_path
+    ):
+        """#422 / #948: drop the runner's bundle/.venv, keep the agent's work."""
         run_id = uuid.uuid4()
         other_id = uuid.uuid4()
         runs_root = local_runs_root(tmp_path)
         for candidate in (run_id, other_id):
-            (runs_root / str(candidate)).mkdir(parents=True)
-            (runs_root / str(candidate) / "env.bin").write_bytes(b"x" * 32)
+            runner = runs_root / str(candidate) / "runner"
+            workspace = runs_root / str(candidate) / "workspace"
+            runner.mkdir(parents=True)
+            workspace.mkdir(parents=True)
+            (runner / "env.bin").write_bytes(b"x" * 32)
+            (workspace / "work.txt").write_text("keep me", encoding="utf-8")
 
         backend = self._cleanup_backend(mock_run, tmp_path)
         await backend.cleanup_after_verification(str(run_id))
 
-        assert not (runs_root / str(run_id)).exists()
-        assert (runs_root / str(other_id) / "env.bin").exists()
+        assert not (runs_root / str(run_id) / "runner").exists()
+        assert (runs_root / str(run_id) / "workspace" / "work.txt").exists()
+        assert (runs_root / str(other_id) / "runner" / "env.bin").exists()
+        assert (runs_root / str(other_id) / "workspace" / "work.txt").exists()
 
     @pytest.mark.asyncio
     async def test_cleanup_refuses_a_run_id_that_is_not_a_uuid(

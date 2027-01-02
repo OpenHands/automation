@@ -30,6 +30,9 @@ def run(spec_path: Path) -> int:
 
     work_dir = Path(spec["work_dir"])
     tarball = Path(spec["tarball"])
+    agent_workspace_dir = spec.get("agent_workspace_dir")
+    if agent_workspace_dir:
+        Path(agent_workspace_dir).mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
     with tarfile.open(tarball, "r:gz") as tar:
         tar.extractall(work_dir, filter="data")

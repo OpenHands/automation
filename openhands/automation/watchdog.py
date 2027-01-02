@@ -188,13 +188,15 @@ def _should_cleanup_after_terminal(
     """Return whether watchdog should explicitly release this run's resources.
 
     A `continue_conversation` automation is forced keep_alive at creation, so
-    the sandbox carrying a live conversation is already excluded here. A local
-    run owns no sandbox but does own a run workspace on disk, so the backend
-    decides rather than the presence of a sandbox id.
+    a Cloud sandbox carrying a live conversation is excluded here. In local
+    mode, cleanup removes only ``runner/`` (never the agent's ``workspace/``),
+    so terminal local runs can always reclaim it even when keep_alive is true.
     """
+    if backend.is_local_mode:
+        return True
     if keep_alive is True:
         return False
-    return bool(run.sandbox_id) or backend.is_local_mode
+    return bool(run.sandbox_id)
 
 
 def _defers_sandbox_cleanup(run: AutomationRun, settings: Settings) -> bool:
@@ -795,7 +797,7 @@ def _delete_workspace(
     workspace_base: str | os.PathLike[str] | None,
     run_id: UUID,
 ) -> WorkspaceDeleteResult:
-    """Delete one verified run directory under the configured runs root."""
+    """Delete one verified run directory (``workspace/`` and leftover ``runner/``)."""
     return _delete_run_dir(_workspace_root(workspace_base), run_id)
 
 
