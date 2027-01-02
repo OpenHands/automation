@@ -2,6 +2,7 @@
 # Keep dependency update scheduling centralized in this repository configuration.
 version: 2
 updates:
+    # Dependabot updates both the commit SHA and its matching inline release tag.
     - package-ecosystem: github-actions
       directory: /
       schedule:
