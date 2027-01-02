@@ -5,9 +5,6 @@ import sqlite3
 import subprocess
 import uuid
 
-from alembic.config import Config
-from alembic.script import ScriptDirectory
-
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -23,12 +20,6 @@ def _alembic(db_url: str, *args: str) -> None:
         cwd=PROJECT_ROOT,
     )
     assert result.returncode == 0, f"alembic {args} failed: {result.stderr}"
-
-
-def test_there_is_one_head_and_it_is_this_migration():
-    config = Config(os.path.join(PROJECT_ROOT, "alembic.ini"))
-    config.set_main_option("script_location", os.path.join(PROJECT_ROOT, "migrations"))
-    assert ScriptDirectory.from_config(config).get_heads() == ["054"]
 
 
 def test_a_released_schema_upgrades_and_options_go_with_their_factory(tmp_path):

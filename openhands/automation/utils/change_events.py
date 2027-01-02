@@ -14,6 +14,10 @@ invisible to it, so the two that change audited columns (the auto-disables in
 A row is written ``audit_pending``: ``audit_forwarder.py`` sends it to the
 enterprise Audit Log and clears the flag. A draft's test-run automation is the
 exception (see ``_is_draft``).
+
+The hook is the one place that sees every write and who made it, so it is also
+where an automation starts to accept broadcast events: on the first change a
+person or Git sync makes to it (see ``Automation.accepts_broadcast_events``).
 """
 
 import logging
@@ -54,7 +58,14 @@ _STICKY_ACTIONS = frozenset({"create", "delete", "run_as_change"})
 # Columns the service updates for its own bookkeeping; a change to only these
 # is not a change anyone made to the automation.
 _UNAUDITED_COLUMNS = frozenset(
-    {"updated_at", "last_polled_at", "last_triggered_at", "created_at"}
+    {
+        "updated_at",
+        "last_polled_at",
+        "last_triggered_at",
+        "created_at",
+        # Follows from a change that is itself recorded; see _before_flush.
+        "accepts_broadcast_events",
+    }
 )
 _RUN_AS_COLUMNS = frozenset({"user_id", "run_as_kind"})
 _LIFECYCLE_COLUMNS = frozenset(
@@ -209,6 +220,11 @@ def _before_flush(session: Session, _flush_context: Any, _instances: Any) -> Non
             # row needs the id now. Same generator, called earlier.
             automation.id = uuid.uuid4()
         actor = _resolve_actor(session)
+        if not is_new and actor.kind != AutomationChangeActorKind.SYSTEM:
+            # Whoever changes an automation has seen what it does now, so from
+            # here on it may receive broadcast events. The service's own writes
+            # (an automatic disable) must not turn that on.
+            automation.accepts_broadcast_events = True
         base = label or _derive_action(
             set(fields), is_new=is_new, enabled=automation.enabled
         )

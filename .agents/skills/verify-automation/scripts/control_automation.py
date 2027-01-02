@@ -2193,9 +2193,15 @@ def cmd_event_send(args: argparse.Namespace) -> dict[str, Any]:
                 "--builtin needs the run launched with --env AUTOMATION_WEBHOOK_SECRET=... (or --secret)"
             )
         payload = {"payload": payload}
+        if args.broadcast:
+            payload["broadcast"] = True
         header = args.signature_header or "X-Hub-Signature-256"
         scheme = "hmac_sha256_hex"
     else:
+        if args.broadcast:
+            usage_error(
+                "--broadcast needs --builtin: the mark goes in a built-in's wrapper"
+            )
         secret = args.secret
         if args.secret_file:
             secret = Path(args.secret_file).read_text().strip()
@@ -2266,10 +2272,39 @@ def cmd_event_requested_types(args: argparse.Namespace) -> dict[str, Any]:
             ("0" * 64) if args.tamper else digest
         )
     path = f"{BASE_PATH}/v1/events/{args.source}/requested-types"
+    if args.include_org_ids:
+        path += "?include_org_ids=true"
     started = time.monotonic()
     response = api_call(run, "GET", path, auth="none", headers=headers)
     decoded, truncated = decode_body(response, 4000)
     request = {"method": "GET", "path": path, "signed": bool(headers)}
+    elapsed = int((time.monotonic() - started) * 1000)
+    return finish_exchange(run, args, response, decoded, truncated, request, elapsed, 1)
+
+
+def cmd_event_accept_broadcast(args: argparse.Namespace) -> dict[str, Any]:
+    if (
+        args.unsafe_unredacted
+        and args.field is None
+        and getattr(args, "print_header", None) is None
+    ):
+        usage_error("--unsafe-unredacted requires --field or --print-header")
+    run = resolve_run(args.run)
+    secret = args.secret or run_webhook_secret(run)
+    REDACT.add(secret, "webhook-secret")
+    org = args.org or LOCAL_ORG_ID
+    signed = f"{args.sign_org or org}/{args.source}/accept-broadcast"
+    headers: dict[str, str] = {}
+    if secret and not args.unsigned:
+        digest = hmac.new(secret.encode(), signed.encode(), hashlib.sha256).hexdigest()
+        headers["X-Hub-Signature-256"] = "sha256=" + (
+            ("0" * 64) if args.tamper else digest
+        )
+    path = f"{BASE_PATH}/v1/events/{org}/{args.source}/accept-broadcast"
+    started = time.monotonic()
+    response = api_call(run, "POST", path, auth="none", headers=headers)
+    decoded, truncated = decode_body(response, 4000)
+    request = {"method": "POST", "path": path, "signed": bool(headers)}
     elapsed = int((time.monotonic() - started) * 1000)
     return finish_exchange(run, args, response, decoded, truncated, request, elapsed, 1)
 
@@ -2896,7 +2931,7 @@ ROUTE_LINE_RE = re.compile(r"`(GET|POST|PUT|PATCH|DELETE|WS) (/[^`\s]*)`")
 API_CMD_RE = re.compile(
     rf"{CLI} api (GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD) '?\"?(/[^\s'\"`]*)"
 )
-EVENT_CMD_RE = re.compile(rf"{CLI} event (send|requested-types) ")
+EVENT_CMD_RE = re.compile(rf"{CLI} event (send|requested-types|accept-broadcast) ")
 CMD_START_RE = re.compile(rf"(?:^|[`\s($|&;]){CLI} ")
 
 
@@ -2995,6 +3030,13 @@ def driven_routes(path: Path, routes: Sequence[dict[str, Any]]) -> set[tuple[str
     for verb in EVENT_CMD_RE.findall(text):
         if verb == "send":
             driven.add(("POST", f"{BASE_PATH}/v1/events/{{org_id}}/{{source}}"))
+        elif verb == "accept-broadcast":
+            driven.add(
+                (
+                    "POST",
+                    f"{BASE_PATH}/v1/events/{{org_id}}/{{source}}/accept-broadcast",
+                )
+            )
         else:
             driven.add(("GET", f"{BASE_PATH}/v1/events/{{source}}/requested-types"))
     return driven
@@ -4346,7 +4388,7 @@ Driving:
   llm           preset deepseek | set | show: LLM profiles on the Agent Server (preset runs use them)
   run           wait: poll an automation's runs until a status (PENDING..COMPLETED)
   fixture       tarball | automation | git-remote | http-sink: run-owned test inputs
-  event         send | requested-types: signed webhook deliveries (hmac, standard-webhooks, slack)
+  event         send | requested-types | accept-broadcast: signed webhook deliveries (hmac, standard-webhooks, slack)
   kv            token: mint the KV JWT a run receives as AUTOMATION_KV_TOKEN
   state         sql | ls | cat: read-only views of the run's database and files
   conversation  events: what a run's agent did, from the Agent Server
@@ -4864,12 +4906,14 @@ def build_parser() -> argparse.ArgumentParser:
     evt = commands.add_parser(
         "event",
         help="signed webhook deliveries",
-        description="event: send | requested-types",
+        description="event: send | requested-types | accept-broadcast",
         formatter_class=Formatter,
         epilog=f'Examples:\n  {CLI} event send qa-orders --secret "$SECRET" --json \'{{"type":"order.created"}}\' --expect 200',
     )
     add_run_flag(evt)
-    evt_sub = evt.add_subparsers(dest="event_command", metavar="<send|requested-types>")
+    evt_sub = evt.add_subparsers(
+        dest="event_command", metavar="<send|requested-types|accept-broadcast>"
+    )
     p = sub(
         evt_sub,
         "send",
@@ -4898,6 +4942,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--builtin",
         action="store_true",
         help="built-in source: wrap as {payload: ...}, sign with AUTOMATION_WEBHOOK_SECRET",
+    )
+    p.add_argument(
+        "--broadcast",
+        action="store_true",
+        help="with --builtin: mark the delivery as sent to every org (broadcast: true)",
     )
     p.add_argument("--event-id", help="standard-webhooks webhook-id (default random)")
     p.add_argument(
@@ -4932,6 +4981,31 @@ def build_parser() -> argparse.ArgumentParser:
         cmd_event_requested_types,
     )
     p.add_argument("source")
+    p.add_argument("--secret", help="default: the run's AUTOMATION_WEBHOOK_SECRET")
+    p.add_argument(
+        "--include-org-ids",
+        action="store_true",
+        help="ask for org_ids and broadcast_org_ids (?include_org_ids=true)",
+    )
+    p.add_argument("--tamper", action="store_true")
+    p.add_argument("--unsigned", action="store_true")
+    add_assertions(p)
+    p = sub(
+        evt_sub,
+        "accept-broadcast",
+        "POST /v1/events/{org}/{source}/accept-broadcast, signed over that path's tail.",
+        f"""\
+  {CLI} event accept-broadcast github --expect 200 --check updated eq 0
+  {CLI} event accept-broadcast github --tamper --expect 401""",
+        cmd_event_accept_broadcast,
+    )
+    p.add_argument("source")
+    p.add_argument(
+        "--org", help=f"org id in the URL (default: the local org {LOCAL_ORG_ID})"
+    )
+    p.add_argument(
+        "--sign-org", help="sign for this org id instead of the one in the URL"
+    )
     p.add_argument("--secret", help="default: the run's AUTOMATION_WEBHOOK_SECRET")
     p.add_argument("--tamper", action="store_true")
     p.add_argument("--unsigned", action="store_true")

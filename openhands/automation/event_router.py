@@ -40,6 +40,18 @@ Handshakes:
     - A `slack_v0` webhook answers Slack's Events API URL verification: the
       signed `{"type": "url_verification", "challenge": ...}` delivery is
       acknowledged with the raw challenge string
+
+Broadcast deliveries:
+    A built-in forwarder that cannot tell which organization owns an event may
+    send it to every organization, marking each delivery `"broadcast": true`
+    beside `payload`. Such a delivery matches only the automations that accept
+    broadcast events: those created, or changed by a person or Git sync, since
+    this service began to take them. An automation that already existed keeps
+    receiving exactly what it received before, so turning broadcast on in a
+    forwarder starts nothing by itself. `requested-types` lists the
+    organizations to send to as `broadcast_org_ids`, and a forwarder that stops
+    delivering an organization's events directly calls `accept-broadcast` for it
+    first, so that its automations keep receiving them.
 """
 
 import json
@@ -85,6 +97,7 @@ from openhands.automation.providers import (
     get_verifier,
 )
 from openhands.automation.schemas import (
+    AcceptBroadcastResponse,
     EventDetectionRule,
     EventResponse,
     RequestedEventTypesResponse,
@@ -92,6 +105,7 @@ from openhands.automation.schemas import (
     WebhookConfig,
 )
 from openhands.automation.utils.webhook import (
+    accept_broadcast_events,
     get_event_automation_org_ids,
     get_requested_event_types,
     get_webhook_config,
@@ -138,6 +152,36 @@ def _resolve_verifier(config: WebhookConfig, source: str) -> WebhookVerifier:
     return verifier
 
 
+async def _verify_builtin_forwarder(
+    source: str, signed: str, request: Request, session: AsyncSession
+) -> None:
+    """Authenticate a built-in source's forwarder on a request with no body.
+
+    It signs `signed` with the shared webhook secret it delivers events with.
+    """
+    config = await get_webhook_config(source, uuid.UUID(int=0), session)
+    if not config or not config.is_builtin:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unknown builtin webhook source: {source}",
+        )
+
+    signature = request.headers.get(config.signature_header)
+    if not signature:
+        raise HTTPException(
+            status_code=401,
+            detail=f"Missing signature header: {config.signature_header}",
+        )
+    verifier = _resolve_verifier(config, source)
+    if not verifier.verify(
+        body=signed.encode("utf-8"),
+        headers=request.headers,
+        secret=config.secret,
+        signature_header=config.signature_header,
+    ):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+
+
 @router.get("/{source}/requested-types", response_model=RequestedEventTypesResponse)
 async def requested_event_types(
     source: str,
@@ -153,30 +197,11 @@ async def requested_event_types(
 
     `include_org_ids` also returns the organizations with an enabled automation
     on the source, for a forwarder that delivers each event to all of them
-    instead of resolving one organization itself.
+    instead of resolving one organization itself, and as `broadcast_org_ids`
+    those where such an automation accepts broadcast events.
     """
-    config = await get_webhook_config(source, uuid.UUID(int=0), session)
-    if not config or not config.is_builtin:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Unknown builtin webhook source: {source}",
-        )
-
-    signature = request.headers.get(config.signature_header)
-    if not signature:
-        raise HTTPException(
-            status_code=401,
-            detail=f"Missing signature header: {config.signature_header}",
-        )
     # Signed content is the source string: this is a read, so there is no body.
-    verifier = _resolve_verifier(config, source)
-    if not verifier.verify(
-        body=source.encode("utf-8"),
-        headers=request.headers,
-        secret=config.secret,
-        signature_header=config.signature_header,
-    ):
-        raise HTTPException(status_code=401, detail="Invalid signature")
+    await _verify_builtin_forwarder(source, source, request, session)
 
     catalog = supported_event_types(source)
     if catalog is not None:
@@ -199,7 +224,42 @@ async def requested_event_types(
             if include_org_ids or source in FAN_OUT_SOURCES
             else None
         ),
+        broadcast_org_ids=(
+            await get_event_automation_org_ids(source, session, broadcast=True)
+            if include_org_ids
+            else None
+        ),
     )
+
+
+@router.post(
+    "/{org_id}/{source}/accept-broadcast", response_model=AcceptBroadcastResponse
+)
+async def accept_broadcast(
+    org_id: uuid.UUID,
+    source: str,
+    request: Request,
+    session: AsyncSession = Depends(get_session, scope="function"),
+) -> AcceptBroadcastResponse:
+    """Let an organization's automations on a source receive broadcast events.
+
+    For a built-in forwarder that is about to stop delivering an organization's
+    events to it directly, and broadcast them instead: without this, the
+    automations that were already there would stop receiving them. The
+    signature is computed over the UTF-8 string
+    `{org_id}/{source}/accept-broadcast`. Safe to repeat.
+    """
+    await _verify_builtin_forwarder(
+        source, f"{org_id}/{source}/accept-broadcast", request, session
+    )
+    updated = await accept_broadcast_events(org_id, source, session)
+    logger.info(
+        "%d %s automations of org=%s now accept broadcast events",
+        updated,
+        source,
+        org_id,
+    )
+    return AcceptBroadcastResponse(updated=updated)
 
 
 @router.post("/{org_id}/{source}", response_model=EventResponse | TeamsMessageResponse)
@@ -354,6 +414,7 @@ async def receive_event(
 
     # 5. Parse the event into a typed WebhookEvent
     # webhook_payload is the actual webhook payload used for filter matching
+    broadcast = False
     try:
         if config.is_builtin:
             # Built-in sources (github): extract nested payload, auto-detect event type
@@ -363,6 +424,9 @@ async def receive_event(
                     detail="Missing payload in builtin source request",
                 )
             webhook_payload = payload["payload"]
+            # Read from the forwarder's signed wrapper only, never from a
+            # provider's own payload.
+            broadcast = payload.get("broadcast") is True
             event: WebhookEvent = parse_event(source, webhook_payload)
         else:
             # Custom webhooks: extract event_key using JMESPath expression
@@ -421,6 +485,7 @@ async def receive_event(
                     payload=webhook_payload,
                     provider_event_id=provider_event_id,
                     parsed_event=event if isinstance(event, BaseModel) else None,
+                    broadcast=broadcast,
                 ),
                 session,
                 request=request,

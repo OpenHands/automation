@@ -89,6 +89,22 @@ async def _update(
         await session.commit()
 
 
+async def _existing(session_factory) -> uuid.UUID:
+    """An automation older than broadcast events, as the migration leaves it."""
+    async with session_factory() as session:
+        set_audit_actor(session, ACTOR)
+        automation = _automation(accepts_broadcast_events=False)
+        session.add(automation)
+        await session.commit()
+        return automation.id
+
+
+async def _accepts_broadcast_events(session_factory, automation_id) -> bool:
+    async with session_factory() as session:
+        automation = await session.get(Automation, automation_id)
+        return automation.accepts_broadcast_events
+
+
 async def test_insert_records_a_create_with_the_new_id(session_factory, strict):
     automation_id = await _create(session_factory)
 
@@ -280,3 +296,56 @@ async def test_a_draft_is_kept_out_of_the_audit_log(session_factory, strict):
     events = await _events(session_factory, draft.id)
     assert sorted(e.action for e in events) == ["create", "delete", "update"]
     assert not any(e.audit_pending for e in events)
+
+
+async def test_a_new_automation_accepts_broadcast_events(session_factory, strict):
+    automation_id = await _create(session_factory)
+
+    assert await _accepts_broadcast_events(session_factory, automation_id) is True
+
+
+@pytest.mark.parametrize(
+    ("actor", "action"),
+    [
+        (ACTOR, "disable"),
+        (AuditActor(AutomationChangeActorKind.SERVICE, USER_ID), "disable"),
+        (change_events.GIT_SYNC_ACTOR, "git_sync_disable"),
+    ],
+)
+async def test_a_change_someone_makes_turns_broadcast_events_on(
+    session_factory, strict, actor, action
+):
+    automation_id = await _existing(session_factory)
+
+    await _update(
+        session_factory,
+        automation_id,
+        actor,
+        enabled=False,
+        state=AutomationState.INACTIVE,
+    )
+
+    assert await _accepts_broadcast_events(session_factory, automation_id) is True
+    # It follows from the change and is not one itself: the action and the
+    # fields are those of turning the automation off.
+    event = await _last(session_factory, automation_id)
+    assert event.action == action
+    assert "accepts_broadcast_events" not in event.changed_fields
+
+
+async def test_the_services_own_change_leaves_broadcast_events_off(
+    session_factory, strict
+):
+    automation_id = await _existing(session_factory)
+
+    await _update(
+        session_factory,
+        automation_id,
+        change_events.SYSTEM_ACTOR,
+        enabled=False,
+        state=AutomationState.INACTIVE,
+    )
+    # Bookkeeping in a person's request (a manual run) changes nothing either.
+    await _update(session_factory, automation_id, last_triggered_at=utcnow())
+
+    assert await _accepts_broadcast_events(session_factory, automation_id) is False
