@@ -4299,3 +4299,66 @@ class TestExecuteRunDerivedConversationId:
         )
 
         assert env_vars["AUTOMATION_AGENT_PROFILE_ID"] == str(selected)
+
+    @patch("openhands.automation.dispatcher.execute_in_context", new_callable=AsyncMock)
+    async def test_local_mode_splits_runner_and_agent_workspace(
+        self, mock_execute, async_session_factory, mock_settings, mock_client, tmp_path
+    ):
+        """Local dispatch uses runner/ as work_dir and workspace/ as WORKSPACE_BASE."""
+        from pathlib import Path
+
+        from openhands.automation.backends.local import LocalAgentServerBackend
+
+        async with async_session_factory() as session:
+            automation = Automation(
+                user_id=uuid.uuid4(),
+                org_id=uuid.uuid4(),
+                name="Local split test",
+                trigger={"type": "cron", "schedule": "* * * * *", "timezone": "UTC"},
+                tarball_path="https://example.com/custom.tar.gz",
+                entrypoint="python main.py",
+                state=AutomationState.ACTIVE,
+            )
+            session.add(automation)
+            await session.flush()
+            run = AutomationRun(
+                automation_id=automation.id,
+                status=AutomationRunStatus.RUNNING,
+                trigger_source="manual",
+            )
+            session.add(run)
+            await session.commit()
+            run_id = run.id
+
+        async with async_session_factory() as session:
+            loaded_run = (
+                await session.execute(
+                    select(AutomationRun)
+                    .options(selectinload(AutomationRun.automation))
+                    .where(AutomationRun.id == run_id)
+                )
+            ).scalar_one()
+
+        backend = LocalAgentServerBackend(
+            agent_server_url="http://localhost:3000",
+            api_key="local-key",
+            run=loaded_run,
+            workspace_base=str(tmp_path),
+            callback_api_key="callback-key",
+        )
+        mock_execute.return_value = MagicMock(
+            success=True, bash_command_id="cmd-local", error=None
+        )
+        with patch("openhands.automation.dispatcher.get_backend", return_value=backend):
+            await _execute_run(
+                loaded_run, mock_settings, async_session_factory, mock_client
+            )
+
+        kwargs = mock_execute.await_args.kwargs
+        expected_run_dir = tmp_path / "automation-runs" / str(run_id)
+        assert Path(kwargs["work_dir"]) == expected_run_dir / "runner"
+        assert Path(kwargs["env_vars"]["WORKSPACE_BASE"]) == (
+            expected_run_dir / "workspace"
+        )
+        assert Path(kwargs["agent_workspace_dir"]) == expected_run_dir / "workspace"
+        assert kwargs["remove_work_dir_on_exit"] is True

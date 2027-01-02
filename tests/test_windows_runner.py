@@ -18,23 +18,27 @@ from openhands.automation.execution import build_tarball
 
 
 def _stage(
-    work_dir: Path, files: dict[str, str | bytes], entrypoint: str, env: dict
+    work_dir: Path,
+    files: dict[str, str | bytes],
+    entrypoint: str,
+    env: dict,
+    *,
+    agent_workspace_dir: Path | None = None,
 ) -> Path:
     """Lay out a run the way execute_in_context does and return the runner."""
     work_dir.mkdir(parents=True)
     tarball = work_dir / ".automation-run.tar.gz"
     tarball.write_bytes(build_tarball(files))
+    spec_data: dict[str, object] = {
+        "work_dir": str(work_dir),
+        "tarball": str(tarball),
+        "entrypoint": entrypoint,
+        "env": env,
+    }
+    if agent_workspace_dir is not None:
+        spec_data["agent_workspace_dir"] = str(agent_workspace_dir)
     spec = work_dir / ".automation-run.json"
-    spec.write_text(
-        json.dumps(
-            {
-                "work_dir": str(work_dir),
-                "tarball": str(tarball),
-                "entrypoint": entrypoint,
-                "env": env,
-            }
-        )
-    )
+    spec.write_text(json.dumps(spec_data))
     runner = work_dir / ".automation-run.py"
     shutil.copyfile(windows_runner.__file__, runner)
     return runner
@@ -80,6 +84,32 @@ def test_runs_setup_then_entrypoint_with_private_env(tmp_path):
     assert not runner.exists()
     assert not (work_dir / ".automation-run.json").exists()
     assert not (work_dir / ".automation-run.tar.gz").exists()
+
+
+def test_creates_separate_agent_workspace_dir(tmp_path):
+    run_dir = tmp_path / "automation-runs" / "run-split"
+    runner_dir = run_dir / "runner"
+    workspace_dir = run_dir / "workspace"
+    runner = _stage(
+        runner_dir,
+        {
+            "main.py": (
+                "import os, pathlib\n"
+                "ws = pathlib.Path(os.environ['WORKSPACE_BASE'])\n"
+                "assert ws.is_dir()\n"
+                "(ws / 'agent.txt').write_text('created')\n"
+            ),
+        },
+        entrypoint="python main.py",
+        env={"PATH": _PATH, "WORKSPACE_BASE": str(workspace_dir)},
+        agent_workspace_dir=workspace_dir,
+    )
+
+    result = _run(runner)
+
+    assert result.returncode == 0, result.stderr
+    assert (workspace_dir / "agent.txt").read_text() == "created"
+    assert not (runner_dir / "agent.txt").exists()
 
 
 def test_failed_setup_stops_the_run(tmp_path):

@@ -25,7 +25,7 @@ from openhands.automation.utils.agent_server import (
     stop_bash_command,
     verify_run_on_agent_server,
 )
-from openhands.automation.utils.workspace import DeleteOutcome, delete_workspace
+from openhands.automation.utils.workspace import DeleteOutcome, delete_runner
 
 
 if TYPE_CHECKING:
@@ -60,13 +60,34 @@ def local_runs_root(workspace_base: str | os.PathLike[str] | None) -> Path:
     return Path(resolve_local_workspace_base(workspace_base)) / "automation-runs"
 
 
+def local_run_dir(workspace_base: str | os.PathLike[str] | None, run_id: str) -> Path:
+    """Return the per-run root containing ``runner/`` and ``workspace/``."""
+    return local_runs_root(workspace_base) / run_id
+
+
+def local_runner_dir(
+    workspace_base: str | os.PathLike[str] | None, run_id: str
+) -> Path:
+    """Return the runner directory for bundle extraction, setup, and ``.venv``."""
+    return local_run_dir(workspace_base, run_id) / "runner"
+
+
+def local_agent_workspace_dir(
+    workspace_base: str | os.PathLike[str] | None, run_id: str
+) -> Path:
+    """Return the conversation working directory exported as ``WORKSPACE_BASE``."""
+    return local_run_dir(workspace_base, run_id) / "workspace"
+
+
 class LocalAgentServerBackend(ExecutionBackend):
     """Execution backend for local/self-hosted deployments.
 
     Uses a persistent, pre-configured agent server: no sandbox is created or
     deleted, and the server itself is assumed to be running and managed
-    externally. The one resource a run owns here is its isolated workspace
-    directory, which is removed once the run reaches a terminal state.
+    externally. Each run gets two sibling directories under
+    ``automation-runs/<run_id>/``: ``runner/`` (bundle, setup, ``.venv``,
+    deleted once the run is terminal) and ``workspace/`` (``WORKSPACE_BASE``,
+    kept for the retention purge).
 
     This is suitable for:
     - Local development
@@ -174,7 +195,9 @@ class LocalAgentServerBackend(ExecutionBackend):
           overridden via ``sandbox_agent_server_url`` for container-split
           setups.
         - SESSION_API_KEY: API key for authenticating with the agent server
-        - WORKSPACE_BASE: Run-isolated workspace directory for SDK operations
+        - WORKSPACE_BASE: Run-isolated agent workspace directory
+          (``automation-runs/<run_id>/workspace``), kept separate from the
+          runner directory returned by ``get_work_dir``.
         - AUTOMATION_CALLBACK_API_KEY: API key for callback auth to automation service
 
         The workspace is isolated per-run to avoid conflicts between concurrent
@@ -183,8 +206,10 @@ class LocalAgentServerBackend(ExecutionBackend):
         Note: AUTOMATION_CALLBACK_URL and AUTOMATION_RUN_ID are added by the
         dispatcher after calling this method.
         """
-        # Use run-specific workspace directory for isolation
-        run_workspace = self.get_work_dir(str(self._run.id))
+        # Use a dedicated per-run workspace sibling separate from runner/
+        run_workspace = os.fspath(
+            local_agent_workspace_dir(self.workspace_base, str(self._run.id))
+        )
         env_vars = {
             "AUTOMATION_RUN_MODE": "local",
             "AGENT_SERVER_URL": self.sandbox_agent_server_url or self.agent_server_url,
@@ -231,40 +256,49 @@ class LocalAgentServerBackend(ExecutionBackend):
             command_id=command_id,
         )
 
-    async def cleanup_after_verification(self, run_id: str) -> None:
-        """Remove this run's isolated workspace directory.
+    async def cleanup_runner(self, run_id: str) -> None:
+        """Remove only this run's ``runner/`` directory, keeping ``workspace/``.
 
-        The agent server itself is persistent and is left untouched; what a
-        local run owns is the directory ``get_work_dir`` handed it, which holds
-        the extracted tarball and the uv environment the run built there.
-        Deletion is guarded against a runs root or run directory that is a
-        link, and against anything resolving outside that root.
+        Deletion is guarded against a runs root, run directory, or runner
+        directory that is a link/junction, and against anything resolving
+        outside its parent.
         """
         try:
             parsed_run_id = UUID(run_id)
         except ValueError:
-            logger.warning("Refusing workspace cleanup for non-UUID run %s", run_id)
+            logger.warning("Refusing runner cleanup for non-UUID run %s", run_id)
             return
 
         result = await asyncio.to_thread(
-            delete_workspace, local_runs_root(self.workspace_base), parsed_run_id
+            delete_runner, local_runs_root(self.workspace_base), parsed_run_id
         )
         if result.outcome is DeleteOutcome.DELETED:
             logger.info(
-                "Removed workspace for run %s (%d bytes freed)",
+                "Removed runner directory for run %s (%d bytes freed)",
                 run_id,
                 result.bytes_freed,
             )
 
-    def get_work_dir(self, run_id: str, shared: bool = False) -> str:  # noqa: ARG002
-        """Get an isolated working directory for this run.
+    async def cleanup_after_verification(self, run_id: str) -> None:
+        """Remove this run's ``runner/`` directory while keeping ``workspace/``.
 
-        In local mode, each run gets its own directory under workspace_base
-        to avoid conflicts between concurrent runs.
+        The agent server itself is persistent and is left untouched. The
+        agent's ``workspace/`` sibling stays on disk for inspection and is
+        reclaimed later by the retention purge; only the runner bundle and its
+        uv environment are deleted here.
+        """
+        await self.cleanup_runner(run_id)
+
+    def get_work_dir(self, run_id: str, shared: bool = False) -> str:  # noqa: ARG002
+        """Get the isolated runner directory for this run.
+
+        In local mode, each run extracts its bundle, runs ``setup.sh``, and
+        creates ``.venv`` in ``automation-runs/{run_id}/runner``, separate from
+        the agent's ``automation-runs/{run_id}/workspace`` directory.
 
         Returns:
-            Path like ~/.openhands/workspaces/automation-runs/{run_id}/
+            Path like ~/.openhands/workspaces/automation-runs/{run_id}/runner
         """
-        work_dir = local_runs_root(self.workspace_base) / run_id
-        logger.debug(f"Local mode work directory: {work_dir}")
+        work_dir = local_runner_dir(self.workspace_base, run_id)
+        logger.debug(f"Local mode runner directory: {work_dir}")
         return os.fspath(work_dir)

@@ -365,6 +365,53 @@ async def test_cancel_local_run_before_command_started(
     assert local_agent_server.stop_requests == []
 
 
+async def test_cancel_local_run_removes_runner_and_keeps_workspace(
+    async_client, async_session, local_agent_server, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("AUTOMATION_WORKSPACE_BASE", str(tmp_path))
+    clear_config_cache()
+    try:
+        entrypoint = local_agent_server.start("sleep 600")
+        run = await _running_local_run(async_session, entrypoint)
+        run_dir = tmp_path / "automation-runs" / str(run.id)
+        (run_dir / "runner").mkdir(parents=True)
+        (run_dir / "workspace").mkdir(parents=True)
+        (run_dir / "runner" / "venv.bin").write_bytes(b"x" * 16)
+        (run_dir / "workspace" / "work.txt").write_text("keep", encoding="utf-8")
+
+        resp = await async_client.post(f"/api/automation/v1/runs/{run.id}/cancel")
+    finally:
+        clear_config_cache()
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "CANCELLED"
+    assert not (run_dir / "runner").exists()
+    assert (run_dir / "workspace" / "work.txt").read_text(encoding="utf-8") == "keep"
+
+
+async def test_cancel_local_run_before_command_started_removes_runner_only(
+    async_client, async_session, local_agent_server, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("AUTOMATION_WORKSPACE_BASE", str(tmp_path))
+    clear_config_cache()
+    try:
+        run = await _running_local_run(async_session, None)
+        run_dir = tmp_path / "automation-runs" / str(run.id)
+        (run_dir / "runner").mkdir(parents=True)
+        (run_dir / "workspace").mkdir(parents=True)
+        (run_dir / "runner" / "bundle.tar.gz").write_bytes(b"b" * 8)
+        (run_dir / "workspace" / "work.txt").write_text("keep", encoding="utf-8")
+
+        resp = await async_client.post(f"/api/automation/v1/runs/{run.id}/cancel")
+    finally:
+        clear_config_cache()
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "CANCELLED"
+    assert not (run_dir / "runner").exists()
+    assert (run_dir / "workspace" / "work.txt").read_text(encoding="utf-8") == "keep"
+
+
 async def test_cancel_cloud_run_in_a_shared_sandbox_stops_only_its_own_work(
     async_client, async_session
 ):

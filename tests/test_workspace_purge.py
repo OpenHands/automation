@@ -27,7 +27,10 @@ from openhands.automation.models import (
     Base,
 )
 from openhands.automation.utils import utcnow
-from openhands.automation.utils.workspace import dir_size as _dir_size
+from openhands.automation.utils.workspace import (
+    delete_runner as _delete_runner,
+    dir_size as _dir_size,
+)
 from openhands.automation.watchdog import (
     WORKSPACE_PURGE_BATCH_SIZE,
     WORKSPACE_PURGE_CANDIDATE_WINDOW_FACTOR,
@@ -400,7 +403,130 @@ class TestDeleteWorkspace:
         assert marker.exists()
 
 
+class TestDeleteRunner:
+    def test_deletes_only_runner_and_keeps_workspace(self, workspace_base):
+        run_id = _run_id()
+        runs_root = watchdog._workspace_root(workspace_base)
+        run_dir = runs_root / str(run_id)
+        runner = run_dir / "runner"
+        workspace = run_dir / "workspace"
+        runner.mkdir(parents=True)
+        workspace.mkdir(parents=True)
+        (runner / "venv.bin").write_bytes(b"a" * 64)
+        (workspace / "work.txt").write_text("keep", encoding="utf-8")
+
+        result = _delete_runner(runs_root, run_id)
+
+        assert result.outcome is DeleteOutcome.DELETED
+        assert result.bytes_freed == 64
+        assert not runner.exists()
+        assert (workspace / "work.txt").read_text(encoding="utf-8") == "keep"
+
+    def test_missing_is_idempotent(self, workspace_base):
+        runs_root = watchdog._workspace_root(workspace_base)
+        result = _delete_runner(runs_root, _run_id())
+        assert result.outcome is DeleteOutcome.MISSING
+        assert result.bytes_freed == 0
+
+    def test_refuses_file_instead_of_directory(self, workspace_base):
+        run_id = _run_id()
+        runs_root = watchdog._workspace_root(workspace_base)
+        runner = runs_root / str(run_id) / "runner"
+        runner.parent.mkdir(parents=True)
+        runner.write_text("not a dir", encoding="utf-8")
+
+        result = _delete_runner(runs_root, run_id)
+
+        assert result.outcome is DeleteOutcome.REFUSED
+        assert runner.exists()
+
+    def test_refuses_symlinked_runner_pointing_at_workspace(self, workspace_base):
+        run_id = _run_id()
+        runs_root = watchdog._workspace_root(workspace_base)
+        run_dir = runs_root / str(run_id)
+        workspace = run_dir / "workspace"
+        workspace.mkdir(parents=True)
+        marker = workspace / "keep.txt"
+        marker.write_text("keep", encoding="utf-8")
+        link = run_dir / "runner"
+        try:
+            link.symlink_to(workspace, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"directory symlinks unavailable: {exc}")
+
+        result = _delete_runner(runs_root, run_id)
+
+        assert result.outcome is DeleteOutcome.REFUSED
+        assert marker.exists()
+
+    def test_refuses_symlinked_run_dir(self, workspace_base, tmp_path):
+        run_id = _run_id()
+        outside = tmp_path / "outside-run"
+        (outside / "runner").mkdir(parents=True)
+        marker = outside / "runner" / "keep.txt"
+        marker.write_text("keep", encoding="utf-8")
+        runs_root = watchdog._workspace_root(workspace_base)
+        runs_root.mkdir(parents=True)
+        try:
+            (runs_root / str(run_id)).symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"directory symlinks unavailable: {exc}")
+
+        result = _delete_runner(runs_root, run_id)
+
+        assert result.outcome is DeleteOutcome.REFUSED
+        assert marker.exists()
+
+    def test_refuses_symlinked_runs_root(self, workspace_base, tmp_path):
+        run_id = _run_id()
+        outside = tmp_path / "outside-root"
+        (outside / str(run_id) / "runner").mkdir(parents=True)
+        marker = outside / str(run_id) / "runner" / "keep.txt"
+        marker.write_text("keep", encoding="utf-8")
+        runs_root = watchdog._workspace_root(workspace_base)
+        runs_root.parent.mkdir(parents=True)
+        try:
+            runs_root.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"directory symlinks unavailable: {exc}")
+
+        result = _delete_runner(runs_root, run_id)
+
+        assert result.outcome is DeleteOutcome.REFUSED
+        assert marker.exists()
+
+
 class TestPurgeTerminalWorkspaces:
+    async def test_purges_split_workspace_and_leftover_runner(
+        self, db_session_factory, workspace_base
+    ):
+        """Expired split runs have both workspace/ and leftover runner/ purged."""
+        auto_id = uuid.uuid4()
+        await _create_automation(db_session_factory, auto_id)
+        run_id = _run_id()
+        await _create_run(
+            db_session_factory,
+            run_id,
+            auto_id,
+            AutomationRunStatus.COMPLETED,
+            completed_at=utcnow() - timedelta(days=10),
+        )
+        runs_root = watchdog._workspace_root(workspace_base)
+        run_dir = runs_root / str(run_id)
+        (run_dir / "runner").mkdir(parents=True)
+        (run_dir / "workspace").mkdir(parents=True)
+        (run_dir / "runner" / "venv.bin").write_bytes(b"r" * 16)
+        (run_dir / "workspace" / "work.txt").write_text("w" * 16, encoding="utf-8")
+
+        result = await purge_terminal_workspaces(
+            session_factory=db_session_factory,
+            workspace_base=workspace_base,
+            retention_seconds=7 * 86400,
+        )
+
+        assert result.deleted == 1
+        assert not run_dir.exists()
+
     async def test_never_purges_active_runs(self, db_session_factory, workspace_base):
         """PENDING and RUNNING runs must never be purged."""
         auto_id = uuid.uuid4()

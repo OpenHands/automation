@@ -3116,7 +3116,21 @@ async def complete_run(
                     )
                 )
 
+    await _cleanup_local_runner(run)
     return AutomationRunResponse.model_validate(run)
+
+
+async def _cleanup_local_runner(run: AutomationRun) -> None:
+    """Remove a local run's ``runner/`` folder without failing the response."""
+    if run.sandbox_id is not None:
+        return
+    backend = get_backend(run)
+    if not backend.is_local_mode:
+        return
+    try:
+        await backend.cleanup_runner(str(run.id))
+    except Exception as exc:
+        logger.warning("Runner cleanup failed for run %s: %s", run.id, exc)
 
 
 _pending_teardowns: set[asyncio.Task] = set()
@@ -3308,6 +3322,7 @@ async def cancel_run(
     elif run.bash_command_id:
         await get_backend(run).stop_command(run.bash_command_id)
 
+    await _cleanup_local_runner(run)
     return AutomationRunResponse.model_validate(run)
 
 

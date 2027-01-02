@@ -1888,6 +1888,11 @@ async def _execute_run(
             )
 
     # 7. Execute in context
+    agent_workspace_dir = (
+        env_vars.get("WORKSPACE_BASE") if backend.is_local_mode else None
+    )
+    if agent_workspace_dir == work_dir:
+        agent_workspace_dir = None
     try:
         result = await execute_in_context(
             agent_url=ctx.agent_url,
@@ -1905,7 +1910,12 @@ async def _execute_run(
             setup_script_path=(
                 None if automation.plugin_spec else automation.setup_script_path
             ),
-            **({"remove_work_dir_on_exit": True} if shared_sandbox else {}),
+            agent_workspace_dir=agent_workspace_dir,
+            **(
+                {"remove_work_dir_on_exit": True}
+                if shared_sandbox or backend.is_local_mode
+                else {}
+            ),
         )
     except PermanentDispatchError as exc:
         logger.error(
